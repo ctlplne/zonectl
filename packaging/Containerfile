@@ -1,0 +1,7 @@
+FROM scratch
+ARG ZONECTL_SOURCE
+LABEL org.opencontainers.image.title="zonectl" org.opencontainers.image.revision=$ZONECTL_SOURCE
+ADD zonectl-linux.tar.gz /
+USER 65532:65532
+ENTRYPOINT ["/usr/bin/zonectl"]
+CMD ["--help"]

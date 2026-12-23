@@ -35,3 +35,6 @@ bundle: lab-bin proof
 	python3 -B packaging/bundle.py
 deb: bundle
 	./packaging/deb
+.PHONY: image
+image: bundle
+	./packaging/image

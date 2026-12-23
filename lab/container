@@ -1,0 +1,92 @@
+#!/bin/sh
+# PostgreSQL and zonectl share a private Unix socket. Each has --network none.
+set -eu
+cd "$(dirname "$0")/.."
+pg=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+new=$(cat build/zonectl.iid)
+initial=$new
+if [ "${1:-}" = upgrade ];then
+ initial=$(cat build/package-baseline/zonectl.iid)
+ test "$initial" != "$new"
+fi
+for image in "$initial" "$new";do
+ test "$(docker image inspect --format '{{.Config.User}} {{index .Config.Labels "org.opencontainers.image.title"}}' "$image")" = '65532:65532 zonectl'
+done
+instance=0
+api=
+db=
+socket=
+site=
+stop_owned(){
+ docker stop -t 3 "$1" >/dev/null || true
+ for i in $(seq 1 30);do
+  if ! docker container inspect "$1" >/dev/null 2>&1;then return 0;fi
+  sleep 1
+ done
+ echo 'Timed out waiting for the temporary container to be removed' >&2
+ return 1
+}
+cleanup(){
+ failed=0
+ for id in "$api" "$db";do
+  if [ -n "$id" ];then stop_owned "$id" || failed=1;fi
+ done
+ for vol in "$socket" "$site";do
+  if [ -n "$vol" ] && [ "$(docker volume inspect --format '{{index .Labels "org.zonectl.test"}}' "$vol")" = "install-$$" ];then
+   docker volume rm "$vol" >/dev/null || failed=1
+  fi
+ done
+ test "$failed" = 0 || exit 1
+}
+trap cleanup EXIT
+socket=$(docker volume create --label "org.zonectl.test=install-$$")
+site=$(docker volume create --label "org.zonectl.test=install-$$")
+db=$(docker run --pull never --rm -d --network none --name zonectl-install-db-$$ \
+ --tmpfs /var/lib/postgresql/data -v "$socket:/var/run/postgresql" \
+ -e POSTGRES_HOST_AUTH_METHOD=trust "$pg" -c listen_addresses=)
+for i in $(seq 1 60);do
+ if docker exec "$db" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q';then break;fi
+ sleep 1
+done
+docker exec "$db" pg_isready -q
+docker run --pull never --rm --network none --entrypoint sh -v "$site:/site" -i "$pg" -ec '
+ umask 077
+ cat >/site/plan.csv
+ chown -R 65532:65532 /site
+ chmod 700 /site
+' <lab/plan.csv
+docker run --pull never --rm --read-only --network none --cap-drop ALL "$initial" schema | docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U postgres
+docker run --pull never --rm --network none --read-only --cap-drop ALL -v "$site:/site" "$initial" init /usr/share/zonectl/site.json /site/identity
+start(){
+ instance=$((instance+1))
+ api=$(docker run --pull never --rm -d --name zonectl-install-api-$$-$instance --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges -v "$site:/site:ro" -v "$socket:/var/run/postgresql:ro" \
+  -e 'ZONECTL_DB=host=/var/run/postgresql user=zonectl_runtime dbname=postgres sslmode=disable' \
+  -e ZONECTL_TOKEN_FILE=/site/identity/operator.token "$1" serve /site/identity/server.json)
+ test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{len .HostConfig.PortBindings}}' "$api")" = 'none true 0'
+ for i in $(seq 1 10);do
+  if docker exec "$api" zonectl identity >/dev/null 2>&1;then return;fi
+  sleep 1
+ done
+ docker logs --tail 10 "$api"
+ exit 1
+}
+stop(){
+ stop_owned "$api"
+ api=
+}
+start "$initial"
+docker exec "$api" zonectl inventory | docker exec -i "$db" grep -q '"Plan":null'
+docker exec "$api" zonectl refresh /site/plan.csv >/dev/null
+history=$(docker exec "$api" zonectl history)
+echo "$history" | grep -q 'plotter.lab.test.'
+stop
+echo 'PASS nonroot network-disabled site with database over Unix socket'
+for image in "$new" "$initial";do
+ start "$image"
+ test "$(docker exec "$api" zonectl history)" = "$history"
+ stop
+ echo "PASS retained exact history after replacement with $image"
+done
+test "$(docker exec "$db" psql -XAt -U postgres -c 'SELECT count(*) FROM zonectl.events')" = 1
+echo 'PASS API removal preserved the database'

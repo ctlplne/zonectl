@@ -1,0 +1,14 @@
+#!/bin/sh
+# Build by content ID only. Do not contact a registry or publish a tag.
+set -eu
+cd "$(dirname "$0")/.."
+(cd build/package && shasum -a 256 -c SHA256SUMS)
+source_id=$(git rev-parse HEAD)
+epoch=$(git show -s --format=%ct HEAD)
+test "$source_id" = "$(python3 -c 'import json; print(json.load(open("build/package/build.json"))["source"])')"
+docker build --network none --pull=false --provenance=false --build-arg SOURCE_DATE_EPOCH="$epoch" \
+ --build-arg ZONECTL_SOURCE="$source_id" --iidfile build/zonectl.iid -f packaging/Containerfile build/package
+id=$(cat build/zonectl.iid)
+test "$(docker image inspect --format '{{.Config.User}}' "$id")" = '65532:65532'
+docker run --pull never --rm --read-only --network none --cap-drop ALL "$id" --help
+echo "Built $id"
