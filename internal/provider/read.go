@@ -39,13 +39,22 @@ type Zone struct {
 		}
 	}
 }
+type option4 struct{ Name, Data string }
 type Config4 struct {
 	Dhcp4 struct {
+		Classes []struct {
+			Name    string
+			Options []option4 `json:"option-data"`
+		} `json:"client-classes"`
 		Subnets []struct {
-			Lifetime     int                           `json:"valid-lifetime"`
-			Renew        int                           `json:"renew-timer"`
-			Rebind       int                           `json:"rebind-timer"`
-			Options      []struct{ Name, Data string } `json:"option-data"`
+			Lifetime int       `json:"valid-lifetime"`
+			Renew    int       `json:"renew-timer"`
+			Rebind   int       `json:"rebind-timer"`
+			Options  []option4 `json:"option-data"`
+			Relay    struct {
+				Addresses []string `json:"ip-addresses"`
+				Legacy    string   `json:"ip-address"`
+			}
 			ID           int
 			Subnet       string
 			Pools        []struct{ Pool string }
@@ -222,11 +231,8 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	}
 	d.Prefix = sub.Subnet
 	d.Lifetime, d.Renew, d.Rebind = sub.Lifetime, sub.Renew, sub.Rebind
-	d.Options = map[string]string{}
-	for _, opt := range sub.Options {
-		if opt.Name == "domain-name" || opt.Name == "domain-name-servers" {
-			d.Options[opt.Name] = opt.Data
-		}
+	if err := conf.policy(&d); err != nil {
+		return ddi.DHCP{}, err
 	}
 	for _, p := range sub.Pools {
 		d.Pools = append(d.Pools, p.Pool)
@@ -236,6 +242,48 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	}
 	return d, nil
 }
+
+// Surface only the documented option subset. Classification expressions
+// can contain client identifiers and are covered by the settings digest.
+func options4(opts []option4) map[string]string {
+	out := map[string]string{}
+	for _, opt := range opts {
+		switch opt.Name {
+		case "domain-name", "domain-name-servers", "routers", "ntp-servers":
+			out[opt.Name] = opt.Data
+		}
+	}
+	return out
+}
+func (conf Config4) policy(d *ddi.DHCP) error {
+	if len(conf.Dhcp4.Subnets) != 1 {
+		return errors.New("expected one subnet")
+	}
+	sub := conf.Dhcp4.Subnets[0]
+	d.Options = options4(sub.Options)
+	if sub.Relay.Legacy != "" {
+		return errors.New("unsupported legacy relay configuration")
+	}
+	seen := map[string]bool{}
+	for _, r := range sub.Relay.Addresses {
+		ip, err := netip.ParseAddr(r)
+		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || seen[r] {
+			return errors.New("invalid or duplicate DHCPv4 relay")
+		}
+		seen[r] = true
+		d.Relays = append(d.Relays, r)
+	}
+	classes := map[string]bool{}
+	for _, class := range conf.Dhcp4.Classes {
+		if strings.TrimSpace(class.Name) == "" || classes[class.Name] {
+			return errors.New("invalid or duplicate client class")
+		}
+		classes[class.Name] = true
+		d.Classes = append(d.Classes, ddi.ClientClass{Name: class.Name, Options: options4(class.Options)})
+	}
+	return nil
+}
+
 func (c Config) Leases(ctx context.Context) ([]ddi.Lease, error) {
 	var result LeaseList
 	if err := c.kea(ctx, "lease4-get-all", map[string]any{"subnets": []int{c.Scope.SubnetID}}, &result); err != nil {

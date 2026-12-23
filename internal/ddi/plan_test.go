@@ -25,6 +25,16 @@ func TestPropose(t *testing.T) {
 			t.Fatal(bad)
 		}
 	}
+	s.Network.Relays = []string{"192.0.2.1"}
+	if _, err := try(); err == nil {
+		t.Fatal("managed grant ignored relay policy")
+	}
+	s.Network.Relays = nil
+	s.Network.Classes = []ClientClass{{Name: "LabPrint"}}
+	if _, err := try(); err == nil {
+		t.Fatal("managed grant ignored class policy")
+	}
+	s.Network.Classes = nil
 	existing = append(existing, plan.Claim)
 	if _, err := try(); err == nil {
 		t.Fatal("duplicate identity")

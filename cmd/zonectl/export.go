@@ -49,6 +49,9 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 				"Provider credentials, signing material, server defaults, hook settings and transfer policy are not portable.",
 				"The DHCP profile includes IPv4 subnet, pools, MAC reservations, timers and local domain and resolver options only.",
 			}}
+		if len(snap.Network.Relays) > 0 || len(snap.Network.Classes) > 0 {
+			bundle.Exceptions = append(bundle.Exceptions, "Relays and client classes require manual migration. Class tests, relay process configuration and option inheritance are not reconstructed.")
+		}
 		for _, r := range snap.Records {
 			if r.HasComments || len(r.Disabled) > 0 {
 				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s has comments or disabled records requiring manual review", r.Name, r.Type))

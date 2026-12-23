@@ -42,6 +42,16 @@ async function main() {
   const history=JSON.parse(readFileSync(file,'utf8'))
   assert.equal(history.at(-1).Kind,'refresh')
   assert.equal(history.at(-1).Body.Plan[0].Address,'192.0.2.45')
+  if(process.argv[2]==='relay'){
+   await page.getByText('DHCP relay and client policy',{exact:true}).waitFor()
+   assert.match(await page.locator('#relay-coverage').innerText(),/192\.0\.2\.1/)
+   const policy=await page.locator('#policy-options').innerText()
+   assert.match(policy,/routers = 192\.0\.2\.1/)
+   assert.match(policy,/Client class LabPrint/)
+   assert.match(policy,/ntp-servers = 192\.0\.2\.10/)
+   assert.match(await page.locator('#findings').innerText(),/policy is read-only/)
+   console.log('PASS Kea relay address, subnet options, class and read-only coverage')
+  }
   if(process.argv[2]==='views'){
    await page.getByText('DNS views',{exact:true}).waitFor()
    assert.equal(await page.locator('#viewResults tbody tr').count(),3)

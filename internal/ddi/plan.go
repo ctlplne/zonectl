@@ -84,6 +84,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if len(s.Plan) == 0 || !s.Complete(now) {
 		return plan, missing
 	}
+	if len(s.Network.Relays) > 0 || len(s.Network.Classes) > 0 {
+		return plan, errors.New("this relay or client class policy is read-only")
+	}
 	lo, hi, err := delegated.Addresses(s.Scope, s.Network.Pools)
 	if err != nil {
 		return plan, err

@@ -1,0 +1,2 @@
+FROM zonectl-lab:dual
+RUN test -x /usr/sbin/policy-rc.d && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends isc-dhcp-relay=4.4.3-P1-2 && apt-get clean

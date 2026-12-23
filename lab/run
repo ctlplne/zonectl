@@ -10,9 +10,12 @@ project=org.zonectl.lab
 owner=isolated-v1
 image=zonectl-lab:bookworm
 topology=pair
+relay=no
+forward=net.ipv6.conf.all.forwarding=1
 case "${1:-}" in
  dual) image=zonectl-lab:dual ;;
  routed) image=zonectl-lab:dual;topology=routed ;;
+ relay) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
 esac
 if [ "${1:-}" = clean ]; then
  for c in "$leaf" "$client" "$server"; do
@@ -56,11 +59,11 @@ test -x build/zonectl-linux
 if [ "${1:-}" != boot ];then
 docker image inspect "$image" >/dev/null
 docker network create --driver bridge --internal --ipv6=false --subnet 198.51.100.0/24 \
- --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" --label "org.zonectl.topology=$topology" "$net"
+ --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" --label "org.zonectl.topology=$topology" --label "org.zonectl.relay=$relay" "$net"
 docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
 if [ "$topology" = routed ];then
  docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
-  --sysctl net.ipv6.conf.all.forwarding=1 --cap-add NET_ADMIN "$image"
+  --sysctl "$forward" --cap-add NET_ADMIN "$image"
  docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 \
   --cap-add NET_ADMIN "$image"
 else
@@ -72,13 +75,24 @@ assert_isolated "eth0 lo"
 # Only point-to-point encapsulated Ethernet crosses the internal bridge.
 docker exec "$server" ip link add ddi0 type gretap local 198.51.100.10 remote 198.51.100.11 dev eth0
 docker exec "$client" ip link add ddi0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
-docker exec "$server" ip address add 192.0.2.10/24 dev ddi0
+if [ "$relay" = yes ];then
+ docker exec "$server" ip address add 198.18.0.1/30 dev ddi0
+ docker exec "$server" ip address add 192.0.2.10/24 dev ddi0 noprefixroute
+ docker exec "$client" ip address add 198.18.0.2/30 dev ddi0
+else
+ docker exec "$server" ip address add 192.0.2.10/24 dev ddi0
+fi
 for c in "$server" "$client";do docker exec "$c" ip link set ddi0 up;done
 if [ "$topology" = routed ];then
  docker exec "$client" ip link add down0 type gretap local 198.51.100.11 remote 198.51.100.12 dev eth0
  docker exec "$leaf" ip link add lan0 type gretap local 198.51.100.12 remote 198.51.100.11 dev eth0
  docker exec "$client" ip link set down0 up
  docker exec "$leaf" ip link set lan0 up
+ if [ "$relay" = yes ];then
+  docker exec "$client" ip address add 192.0.2.1/24 dev down0
+  docker exec "$client" ip route add 192.0.2.10/32 via 198.18.0.1 dev ddi0
+  docker exec "$server" ip route add 192.0.2.0/24 via 198.18.0.2 dev ddi0
+ fi
 fi
 assert_isolated
 docker cp lab "$server:/lab"
@@ -95,5 +109,5 @@ replicas=no
 if [ "${1:-}" = replicas ];then replicas=yes;fi
 views=no
 if [ "${1:-}" = views ];then views=yes;fi
-docker exec -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
+docker exec -e RELAY="$relay" -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
 docker exec "$server" sh /lab/check

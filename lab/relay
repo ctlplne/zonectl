@@ -1,0 +1,98 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.relay"}}' zonectl-ddi-v1)" = yes
+router=zonectl-ddi-device
+leaf=zonectl-ddi-downstream
+server=zonectl-ddi-service
+docker exec "$router" sh -ec '
+ test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
+ ip -4 addr show down0 | grep -F "192.0.2.1/24"
+ ip -4 addr show ddi0 | grep -F "198.18.0.2/30"
+ test ! -f /run/relay.pid
+'
+docker cp lab/relay-hook "$leaf:/run/relay-hook"
+start(){
+ docker exec -d "$router" sh -ec 'echo $$ >/run/relay.pid; exec dhcrelay -4 -d --no-pid -a -id down0 -iu ddi0 198.18.0.1 >>/run/relay.log 2>&1'
+ sleep 1
+ docker exec "$router" sh -ec 'test "$(cat /proc/$(cat /run/relay.pid)/comm)" = dhcrelay || { tail /run/relay.log;exit 1; }'
+}
+stop(){
+ docker exec "$router" sh -ec '
+  pid=$(cat /run/relay.pid)
+  test "$(cat /proc/$pid/comm)" = dhcrelay
+  kill -TERM "$pid"
+  unlink /run/relay.pid
+ '
+}
+client(){
+ docker exec "$leaf" sh -ec '
+  test ! -f /run/station.pid || ! kill -0 "$(cat /run/station.pid)" 2>/dev/null
+  ip -4 address flush dev lan0
+  ip link set lan0 down
+  ip link set lan0 address "$1"
+  ip link set lan0 up
+  : >/run/relayed
+  : >/run/station.leases
+  printf "send vendor-class-identifier \"%s\";\nalso request ntp-servers;\n" "$2" >/run/station.conf
+ ' sh "$1" "$2"
+ docker exec -d "$leaf" sh -ec 'echo $$ >/run/station.pid; exec dhclient -4 -d -v -pf /run/leaf.pid -lf /run/station.leases -cf /run/station.conf -sf /run/relay-hook lan0 >/run/station.log 2>&1'
+}
+wait_for(){
+ docker exec "$leaf" sh -ec '
+  for n in $(seq 1 45);do
+   latest=$(grep "^$1 " /run/relayed | tail -1 | cut -d" " -f8)
+   if [ "${latest:-0}" -gt "${4:-0}" ];then break;fi
+   sleep 1
+  done
+  cat /run/relayed
+  if grep -q "station.conf line" /run/station.log;then tail -20 /run/station.log;exit 1;fi
+  grep -Eq "^$1 $2 192[.]0[.]2[.]10 lab[.]test 192[.]0[.]2[.]1 $3 198[.]18[.]0[.]1 " /run/relayed || { tail -15 /run/station.log;exit 1; }
+  test "${latest:-0}" -gt "${4:-0}"
+  test -z "$(ip route show default)"
+  test "$(dig +short +time=2 +tries=1 @192.0.2.10 plotter.lab.test A)" = 192.0.2.46
+ ' sh "$@"
+}
+start
+client 02:00:00:00:00:45 zonectl-print
+wait_for BOUND '192[.]0[.]2[.]46' '192[.]0[.]2[.]10'
+stop
+stopped=$(docker exec "$router" date +%s)
+wait_for RENEW '192[.]0[.]2[.]46' '192[.]0[.]2[.]10' "$stopped"
+echo 'PASS relayed reserved client received class-specific options and renewed directly during relay loss'
+docker exec "$leaf" sh -ec '
+ pid=$(cat /run/station.pid)
+ test "$(cat /proc/$pid/comm)" = dhclient
+ kill -KILL "$pid"
+ unlink /run/station.pid
+'
+client 02:00:00:00:00:47 zonectl-other
+sleep 5
+docker exec "$leaf" sh -ec 'grep -q DHCPDISCOVER /run/station.log; test ! -s /run/relayed'
+echo 'PASS a fresh broadcast did not bypass the missing relay'
+start
+wait_for BOUND '192[.]0[.]2[.]1[0-4][0-9]' none
+wait_for RENEW '192[.]0[.]2[.]1[0-4][0-9]' none
+echo 'PASS relay restored, dynamic client acquired and renewed without the print class option'
+./lab/run verify
+docker exec "$router" sh -ec '
+ grep -q "Forwarded BOOTREQUEST for 02:00:00:00:00:45 to 198.18.0.1" /run/relay.log
+ grep -q "Forwarded BOOTREQUEST for 02:00:00:00:00:47 to 198.18.0.1" /run/relay.log
+ grep -q "BOOTREPLY giaddr: 192.0.2.1" /run/relay.log
+'
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl refresh /lab/plan.csv >/run/relayed-inventory
+jq -e '.Snapshot.Network |
+ .Relays==["192.0.2.1"] and .Options.routers=="192.0.2.1" and
+ .Classes==[{"Name":"LabPrint","Options":{"ntp-servers":"192.0.2.10"}}] and
+ any(.Leases[]; .Device=="02:00:00:00:00:47" and .State==0 and .End>now)' /run/relayed-inventory
+if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/blocked 2>/dev/null;then exit 1;fi
+grep -q 'relay or client class policy is read-only' /run/blocked
+zonectl changes | jq -e '.==[]'
+zonectl export >/run/relay-export
+jq -e 'any(.Exceptions[]; contains("Relays and client classes require manual migration")) and .Inventory.Network.Relays==["192.0.2.1"]' /run/relay-export
+if grep -q 'zonectl-print' /run/relay-export;then exit 1;fi
+echo 'PASS observed relay and class options, proposal stopped, export identified manual migration'
+INNER

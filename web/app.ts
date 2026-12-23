@@ -4,7 +4,9 @@ type Answer = {TTL:number,NegativeTTL?:number,Server:string, Name:string, Type:s
 type Lease = {Device:string, Address:string, End:number, State:number}
 type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:string}
 type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer[],Serials:{Zone:string,Primary:number|null,Secondary:number|null}[]}
-type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:{Leases:Lease[]},Answers:Answer[]},Findings:Finding[]}
+type OptionSet = Record<string,string>
+type PolicyClass = {Name:string,Options:OptionSet}
+type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:{Leases:Lease[],Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[]},Answers:Answer[]},Findings:Finding[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -50,6 +52,16 @@ function render(){
   if(!fresh(x))node.className='bad'
   return node
  }))
+ const {Relays=[],Options={},Classes=[]}=s.Network
+ const hasPolicy=Relays.length>0||Classes.length>0
+ el('dhcp-path').hidden=!hasPolicy
+ if(hasPolicy){
+  const src=s.Sources.find(x=>x.System==='Kea subnet')
+  const relays=Relays.length?'Relay addresses '+Relays.join(', '):'No explicit relay addresses in this subnet'
+  el('relay-coverage').textContent=relays+' · '+(src&&fresh(src)?'Observed '+src.Observed:'Expired. Save fresh observations.')
+  const describe=(set:OptionSet)=>Object.entries(set).map(([name,value])=>name+' = '+value).join('\n')||'No supported values'
+  table('policy-options',['Applied at','Configured options'],[['Subnet',describe(Options)],...Classes.map(c=>['Client class '+c.Name,describe(c.Options)])])
+ }
  const secondary=s.Replication
  el('replication').hidden=!secondary
  if(secondary){

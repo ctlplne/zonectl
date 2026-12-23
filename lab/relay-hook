@@ -1,0 +1,14 @@
+#!/bin/sh
+# Only configure the isolated downstream link. Ignore any default route option.
+set -eu
+test "$interface" = lan0
+case "$reason" in
+ BOUND|RENEW|REBIND|REBOOT)
+  test "$new_routers" = 192.0.2.1
+  ip address replace "$new_ip_address/24" dev lan0
+  ip route replace 192.0.2.10/32 via 192.0.2.1 dev lan0
+  ip route replace 198.18.0.1/32 via 192.0.2.1 dev lan0
+  printf '%s %s %s %s %s %s %s %s\n' "$reason" "$new_ip_address" "$new_domain_name_servers" "$new_domain_name" "$new_routers" "${new_ntp_servers:-none}" "$new_dhcp_server_identifier" "$(date +%s)" >>/run/relayed
+ ;;
+ EXPIRE|FAIL|RELEASE|STOP) ip -4 address flush dev lan0 ;;
+esac

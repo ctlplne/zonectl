@@ -41,7 +41,13 @@ type Lease struct {
 	Start, End      int64
 	State           int
 }
+type ClientClass struct {
+	Name    string
+	Options map[string]string
+}
 type DHCP struct {
+	Relays                       []string      `json:",omitempty"`
+	Classes                      []ClientClass `json:",omitempty"`
 	Lifetime, Renew, Rebind      int
 	Options                      map[string]string
 	ConfigDigest, SettingsDigest string
@@ -173,6 +179,9 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		if !r.ManagedType {
 			add(Assignment{Name: r.Name}, "PowerDNS", r.Type+" is outside adapter coverage", "Retain this record at the provider.")
 		}
+	}
+	if len(s.Network.Relays) > 0 || len(s.Network.Classes) > 0 {
+		add(Assignment{}, "Kea subnet", "Relay or client class policy is read-only.", "Confirm the relay path and actual options on a client before changing Kea.")
 	}
 	seen := map[string]bool{}
 	for _, a := range s.Plan {

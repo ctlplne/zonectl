@@ -135,6 +135,25 @@ Immediately after the second verified client is running, use `./lab/restart` to 
 
 Only the lab profile can be restored. It covers two zones, A, PTR, TXT, SOA, NS, one IPv4 subnet and MAC reservations with its timers and resolver options. Disabled records and record comments stop the restore. Other provider-specific settings, signing state, hooks, credentials, active lease migration and approval history import require separate work. No launch, recovery or human qualification is claimed beyond the recorded tests.
 
+## Relay and class-specific DHCPv4 options
+
+Build the dual image below first. The relay derivative adds the Debian ISC relay 4.4.3-P1-2 with automatic startup disabled. Use a clean lab.
+
+```sh
+docker build --pull=false -t zonectl-lab:relay4-4.4.3-p1-2 - < lab/Dockerfile.relay
+make lab-bin
+./lab/run relay
+./lab/relay
+./lab/browser relay
+make clean-lab
+```
+
+The three private guests are a server, a router running dhcrelay and a station. The server uses UDP for relayed requests. The client segment 192.0.2.0/24 reaches Kea over the private 198.18.0.0/30 transit link. The guest hook installs only specific routes to the lab DNS and DHCP addresses. No guest default route is installed.
+
+A client in the LabPrint class receives its MAC reservation, subnet router and DNS options and a class-specific NTP address. With the relay stopped, this client still has a route for unicast renewal. A second client on the same segment must wait for the relay before it can discover a server. Its dynamic lease lacks the NTP option. These results describe the two observed clients. An option in configuration cannot prove that other clients received it.
+
+Review **DHCP relay and client policy** or the Relays, Classes and Options fields in the saved network snapshot. The connector projects selected options and names from a dedicated subnet. It omits classification expressions and unrelated option contents. Relay or class configuration disables managed proposals. Configuration export flags manual migration and the synthetic restore refuses these profiles. Shared network support and general option precedence are pending.
+
 ## Dual-stack observation
 
 Build the IPv4 image first. Then run `docker build --pull=false -f lab/Dockerfile.dual -t zonectl-lab:dual lab`. From a clean lab use `make lab-bin`, `./lab/run dual`, `./lab/dual`, `./lab/browser dual` and `make clean-lab`. The second image adds Kea DHCPv6 2.2.0-6. Only the private ddi0 tunnel carries DHCPv6. No router advertisement daemon runs. The harness adds an on-link route for the IPv6 resolver inside the client container.
