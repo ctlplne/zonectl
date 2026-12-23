@@ -52,3 +52,21 @@ end
   exact_fields(detail,expected)
 end
 puts "PASS eight closed JSON action shapes"
+require_relative 'response'
+answer=schemas.fetch('Answer')
+valid={'Server'=>'resolver','Name'=>'unit.lab.test.','Type'=>'A','Values'=>nil,'TTL'=>0,
+       'NegativeTTL'=>30,'Status'=>'NXDOMAIN',
+       'Source'=>{'System'=>'resolver','Location'=>'lab/internal','Problem'=>'',
+         'Observed'=>'2026-12-23T12:00:00Z','Expires'=>'2026-12-23T12:00:30Z'}}
+check_schema(answer, valid, 'answer')
+bad=[valid.reject{|k,_|k=='Name'}, valid.merge('Source'=>{}), valid.merge('TTL'=>-1),
+     valid.merge('NegativeTTL'=>'30'), valid.merge('Values'=>[1]), valid.merge('extra'=>true)]
+bad.each do |sample|
+  begin
+    check_schema(answer, sample, 'answer')
+  rescue RuntimeError
+    next
+  end
+  raise 'invalid response accepted'
+end
+puts 'PASS malformed response regression cases'

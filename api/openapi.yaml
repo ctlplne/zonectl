@@ -58,8 +58,8 @@ paths:
                     Name: {type: string}
                     Owner: {type: string}
                     Expected: {type: string, format: ipv4}
-                    Authority: {type: object}
-                    Resolver: {type: object}
+                    Authority: {$ref: '#/components/schemas/Answer'}
+                    Resolver: {$ref: '#/components/schemas/Answer'}
                     Matched: {type: boolean}
                     Explanation: {type: string}
                     RecheckAfter: {type: [string, 'null'], format: date-time}
@@ -338,7 +338,7 @@ paths:
                 properties:
                   Format: {const: zonectl.local/v1}
                   Created: {type: string, format: date-time}
-                  Inventory: {type: object}
+                  Inventory: {$ref: '#/components/schemas/Snapshot'}
                   Ownership: {type: array, items: {$ref: '#/components/schemas/Work'}}
                   History: {type: array, items: {$ref: '#/components/schemas/Event'}}
                   Exceptions: {type: array, items: {type: string}}
@@ -361,6 +361,144 @@ components:
             unevaluatedProperties: false
   schemas:
     ID: {type: string, pattern: '^[a-zA-Z0-9_-]{8,80}$'}
+    Source:
+      type: object
+      required: [System, Location, Observed, Expires, Problem]
+      properties:
+        System: {type: string}
+        Location: {type: string}
+        Observed: {type: string, format: date-time}
+        Expires: {type: string, format: date-time}
+        Problem: {type: string, description: A nonempty problem invalidates the observation.}
+    Site:
+      type: object
+      required: [Tenant, Site, Domain, View, Prefix, Zone, Reverse, SubnetID]
+      properties:
+        Tenant: {type: string}
+        Site: {type: string}
+        Domain: {type: string}
+        View: {type: string}
+        Prefix: {type: string}
+        Zone: {type: string}
+        Reverse: {type: string}
+        SubnetID: {type: integer}
+    Assignment:
+      type: object
+      required: [Address, Name, Device, Owner]
+      properties:
+        Address: {type: string}
+        Name: {type: string}
+        Device: {type: string}
+        Owner: {type: string}
+        Tags: {type: string}
+    Strings:
+      type: [array, 'null']
+      items: {type: string}
+    Answer:
+      type: object
+      required: [Server, Name, Type, Values, TTL, Status, Source]
+      properties:
+        Server: {type: string}
+        Name: {type: string}
+        Type: {type: string}
+        Values: {$ref: '#/components/schemas/Strings'}
+        TTL: {type: integer, minimum: 0, description: Minimum positive answer TTL in seconds}
+        NegativeTTL: {type: integer, minimum: 0, description: Negative cache interval from the enclosing SOA when observed}
+        Status: {type: string}
+        Source: {$ref: '#/components/schemas/Source'}
+    RRSet:
+      type: object
+      required: [HasComments, Zone, Name, Type, TTL, Values, Disabled, ManagedType]
+      properties:
+        HasComments: {type: boolean}
+        Zone: {type: string}
+        Name: {type: string}
+        Type: {type: string}
+        TTL: {type: integer, minimum: 0}
+        Values: {$ref: '#/components/schemas/Strings'}
+        Disabled: {$ref: '#/components/schemas/Strings'}
+        ManagedType: {type: boolean, description: Recognized record type only. A separate grant and approval are required to change it.}
+    Kea:
+      type: object
+      required: [Lifetime, Renew, Rebind, Options, ConfigDigest, SettingsDigest, ReservationDigests, Prefix, Pools, Reservations, Leases]
+      properties:
+        DDNS: {type: boolean, description: Present when Kea dynamic DNS is enabled. Check the Kea subnet source and its freshness before interpreting the policy.}
+        HA:
+          type: object
+          required: [Member, Partner, Mode, Role, State, LastState, InTouch]
+          properties:
+            Member: {type: string}
+            Partner: {type: string}
+            Mode: {type: string}
+            Role: {type: string}
+            State: {type: string}
+            LastState: {type: string}
+            InTouch: {type: boolean}
+        Relays: {$ref: '#/components/schemas/Strings'}
+        Classes:
+          type: array
+          items:
+            type: object
+            required: [Name, Options]
+            properties:
+              Name: {type: string}
+              Options: {type: object, additionalProperties: {type: string}}
+        Lifetime: {type: integer}
+        Renew: {type: integer}
+        Rebind: {type: integer}
+        Options: {type: [object, 'null'], additionalProperties: {type: string}}
+        ConfigDigest: {type: string}
+        SettingsDigest: {type: string}
+        ReservationDigests: {$ref: '#/components/schemas/Strings'}
+        Prefix: {type: string}
+        Pools: {$ref: '#/components/schemas/Strings'}
+        Reservations: {type: [array, 'null'], items: {$ref: '#/components/schemas/Assignment'}}
+        Leases:
+          type: [array, 'null']
+          description: Null indicates missing coverage. An empty list alone cannot establish availability.
+          items:
+            type: object
+            required: [Address, Device, Start, End, State]
+            properties:
+              Address: {type: string, format: ipv4}
+              Device: {type: string}
+              Start: {type: integer, description: Client last transaction time in epoch seconds}
+              End: {type: integer, description: Lease or probation expiry in epoch seconds}
+              State: {type: integer, description: 'Kea state. 0 active, 1 declined, 2 expired and reclaimed.'}
+    Snapshot:
+      type: object
+      required: [Scope, Plan, Sources, Records, Network, Answers]
+      properties:
+        Scope: {$ref: '#/components/schemas/Site'}
+        Plan: {type: [array, 'null'], items: {$ref: '#/components/schemas/Assignment'}}
+        Sources: {type: [array, 'null'], items: {$ref: '#/components/schemas/Source'}}
+        Records: {type: [array, 'null'], items: {$ref: '#/components/schemas/RRSet'}}
+        Network: {$ref: '#/components/schemas/Kea'}
+        Answers: {type: [array, 'null'], items: {$ref: '#/components/schemas/Answer'}}
+        Peer:
+          type: object
+          required: [Source, Network]
+          properties:
+            Source: {$ref: '#/components/schemas/Source'}
+            Network: {$ref: '#/components/schemas/Kea'}
+        Replication:
+          type: object
+          description: Present when a secondary is configured. Compare both zones, selected answers, and observation expiry.
+          required: [Primary, Secondary, Source, Serials, Answers]
+          properties:
+            Primary: {type: string}
+            Secondary: {type: string}
+            Source: {$ref: '#/components/schemas/Source'}
+            Serials:
+              type: array
+              items:
+                type: object
+                required: [Zone, Primary, Secondary]
+                properties:
+                  Zone: {type: string}
+                  Primary: {type: [integer, 'null']}
+                  Secondary: {type: [integer, 'null']}
+            Answers: {type: [array, 'null'], items: {$ref: '#/components/schemas/Answer'}}
     Decision:
       type: object
       required: [ID, Revision]
@@ -377,6 +515,13 @@ components:
         Request: {type: string}
         Body: {type: object}
         Occurred: {type: string, format: date-time}
+    Removal:
+      type: object
+      required: [Before, Remove, After]
+      properties:
+        Before: {$ref: '#/components/schemas/RRSet'}
+        Remove: {type: string}
+        After: {$ref: '#/components/schemas/Strings'}
     Work:
       type: object
       required: [State, Revision, Plan]
@@ -385,15 +530,42 @@ components:
         Revision: {type: string}
         Plan:
           type: object
-          required: [ID, Claim, Scope, Steps]
+          required: [ID, Requester, Reason, RetireOn, Claim, Scope, Steps, Prerequisites, Retirement]
           properties:
             ID: {$ref: '#/components/schemas/ID'}
-            Claim: {type: object}
-            Scope: {type: object}
-            Steps: {type: array, items: {type: object}}
+            Requester: {type: string}
+            Reason: {type: string}
+            RetireOn: {type: string, format: date}
+            Secondary: {type: string}
+            Claim: {$ref: '#/components/schemas/Assignment'}
+            Scope: {$ref: '#/components/schemas/Site'}
+            Prerequisites: {type: string}
+            Steps:
+              type: array
+              items:
+                type: object
+                required: [Provider, Target, Before, After, Recovery]
+                properties:
+                  Provider: {type: string}
+                  Target: {type: string}
+                  Before: {type: string}
+                  After: {type: string}
+                  Recovery: {type: string}
+            Retirement:
+              type: [object, 'null']
+              required: [Original, ReservationDigest, SettingsDigest, Forward, Reverse, HoldSeconds]
+              properties:
+                Original: {type: string}
+                ReservationDigest: {type: string}
+                SettingsDigest: {type: string}
+                Forward: {$ref: '#/components/schemas/Removal'}
+                Reverse: {$ref: '#/components/schemas/Removal'}
+                HoldSeconds: {type: integer}
         Hold:
           type: object
+          required: [ID, LeaseUntil, CacheUntil, HoldUntil, Reasons]
           properties:
+            ID: {type: string}
             LeaseUntil: {type: integer}
             CacheUntil: {type: integer}
             HoldUntil: {type: integer}
@@ -422,25 +594,15 @@ components:
             type: object
             required: [Snapshot, Findings]
             properties:
-              Snapshot:
-                type: object
-                properties:
-                  Replication:
-                    type: object
-                    description: Present when a secondary is configured. Compare both zones, selected answers, and observation expiry.
-                    required: [Primary, Secondary, Source, Serials, Answers]
-                    properties:
-                      Primary: {type: string}
-                      Secondary: {type: string}
-                      Source: {type: object}
-                      Serials:
-                        type: array
-                        items:
-                          type: object
-                          required: [Zone, Primary, Secondary]
-                          properties:
-                            Zone: {type: string}
-                            Primary: {type: [integer, 'null']}
-                            Secondary: {type: [integer, 'null']}
-                      Answers: {type: [array, 'null'], items: {type: object}}
-              Findings: {type: array, items: {type: object}}
+              Snapshot: {$ref: '#/components/schemas/Snapshot'}
+              Findings:
+                type: array
+                items:
+                  type: object
+                  required: [Address, Name, Source, Problem, Action]
+                  properties:
+                    Address: {type: string}
+                    Name: {type: string}
+                    Source: {type: string}
+                    Problem: {type: string}
+                    Action: {type: string}
