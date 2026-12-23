@@ -90,7 +90,7 @@ func ReservationDigest(n DHCP, a Assignment) (string, error) {
 	return digest, nil
 }
 func (s Snapshot) Complete(now time.Time) bool {
-	if s.ReplicaProblem(now) != "" || len(s.Sources) != 4 || s.Network.Prefix != s.Scope.Prefix || s.Network.Leases == nil {
+	if s.PeerProblem(now) != "" || s.ReplicaProblem(now) != "" || len(s.Sources) != 4 || s.Network.Prefix != s.Scope.Prefix || s.Network.Leases == nil {
 		return false
 	}
 	expected := []string{"PowerDNS " + s.Scope.Zone, "PowerDNS " + s.Scope.Reverse, "Kea subnet", "Kea leases"}

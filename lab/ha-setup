@@ -1,0 +1,72 @@
+#!/bin/sh
+# Install the stock hot-standby configuration only in the three-guest lab.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' zonectl-ddi-v1)" = ha
+primary=zonectl-ddi-service
+standby=zonectl-ddi-downstream
+uid=$(docker exec "$primary" id -u zonectl_runtime)
+docker cp lab/guard.py "$standby:/run/observer.py"
+docker exec -d -e HA_OBSERVER_UID="$uid" "$standby" sh -ec 'exec python3 /run/observer.py >/run/observer.log 2>&1'
+docker exec "$primary" sh -ec '
+ test ! -e /run/kea/site-template
+ pid=$(cat /run/kea.pid)
+ test "$(cat /proc/$pid/comm)" = kea-dhcp4
+ cp /run/kea/kea.conf /run/kea/site-template
+ kill -TERM "$pid"
+'
+docker exec "$primary" cat /run/kea/site-template | docker exec -i "$standby" sh -ec '
+ umask 077
+ mkdir -p /run/kea
+ cat >/run/kea/site-template
+'
+for peer in "$primary" "$standby";do
+ if [ "$peer" = "$primary" ];then role=first;dev=ddi0;addr=198.18.1.1;else role=second;dev=lan0;addr=198.18.1.2;fi
+ docker exec -i -e ROLE="$role" -e DEV="$dev" -e ADDR="$addr" "$peer" sh -es <<'INNER'
+umask 077
+hook=$(find /usr/lib -name libdhcp_ha.so | head -1)
+test -n "$hook"
+ip -4 address show dev ha0 | grep -F "$ADDR/30"
+jq --arg self "$ROLE" --arg dev "$DEV" --arg hook "$hook" '
+ .Dhcp4 |= (
+   .["interfaces-config"].interfaces=[$dev] |
+   .["multi-threading"]={"enable-multi-threading":false} |
+   .["hooks-libraries"]+=[{"library":$hook,"parameters":{"high-availability":[{
+     "this-server-name":$self,"mode":"hot-standby",
+     "heartbeat-delay":1000,"max-response-delay":5000,"max-ack-delay":3000,"max-unacked-clients":1,
+     "peers":[{"name":"first","role":"primary","url":"http://198.18.1.1:8000/","auto-failover":true},
+              {"name":"second","role":"standby","url":"http://198.18.1.2:8000/","auto-failover":true}]
+   }]}}]
+ )' /run/kea/site-template >/run/kea/kea.conf
+jq -n --arg ip "$ADDR" '{"Control-agent":{"http-host":$ip,"http-port":8000,
+ "control-sockets":{"dhcp4":{"socket-type":"unix","socket-name":"/run/kea/dhcp4.sock"}}}}' >/run/kea/agent.conf
+kea-dhcp4 -t /run/kea/kea.conf >/run/test-ha.log 2>&1 || { tail /run/test-ha.log;exit 1; }
+kea-ctrl-agent -t /run/kea/agent.conf >/run/test-agent.log 2>&1 || { tail /run/test-agent.log;exit 1; }
+kea-ctrl-agent -c /run/kea/agent.conf >/run/agent.log 2>&1 &
+echo $! >/run/agent.pid
+INNER
+done
+for peer in "$primary" "$standby";do
+ docker exec "$peer" sh -ec '
+  kea-dhcp4 -c /run/kea/kea.conf >/run/kea-ha.log 2>&1 &
+  echo $! >/run/kea.pid
+ '
+done
+for peer in "$primary" "$standby";do
+ docker exec -i "$peer" sh -es <<'INNER'
+for n in $(seq 1 45);do
+ if printf '{"command":"status-get"}' | socat -T 4 - UNIX-CONNECT:/run/kea/dhcp4.sock 2>/dev/null >/run/ha-status &&
+ jq -e '.result==0 and .arguments["high-availability"][0]["ha-servers"].local.state=="hot-standby" and .arguments["high-availability"][0]["ha-servers"].remote["last-state"]=="hot-standby" and .arguments["high-availability"][0]["ha-servers"].remote["in-touch"]==true' /run/ha-status >/dev/null;then
+  jq '.arguments["high-availability"]' /run/ha-status
+  exit 0
+ fi
+ sleep 1
+done
+tail -8 /run/kea-ha.log
+tail -5 /run/agent.log
+jq '.arguments["high-availability"]' /run/ha-status
+exit 1
+INNER
+done
+echo 'PASS hot-standby peers report agreement'

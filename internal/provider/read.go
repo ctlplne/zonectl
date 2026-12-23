@@ -21,6 +21,7 @@ import (
 )
 
 type Config struct {
+	PeerSocket                                string `json:",omitempty"`
 	Views                                     []View `json:",omitempty"`
 	Secondary                                 string `json:",omitempty"`
 	Scope                                     ddi.Scope
@@ -42,6 +43,7 @@ type Zone struct {
 type option4 struct{ Name, Data string }
 type Config4 struct {
 	Dhcp4 struct {
+		Hooks   []hook4 `json:"hooks-libraries"`
 		Classes []struct {
 			Name    string
 			Options []option4 `json:"option-data"`
@@ -82,6 +84,9 @@ type LeaseList struct {
 func (c Config) Validate() error {
 	if err := c.Scope.Validate(); err != nil {
 		return err
+	}
+	if c.PeerSocket != "" && (!strings.HasPrefix(c.PeerSocket, "/") || c.PeerSocket == c.Socket) {
+		return errors.New("use a separate absolute peer socket")
 	}
 	api, e := netip.ParseAddrPort(c.API)
 	if e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
@@ -231,6 +236,11 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	}
 	d.Prefix = sub.Subnet
 	d.Lifetime, d.Renew, d.Rebind = sub.Lifetime, sub.Renew, sub.Rebind
+	status, err := c.haStatus(ctx, conf.Dhcp4.Hooks)
+	if err != nil {
+		return ddi.DHCP{}, err
+	}
+	d.HA = status
 	if err := conf.policy(&d); err != nil {
 		return ddi.DHCP{}, err
 	}
@@ -380,6 +390,9 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 	}
 	read("Kea subnet", func() error { n, e := c.Network(ctx); s.Network = n; return e })
 	read("Kea leases", func() error { leases, e := c.Leases(ctx); s.Network.Leases = leases; return e })
+	if c.PeerSocket != "" {
+		s.Peer = c.peer(ctx)
+	}
 	for _, a := range plan {
 		rev, _ := dns.ReverseAddr(a.Address)
 		for _, auth := range []bool{true, false} {

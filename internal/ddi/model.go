@@ -46,6 +46,7 @@ type ClientClass struct {
 	Options map[string]string
 }
 type DHCP struct {
+	HA                           *KeaStatus    `json:",omitempty"`
 	Relays                       []string      `json:",omitempty"`
 	Classes                      []ClientClass `json:",omitempty"`
 	Lifetime, Renew, Rebind      int
@@ -66,6 +67,7 @@ type Answer struct {
 	Source             Source
 }
 type Snapshot struct {
+	Peer        *KeaPeer     `json:",omitempty"`
 	Replication *Replication `json:",omitempty"`
 	Scope       Scope
 	Plan        []Assignment
@@ -163,6 +165,9 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	out := []Finding{}
 	add := func(a Assignment, src, msg, action string) {
 		out = append(out, Finding{a.Address, a.Name, src, msg, action})
+	}
+	if problem := s.PeerProblem(now); problem != "" {
+		add(Assignment{}, "Kea peer", problem, "Check both control sockets and lease stores before reuse.")
 	}
 	if problem := s.ReplicaProblem(now); problem != "" {
 		add(Assignment{}, "PowerDNS secondary", problem, "Check both authorities and the last transfer before any change.")

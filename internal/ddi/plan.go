@@ -84,6 +84,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if len(s.Plan) == 0 || !s.Complete(now) {
 		return plan, missing
 	}
+	if s.Network.HA != nil || s.Peer != nil {
+		return plan, errors.New("redundant DHCP is read-only")
+	}
 	if len(s.Network.Relays) > 0 || len(s.Network.Classes) > 0 {
 		return plan, errors.New("this relay or client class policy is read-only")
 	}

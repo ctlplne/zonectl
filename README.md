@@ -53,7 +53,7 @@ Run `./lab/db-test` for migration and refusal cases. On an existing read-only la
 
 After a successful `./lab/run`, use `./lab/client discrepancy` and then `./lab/browser leased`. The first runs ISC dhclient on the disposable client's ddi0 interface and observes BOUND and RENEW. The second uses a clean Chromium profile inside the server namespace to compare the Facilities plan, live lease and DNS answers. Use `./lab/observer` to stop and restore the local recursor, then `make clean-lab`. Run the import digest check before starting the client, since legitimate renewals change the lease store.
 
-The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. The standard fixture admits only two labelled containers. The routed fixture below adds a third isolated client. A point-to-point GRETAP link carries 192.0.2.0/24 Ethernet frames between their private namespaces. NET_ADMIN is scoped to these containers, with no host network, published ports or default routes. No host resolver files are mounted. The client hook configures only ddi0. Stop if the isolation assertions fail. PowerDNS Authoritative listens on 5300, the recursor on 53 and Kea on ddi0. A lab-only read filter logs request verbs and scoped zone paths. The lab is disposable, includes generated tokens and uses a development database. It is not an installation for shared use.
+The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. The standard fixture admits only two labelled containers. The routed and redundant fixtures below add a third labelled guest. A point-to-point GRETAP link carries 192.0.2.0/24 Ethernet frames between their private namespaces. NET_ADMIN is scoped to these containers, with no host network, published ports or default routes. No host resolver files are mounted. The client hook configures only ddi0. Stop if the isolation assertions fail. PowerDNS Authoritative listens on 5300, the recursor on 53 and Kea on ddi0. A lab-only read filter logs request verbs and scoped zone paths. The lab is disposable, includes generated tokens and uses a development database. It is not an installation for shared use.
 
 ## Find related records
 
@@ -134,6 +134,30 @@ The [OpenAPI description](api/openapi.yaml) covers all local routes. `ruby api/c
 Immediately after the second verified client is running, use `./lab/restart` to interrupt the local management process during renewal, then `./lab/export`. This creates private files `build/exit.json` and `build/exit.sha256`. The SHA-256 file checks accidental changes only. For signed bundles and history, use the [offline verification guide](cmd/zoneproof/README.md). After verifying the export, use `make clean-lab` and `./lab/restore` to reconstruct the synthetic serving configuration and recheck printer-08. The new control database starts blank. Prior events and ownership remain in the bundle. The new lease store starts empty only because the previous disposable network has been destroyed. Do not use the lab procedure for recovering a live network.
 
 Only the lab profile can be restored. It covers two zones, A, PTR, TXT, SOA, NS, one IPv4 subnet and MAC reservations with its timers and resolver options. Disabled records and record comments stop the restore. Other provider-specific settings, signing state, hooks, credentials, active lease migration and approval history import require separate work. No launch, recovery or human qualification is claimed beyond the recorded tests.
+
+## Check both Kea servers
+
+Use a separate read-only control socket for each peer. Set `Socket` and `PeerSocket` to distinct absolute paths in the site profile. The dedicated Kea instances must serve the same authorized subnet. Permit only config-get, status-get and lease4-get-all for the selected subnet. Keep the control agents and their privileged commands off the client link. The local HA fixture uses the [Kea 2.2 hot-standby and maintenance workflows](https://kea.readthedocs.io/en/kea-2.2.0/arm/hooks.html) in synthetic namespaces.
+
+On a clean site with the base image already built, run the following exercise.
+
+```sh
+docker build --pull=false -t zonectl-lab:ha-2.2.0-6 - < lab/Dockerfile.ha
+make lab-bin
+./lab/run ha
+./lab/ha-setup
+./lab/client discrepancy
+./lab/browser ha
+./lab/ha-observer
+./lab/ha-maintenance
+make clean-lab
+```
+
+The client bridge connects only two private Ethernet tunnels. A separate point-to-point link carries peer traffic. A labelled Docker volume holds only the standby's filtered Unix socket. The API guest mounts that volume read-only. This is a single-host exercise. The agents use cleartext HTTP on the private peer link. Do not extend that link beyond these disposable guests.
+
+In **DHCP peer coverage**, check both local roles, states, last reported partner states and observed lease counts. The API returns the primary observation in Snapshot.Network and the independent observation in Snapshot.Peer. The comparison checks supported subnet settings, reservations and the observed address, MAC, start, expiry and state on each lease. Review freshness and repeat after a renewal if the reads straddle an update. An active heartbeat alone cannot establish lease coverage. A missing or inconsistent peer stops export and allocation. Matched pairs remain read-only. Exports include the observations and identify the manual recovery work.
+
+The observer test hides the standby read socket, verifies renewal and restores observation. The maintenance test verifies both roles before stopping the primary DHCP process. It checks an existing lease and a new client on the standby before restarting the primary and comparing the lease stores. These tests exclude host loss, network partitions and unplanned failover.
 
 ## Relay and class-specific DHCPv4 options
 

@@ -13,6 +13,7 @@ assert scope==json.loads(Path('/run/zc/config').read_text())['Provider']['Scope'
 assert not Path('/run/kea/leases.csv').exists()
 assert bundle['Exceptions'] and bundle['History']
 network=inv['Network']
+assert not network.get('HA') and not inv.get('Peer'), 'rebuild HA peers separately'
 assert not network.get('Relays') and not network.get('Classes'), 'relay and class policy requires manual migration'
 assert network['Prefix']==scope['Prefix']=='192.0.2.0/24'
 assert network['Options']=={'domain-name':'lab.test','domain-name-servers':'192.0.2.10'}

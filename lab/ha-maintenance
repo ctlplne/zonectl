@@ -1,0 +1,102 @@
+#!/bin/sh
+# Requires ./lab/client discrepancy on the hot-standby segment.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' zonectl-ddi-v1)" = ha
+first=zonectl-ddi-service
+second=zonectl-ddi-downstream
+client=zonectl-ddi-device
+command4(){
+ printf '%s' "$2" | docker exec -i "$1" socat -T 5 - UNIX-CONNECT:/run/kea/dhcp4.sock
+}
+wait_state(){
+ for n in $(seq 1 30);do
+  if command4 "$1" '{"command":"status-get"}' | docker exec -i "$1" jq -e --arg state "$2" '.arguments["high-availability"][0]["ha-servers"].local.state==$state' >/dev/null;then
+   echo "PASS $1 entered $2"
+   return
+  fi
+  sleep 1
+ done
+ docker exec "$1" tail -10 /run/kea-ha.log
+ exit 1
+}
+leases(){
+ command4 "$1" '{"command":"lease4-get-all","arguments":{"subnets":[7]}}' |
+ docker exec -i "$1" jq -ceS '.arguments.leases|map({ip:.["ip-address"],device:.["hw-address"],cltt,state,life:.["valid-lft"]})|sort_by(.ip)'
+}
+agreement(){
+ for n in $(seq 1 15);do
+  a=$(leases "$first")
+  b=$(leases "$second")
+  if [ "$a" = "$b" ] && printf '%s' "$a" | docker exec -i "$first" jq -e --arg mac "$1" 'any(.[]; .device==$mac and .state==0 and .cltt+.life>now)' >/dev/null;then
+   echo 'PASS matching lease stores with an active client'
+   return
+  fi
+  sleep 1
+ done
+ echo 'Lease stores did not converge' >&2
+ exit 1
+}
+wait_state "$first" hot-standby
+wait_state "$second" hot-standby
+agreement 02:00:00:00:00:45
+command4 "$second" '{"command":"ha-maintenance-start"}' | docker exec -i "$second" jq -e '.result==0'
+wait_state "$first" in-maintenance
+wait_state "$second" partner-in-maintenance
+docker exec "$first" sh -ec '
+ pid=$(cat /run/kea.pid)
+ test "$(cat /proc/$pid/comm)" = kea-dhcp4
+ kill -TERM "$pid"
+'
+resume(){
+ docker exec "$first" sh -ec '
+  test ! -S /run/kea/dhcp4.sock
+  kea-dhcp4 -c /run/kea/kea.conf >>/run/kea-ha.log 2>&1 &
+  echo $! >/run/kea.pid
+ '
+}
+trap resume EXIT
+down=$(docker exec "$client" date +%s)
+wait_state "$second" partner-down
+docker exec "$client" sh -ec '
+ for n in $(seq 1 45);do
+  last=$(grep -E "^(RENEW|REBIND) 192[.]0[.]2[.]46 192[.]0[.]2[.]10 lab[.]test 30 " /run/observations | tail -1 | cut -d" " -f6)
+  if [ "${last:-0}" -gt "$1" ] && grep -q "DHCPACK of 192.0.2.46 from 192.0.2.11" /run/client.log;then
+   echo "PASS second peer acknowledged the existing lease at $last after primary stop $1"
+   exit 0
+  fi
+  sleep 1
+ done
+ tail -15 /run/client.log
+ exit 1
+' sh "$down"
+./lab/poweroff
+docker exec "$client" sh -ec '
+ ip link set ddi0 down
+ ip link set ddi0 address 02:00:00:00:00:47
+ ip link set ddi0 up
+ : >/run/observations
+ : >/run/client.leases
+'
+docker exec -d "$client" sh -ec 'echo $$ >/run/client.pid; exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/new.log 2>&1'
+docker exec "$client" sh -ec '
+ for n in $(seq 1 40);do
+  if grep -q "^RENEW " /run/observations;then break;fi
+  sleep 1
+ done
+ cat /run/observations
+ for event in BOUND RENEW;do
+  grep -Eq "^$event 192[.]0[.]2[.]1[0-4][0-9] 192[.]0[.]2[.]10 lab[.]test 30 " /run/observations
+ done
+ test "$(grep -c "DHCPACK .* from 192.0.2.11" /run/new.log)" -ge 2
+ test "$(dig +short +time=2 +tries=1 @192.0.2.10 plotter.lab.test A)" = 192.0.2.46
+'
+leases "$second" | docker exec -i "$second" jq -e 'any(.[];.device=="02:00:00:00:00:47" and .state==0 and .cltt+.life>now)'
+echo 'PASS second peer served a fresh client through renewal'
+resume
+trap - EXIT
+wait_state "$first" hot-standby
+wait_state "$second" hot-standby
+agreement 02:00:00:00:00:47
+./lab/run verify

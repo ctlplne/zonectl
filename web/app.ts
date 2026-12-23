@@ -6,7 +6,9 @@ type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:s
 type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer[],Serials:{Zone:string,Primary:number|null,Secondary:number|null}[]}
 type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
-type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:{Leases:Lease[],Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[]},Answers:Answer[]},Findings:Finding[]}
+type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean}
+type KeaNetwork={HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[]}
+type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -52,6 +54,19 @@ function render(){
   if(!fresh(x))node.className='bad'
   return node
  }))
+ const pair=s.Peer
+ el('kea-pair').hidden=!pair&&!s.Network.HA
+ if(pair||s.Network.HA){
+  const issue=issues.find(x=>x.Source==='Kea peer')
+  const live=pair&&fresh(pair.Source)&&['Kea subnet','Kea leases'].every(name=>s.Sources.some(x=>x.System===name&&fresh(x)))
+  el('pair-status').textContent=!live?'Refresh both peers. Observations are incomplete or expired.':
+   issue?.Problem??'The observed lease sets and supported settings agree.'
+  const row=(n?:KeaNetwork)=>{
+   const ha=n?.HA
+   return [ha?.Member??'Unknown',ha?.Role??'Unknown',ha?.State??'Unavailable',ha?.InTouch?ha.LastState:'No current contact',String(n?.Leases?.length??'Unavailable')]
+  }
+  table('pair-members',['Member','Role','Local state','Last partner state','Lease records'],[row(s.Network),row(pair?.Network)])
+ }
  const {Relays=[],Options={},Classes=[]}=s.Network
  const hasPolicy=Relays.length>0||Classes.length>0
  el('dhcp-path').hidden=!hasPolicy

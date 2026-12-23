@@ -18,6 +18,9 @@ type Grant struct {
 }
 
 func (c Config) Writer(g Grant) (Config, error) {
+	if c.PeerSocket != "" {
+		return Config{}, errors.New("redundant DHCP is read-only")
+	}
 	if !g.Exclusive || c.Scope != g.Scope || !strings.HasPrefix(g.Lock, "/") {
 		return Config{}, errors.New("exclusive execution grant required for this scope")
 	}

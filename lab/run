@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 net=zonectl-ddi-v1
+monitor=zonectl-ddi-v1-ha-monitor
 server=zonectl-ddi-service
 client=zonectl-ddi-device
 leaf=zonectl-ddi-downstream
@@ -15,6 +16,7 @@ forward=net.ipv6.conf.all.forwarding=1
 case "${1:-}" in
  dual) image=zonectl-lab:dual ;;
  routed) image=zonectl-lab:dual;topology=routed ;;
+ ha) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
  relay) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
 esac
 if [ "${1:-}" = clean ]; then
@@ -24,13 +26,16 @@ if [ "${1:-}" = clean ]; then
  done
  id=$(docker network inspect --format '{{if eq (index .Labels "org.zonectl.lab") "isolated-v1"}}{{.Id}}{{end}}' "$net" 2>/dev/null || true)
  if [ -n "$id" ]; then docker network rm "$id"; fi
+ id=$(docker volume inspect --format '{{if and (eq (index .Labels "org.zonectl.lab") "isolated-v1") (eq (index .Labels "org.zonectl.monitor") "ha-v1")}}{{.Name}}{{end}}' "$monitor" 2>/dev/null || true)
+ if [ "$id" = "$monitor" ];then docker volume rm "$id";fi
  exit
 fi
 assert_isolated(){
  expected=${1:-"ddi0 eth0 lo"}
  members="$client $server"
  count=2
- if [ "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' "$net")" = routed ];then
+ layout=$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' "$net")
+ if [ "$layout" = routed ] || [ "$layout" = ha ];then
   count=3
   members="$members $leaf"
  fi
@@ -38,9 +43,12 @@ assert_isolated(){
  for c in $members;do
   interfaces="$expected"
   if [ "$count" = 3 ] && [ "$expected" = "ddi0 eth0 lo" ];then
-   case "$c" in
-    "$client") interfaces="ddi0 down0 eth0 lo" ;;
-    "$leaf") interfaces="eth0 lan0 lo" ;;
+   case "$layout/$c" in
+    "routed/$client") interfaces="ddi0 down0 eth0 lo" ;;
+    "routed/$leaf") interfaces="eth0 lan0 lo" ;;
+    "ha/$server") interfaces="ddi0 eth0 ha0 lo" ;;
+    "ha/$client") interfaces="ddi0 down0 eth0 lo up0" ;;
+    "ha/$leaf") interfaces="eth0 ha0 lan0 lo" ;;
    esac
   fi
   test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{len .HostConfig.PortBindings}} {{index .Config.Labels "org.zonectl.lab"}}' "$c")" = "$net 1 0 $owner"
@@ -58,10 +66,21 @@ fi
 test -x build/zonectl-linux
 if [ "${1:-}" != boot ];then
 docker image inspect "$image" >/dev/null
+if [ "$topology" = ha ];then
+ if docker volume inspect "$monitor" >/dev/null 2>&1;then echo "HA observation volume exists. Verify ownership before cleanup." >&2; exit 1;fi
+ docker volume create --label "$project=$owner" --label org.zonectl.monitor=ha-v1 "$monitor"
+fi
 docker network create --driver bridge --internal --ipv6=false --subnet 198.51.100.0/24 \
  --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" --label "org.zonectl.topology=$topology" --label "org.zonectl.relay=$relay" "$net"
-docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
-if [ "$topology" = routed ];then
+if [ "$topology" = ha ];then
+ docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 -v "$monitor:/run/ha-monitor:ro" "$image"
+else
+ docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
+fi
+if [ "$topology" = ha ];then
+ docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 --cap-add NET_ADMIN "$image"
+ docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 --cap-add NET_ADMIN -v "$monitor:/run/ha-monitor" "$image"
+elif [ "$topology" = routed ];then
  docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
   --sysctl "$forward" --cap-add NET_ADMIN "$image"
  docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 \
@@ -74,7 +93,21 @@ fi
 assert_isolated "eth0 lo"
 # Only point-to-point encapsulated Ethernet crosses the internal bridge.
 docker exec "$server" ip link add ddi0 type gretap local 198.51.100.10 remote 198.51.100.11 dev eth0
-docker exec "$client" ip link add ddi0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
+if [ "$topology" = ha ];then
+ # Only the client-facing overlays share an Ethernet segment. Keep heartbeat
+ # and lease replication on a separate point-to-point link between peers.
+ docker exec "$client" ip link add ddi0 type bridge
+ docker exec "$client" ip link add up0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
+ docker exec "$client" ip link set up0 master ddi0
+ docker exec "$client" ip link set up0 up
+ docker exec "$server" ip link add ha0 type gretap local 198.51.100.10 remote 198.51.100.12 dev eth0
+ docker exec "$leaf" ip link add ha0 type gretap local 198.51.100.12 remote 198.51.100.10 dev eth0
+ docker exec "$server" ip addr add 198.18.1.1/30 dev ha0
+ docker exec "$leaf" ip addr add 198.18.1.2/30 dev ha0
+ for c in "$server" "$leaf";do docker exec "$c" ip link set ha0 up;done
+else
+ docker exec "$client" ip link add ddi0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
+fi
 if [ "$relay" = yes ];then
  docker exec "$server" ip address add 198.18.0.1/30 dev ddi0
  docker exec "$server" ip address add 192.0.2.10/24 dev ddi0 noprefixroute
@@ -83,9 +116,13 @@ else
  docker exec "$server" ip address add 192.0.2.10/24 dev ddi0
 fi
 for c in "$server" "$client";do docker exec "$c" ip link set ddi0 up;done
-if [ "$topology" = routed ];then
+if [ "$topology" = routed ] || [ "$topology" = ha ];then
  docker exec "$client" ip link add down0 type gretap local 198.51.100.11 remote 198.51.100.12 dev eth0
  docker exec "$leaf" ip link add lan0 type gretap local 198.51.100.12 remote 198.51.100.11 dev eth0
+ if [ "$topology" = ha ];then
+  docker exec "$client" ip link set down0 master ddi0
+  docker exec "$leaf" ip address add 192.0.2.11/24 dev lan0
+ fi
  docker exec "$client" ip link set down0 up
  docker exec "$leaf" ip link set lan0 up
  if [ "$relay" = yes ];then
@@ -109,5 +146,5 @@ replicas=no
 if [ "${1:-}" = replicas ];then replicas=yes;fi
 views=no
 if [ "${1:-}" = views ];then views=yes;fi
-docker exec -e RELAY="$relay" -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
+docker exec -e TOPOLOGY="$topology" -e RELAY="$relay" -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
 docker exec "$server" sh /lab/check

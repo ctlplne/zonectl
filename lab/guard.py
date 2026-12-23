@@ -40,7 +40,7 @@ class Kea(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(4)
         cmd=json.loads(self.rfile.readline(1024))
-        if cmd not in [{'command':'config-get'},{'command':f'lease{self.version}-get-all','arguments':{'subnets':[self.subnet]}}]:
+        if cmd not in [{'command':'config-get'},{'command':'status-get'},{'command':f'lease{self.version}-get-all','arguments':{'subnets':[self.subnet]}}]:
             trace('DENIED')
             return
         trace(cmd['command'])
@@ -53,6 +53,14 @@ class Kea(socketserver.StreamRequestHandler):
 
 class Kea6(Kea):
     version,subnet=6,17
+
+if os.getenv('HA_OBSERVER_UID'):
+    path='/run/ha-monitor/observer.sock'
+    observer=socketserver.UnixStreamServer(path,Kea)
+    os.chmod(path,0o600)
+    os.chown(path,int(os.environ['HA_OBSERVER_UID']),-1)
+    observer.serve_forever()
+    raise SystemExit
 
 if os.getenv('DUAL')=='yes':
     sock6='/run/zc/readonly6.sock'

@@ -23,6 +23,11 @@
 <div id="sources"></div>
 <label>Filter CSV rows <input type="search" id="search" placeholder="Name, address, owner or device"></label>
 <div id="assignments"></div>
+<section id="kea-pair" hidden>
+<h2>DHCP peer coverage</h2>
+<p id="pair-status"></p><div id="pair-members"></div>
+<p>Each row comes from a separate control socket. Check both lease stores before reuse. Redundant service is read-only.</p>
+</section>
 <section id="dhcp-path" hidden>
 <h2>DHCP relay and client policy</h2>
 <p id="relay-coverage"></p>

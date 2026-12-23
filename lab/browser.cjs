@@ -42,6 +42,14 @@ async function main() {
   const history=JSON.parse(readFileSync(file,'utf8'))
   assert.equal(history.at(-1).Kind,'refresh')
   assert.equal(history.at(-1).Body.Plan[0].Address,'192.0.2.45')
+  if(process.argv[2]==='ha'){
+   await page.getByText('DHCP peer coverage',{exact:true}).waitFor()
+   assert.match(await page.locator('#pair-status').innerText(),/settings agree/)
+   assert.equal(await page.locator('#pair-members tbody tr').count(),2)
+   const peers=await page.locator('#pair-members').innerText()
+   for(const term of ['primary','standby','first','second','hot-standby'])assert.ok(peers.includes(term))
+   console.log('PASS independent hot-standby readback and observed settings comparison')
+  }
   if(process.argv[2]==='relay'){
    await page.getByText('DHCP relay and client policy',{exact:true}).waitFor()
    assert.match(await page.locator('#relay-coverage').innerText(),/192\.0\.2\.1/)
