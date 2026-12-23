@@ -37,3 +37,7 @@ Run `make image` to rebuild the management tools and create a local image by con
 Run `./lab/container` to create an empty site in an isolated, owner-only volume and install the embedded schema into a disposable PostgreSQL 16 database. The management process has a read-only filesystem, no extra capabilities, no network or published ports. It reaches PostgreSQL through a separate Unix socket volume. The fixture enables local database trust only in this disposable test. Use peer authentication or verified database credentials for a persistent site. The test removes only its own containers and labelled temporary storage, after checking that removing management preserves the data.
 
 For a compatible image upgrade, save the earlier image ID in `build/package-baseline/zonectl.iid` before rebuilding. Run `./lab/container upgrade` for the previous image, replacement and rollback with the same database and site files. Keep production site configuration and provider state outside the image. Before replacing an image fence writes and use the same backup and schema review as for the Debian package.
+
+## Helm
+
+Use `make chart` for a local, digest-pinned management chart. See the [disconnected evaluation instructions](helm/README.md) for database prerequisites, offline image loading, loopback CLI access, compatible rollback and removal. The chart does not install serving engines.

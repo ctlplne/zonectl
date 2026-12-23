@@ -25,7 +25,8 @@ Installation
   zonectl ready                   Check API and database readiness on loopback
   zonectl serve CONFIG            Run the API on 127.0.0.1 port 8771
 
-Operator commands use ZONECTL_TOKEN_FILE
+Operator commands use ZONECTL_TOKEN_FILE or --token-stdin before the command.
+Use - for an input file to read the body from stdin after any token line.
   identity | inventory | history | changes | export | dhcp6 | validation | views
   evidence CHANGE_ID
   preview PLAN.csv | refresh PLAN.csv

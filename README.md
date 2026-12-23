@@ -37,6 +37,8 @@ The new directory is owner-only. Setup refuses to reuse it and grants no address
 
 Run `zonectl ready` from the same namespace. The local GET /v1/ready endpoint takes no token. It returns only `"ready"` when the API can open a scoped transaction with the guarded database role or `"unavailable"` with HTTP 503 on failure. It does not measure provider reachability, DNS answers or lease availability. The command also exits unsuccessfully if the server is unreachable.
 
+For a read-only container filesystem, `zonectl --token-stdin inventory < private/operator.token` reads the role token from the first line. Use `cat private/operator.token plan.csv | zonectl --token-stdin preview -` to stream a CSV after it. Keep tokens out of command arguments, shared terminals and recorded streams. The same input convention works with JSON files and a dash for the input path.
+
 Stop the management process with Ctrl-C. Restart with the same database and configuration. Keep those files to retain access and history. Removing the binary leaves the database, profile, roles and any independent serving engines untouched.
 
 ### Upgrade the original preview database

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -194,6 +195,24 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	send(w, 200, result)
 }
+
+// The first line carries a private token. Keep the buffered reader for
+// the request body so data read ahead from the pipe is never discarded.
+func readToken(input *bufio.Reader) (string, error) {
+	line, err := input.ReadSlice('\n')
+	token := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+	invalid := errors.New("expected a single newline-terminated token on standard input")
+	if err != nil || len(token) < 32 || len(token) > 1024 {
+		return "", invalid
+	}
+	for _, c := range token {
+		if c < 33 || c > 126 {
+			return "", invalid
+		}
+	}
+	return token, nil
+}
+
 func run(args []string) error {
 	if len(args) == 0 {
 		return errors.New("use zonectl help for available commands")
@@ -249,6 +268,14 @@ func run(args []string) error {
 		api := http.Server{Addr: endpoint, Handler: &s, ReadTimeout: 10 * time.Second, WriteTimeout: 55 * time.Second, IdleTimeout: time.Minute}
 		return api.ListenAndServe()
 	}
+	stream := args[0] == "--token-stdin"
+	if stream {
+		args = args[1:]
+		if len(args) == 0 || args[0] == "ready" {
+			return errors.New("use --token-stdin with an authenticated operator command")
+		}
+	}
+	input := bufio.NewReader(os.Stdin)
 	method := "GET"
 	var body io.Reader
 	switch args[0] {
@@ -265,12 +292,16 @@ func run(args []string) error {
 		if len(args) != 2 {
 			return errors.New("provide an input file path")
 		}
-		file, err := os.Open(args[1])
-		if err != nil {
-			return err
+		if args[1] == "-" {
+			body = input
+		} else {
+			file, err := os.Open(args[1])
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			body = file
 		}
-		defer file.Close()
-		body = file
 		method = "POST"
 	default:
 		return errors.New("unknown command")
@@ -279,7 +310,13 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if args[0] != "ready" {
+	if stream {
+		token, err := readToken(input)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+	} else if args[0] != "ready" {
 		tok, err := os.ReadFile(os.Getenv("ZONECTL_TOKEN_FILE"))
 		if err != nil {
 			return errors.New("set ZONECTL_TOKEN_FILE to a private token file")

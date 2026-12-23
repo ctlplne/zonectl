@@ -1,0 +1,81 @@
+{{- $name := printf "%s-zonectl" .Release.Name -}}
+{{- $labels := dict "app.kubernetes.io/name" "zonectl" "app.kubernetes.io/instance" .Release.Name -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels: {{ $labels | toJson }}
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toJson }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgresql
+              app.kubernetes.io/instance: {{ .Values.postgresInstance | quote }}
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{ $labels | toJson }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{ $labels | toJson }}
+  template:
+    metadata:
+      labels: {{ $labels | toJson }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: management
+          image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
+          imagePullPolicy: Never
+          args: ["serve", "/etc/zonectl/server.json"]
+          env:
+            - name: ZONECTL_DB
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.siteSecret | quote }}
+                  key: database
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/zonectl", "ready"]
+            timeoutSeconds: 4
+            periodSeconds: 10
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: site
+              mountPath: /etc/zonectl
+              readOnly: true
+      volumes:
+        - name: site
+          secret:
+            secretName: {{ .Values.siteSecret | quote }}
+            defaultMode: 288 # octal 0440
+            items:
+              - key: server.json
+                path: server.json
+              - key: db-ca.crt
+                path: db-ca.crt

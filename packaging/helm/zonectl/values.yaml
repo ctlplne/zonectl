@@ -1,0 +1,8 @@
+# Set the preloaded image name and immutable OCI manifest digest.
+image:
+  repository: ""
+  digest: ""
+# A pre-existing Secret in the same namespace. Do not supply credentials to Helm.
+siteSecret: ""
+# Label app.kubernetes.io/instance of the database in this namespace.
+postgresInstance: ""

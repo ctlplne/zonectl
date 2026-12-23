@@ -38,3 +38,7 @@ deb: bundle
 .PHONY: image
 image: bundle
 	./packaging/image
+
+.PHONY: chart
+chart:
+	python3 -B packaging/helm/package.py

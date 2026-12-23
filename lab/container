@@ -66,7 +66,16 @@ start(){
  test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{len .HostConfig.PortBindings}}' "$api")" = 'none true 0'
  for i in $(seq 1 10);do
   if docker exec "$api" zonectl identity >/dev/null 2>&1;then
-   if [ "$1" = "$new" ];then docker exec -e ZONECTL_TOKEN_FILE= "$api" zonectl ready | grep -qx '"ready"';fi
+   if [ "$1" = "$new" ];then
+    docker exec -e ZONECTL_TOKEN_FILE= "$api" zonectl ready | grep -qx '"ready"'
+    # Simulate an administrator piping input to the read-only container.
+    # Never capture a role token in the command line or the test output.
+    docker run --rm --pull never --network none --entrypoint cat --user 65532:65532 --read-only --cap-drop ALL \
+     -v "$site:/site:ro" "$pg" /site/identity/operator.token /site/plan.csv | \
+     docker exec -i -e ZONECTL_TOKEN_FILE= "$api" zonectl --token-stdin preview - | grep -q 'plotter.lab.test.'
+    if printf 'short\n' | docker exec -i "$api" zonectl --token-stdin inventory >/dev/null 2>&1;then exit 1;fi
+    echo 'PASS streamed token and CSV on a read-only filesystem, bad token refused without fallback'
+   fi
    return
   fi
   sleep 1

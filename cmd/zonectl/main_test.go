@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -45,6 +47,25 @@ func TestReadinessRevealsNoData(t *testing.T) {
 		server.ServeHTTP(response, req)
 		if response.Code != tc.status || tc.status == 503 && response.Body.String() != "\"unavailable\"\n" {
 			t.Fatal(response.Code, response.Body.String())
+		}
+	}
+}
+
+func TestStreamToken(t *testing.T) {
+	token := strings.Repeat("a", 64)
+	for _, ending := range []string{"\n", "\r\n"} {
+		body := "address,name,device,owner\nexample,other,a,b\n"
+		reader := bufio.NewReader(strings.NewReader(token + ending + body))
+		got, err := readToken(reader)
+		rest, readErr := io.ReadAll(reader)
+		if err != nil || got != token || readErr != nil || string(rest) != body {
+			t.Fatal("token line changed or consumed the following body")
+		}
+	}
+	for _, bad := range []string{"", "\n", "short\n", token, token + " secret\n", token + "\x00\n", strings.Repeat("a", 6000) + "\n"} {
+		got, err := readToken(bufio.NewReader(strings.NewReader(bad)))
+		if err == nil || got != "" || strings.Contains(err.Error(), token) {
+			t.Fatal("accepted or exposed malformed token")
 		}
 	}
 }
