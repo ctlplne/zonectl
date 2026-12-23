@@ -26,6 +26,9 @@ down(){
   if pg_isready -q;then exit 1;fi
   export ZONECTL_TOKEN_FILE=/run/zc/netops
   zonectl identity | jq -e ".Role==\"operator\""
+  if zonectl ready >/run/readiness 2>/run/loss;then exit 1;fi
+  grep -q "request failed (503)" /run/loss
+  jq -e ".==\"unavailable\"" /run/readiness
   if zonectl inventory >/dev/null 2>/run/loss;then exit 1;fi
   grep -q "request failed (503)" /run/loss
   if zonectl refresh /lab/plan.csv >/dev/null 2>/run/loss;then exit 1;fi
@@ -59,6 +62,7 @@ docker exec "$server" sh -ec '
   if zonectl history >/run/after-loss 2>/dev/null;then break;fi
   sleep 1
  done
+ zonectl ready | grep -q ready
  cmp /run/before-loss /run/after-loss
  zonectl refresh /lab/plan.csv >/run/reconnected
  jq -e "any(.Snapshot.Network.Leases[]; .Address==\"192.0.2.50\" and .Device==\"02:00:00:00:00:07\" and .State==0 and .End>now)" /run/reconnected

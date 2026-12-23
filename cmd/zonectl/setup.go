@@ -22,6 +22,7 @@ Installation
   zonectl schema                  Print SQL for a new, dedicated database
   zonectl upgrade-sql             Print the preview subnet isolation migration
   zonectl init PROFILE DIRECTORY  Create a read-only site with private role tokens
+  zonectl ready                   Check API and database readiness on loopback
   zonectl serve CONFIG            Run the API on 127.0.0.1 port 8771
 
 Operator commands use ZONECTL_TOKEN_FILE

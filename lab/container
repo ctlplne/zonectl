@@ -65,7 +65,10 @@ start(){
   -e ZONECTL_TOKEN_FILE=/site/identity/operator.token "$1" serve /site/identity/server.json)
  test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.ReadonlyRootfs}} {{len .HostConfig.PortBindings}}' "$api")" = 'none true 0'
  for i in $(seq 1 10);do
-  if docker exec "$api" zonectl identity >/dev/null 2>&1;then return;fi
+  if docker exec "$api" zonectl identity >/dev/null 2>&1;then
+   if [ "$1" = "$new" ];then docker exec -e ZONECTL_TOKEN_FILE= "$api" zonectl ready | grep -qx '"ready"';fi
+   return
+  fi
   sleep 1
  done
  docker logs --tail 10 "$api"

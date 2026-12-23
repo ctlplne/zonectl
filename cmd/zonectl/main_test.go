@@ -31,3 +31,20 @@ func TestLocalAuthorization(t *testing.T) {
 		}
 	}
 }
+
+func TestReadinessRevealsNoData(t *testing.T) {
+	server := Server{}
+	for _, tc := range []struct {
+		method, host, path string
+		status             int
+	}{
+		{"GET", endpoint, "ready", 503}, {"GET", "other.test", "ready", 400}, {"POST", endpoint, "ready", 401}, {"GET", endpoint, "history", 401},
+	} {
+		req := httptest.NewRequest(tc.method, "http://"+tc.host+"/v1/"+tc.path, nil)
+		response := httptest.NewRecorder()
+		server.ServeHTTP(response, req)
+		if response.Code != tc.status || tc.status == 503 && response.Body.String() != "\"unavailable\"\n" {
+			t.Fatal(response.Code, response.Body.String())
+		}
+	}
+}

@@ -35,6 +35,8 @@ zonectl serve private/server.json
 
 The new directory is owner-only. Setup refuses to reuse it and grants no address range or provider write access. Keep each of the four role token files private. The server configuration stores only their digests. From another terminal in the same directory use `export ZONECTL_TOKEN_FILE="$PWD/private/operator.token"` then `zonectl identity` and `zonectl inventory`. Expect an empty plan and a warning against allocation. The embedded console at `http://127.0.0.1:8771/` requires the token contents and a browser in the same isolated network namespace. Do not publish its port.
 
+Run `zonectl ready` from the same namespace. The local GET /v1/ready endpoint takes no token. It returns only `"ready"` when the API can open a scoped transaction with the guarded database role or `"unavailable"` with HTTP 503 on failure. It does not measure provider reachability, DNS answers or lease availability. The command also exits unsuccessfully if the server is unreachable.
+
 Stop the management process with Ctrl-C. Restart with the same database and configuration. Keep those files to retain access and history. Removing the binary leaves the database, profile, roles and any independent serving engines untouched.
 
 ### Upgrade the original preview database
@@ -55,7 +57,7 @@ The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. Only 
 
 In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixture delegates .50–.59 outside the .100–.149 dynamic pool. A developer submits the hostname, device MAC, owner, reason and retirement date. In **Device changes**, expand the proposal to see previous and proposed values, recovery actions and revision. Sign in as the separate reviewer and select **Approve this revision**. Approval records a decision and leaves provider execution pending.
 
-The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. All operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
+The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. These operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
 
 ## Managed failure rehearsal
 

@@ -75,6 +75,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		web.Serve(w, r)
 		return
 	}
+	// Only the local process supervisor needs this one-bit status. Never
+	// include a scope, a connection failure, or an inventory payload.
+	if r.Method+" "+r.URL.Path == "GET /v1/ready" {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if s.DB.Pool == nil || s.DB.Do(ctx, false, func(*store.Tx) error { return nil }) != nil {
+			send(w, 503, "unavailable")
+		} else {
+			send(w, 200, "ready")
+		}
+		return
+	}
 	u, ok := s.user(r)
 	if !ok {
 		send(w, 401, "Sign in with a valid token.")
@@ -245,7 +257,7 @@ func run(args []string) error {
 			return errors.New("provide a change ID")
 		}
 		args[0] += "?id=" + args[1]
-	case "history", "views", "validation", "dhcp6", "inventory", "changes", "export", "identity":
+	case "ready", "history", "views", "validation", "dhcp6", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
@@ -263,15 +275,17 @@ func run(args []string) error {
 	default:
 		return errors.New("unknown command")
 	}
-	tok, err := os.ReadFile(os.Getenv("ZONECTL_TOKEN_FILE"))
-	if err != nil {
-		return errors.New("set ZONECTL_TOKEN_FILE to a private token file")
-	}
 	req, err := http.NewRequest(method, "http://"+endpoint+"/v1/"+args[0], body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	if args[0] != "ready" {
+		tok, err := os.ReadFile(os.Getenv("ZONECTL_TOKEN_FILE"))
+		if err != nil {
+			return errors.New("set ZONECTL_TOKEN_FILE to a private token file")
+		}
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	}
 	if args[0] == "preview" || args[0] == "refresh" {
 		req.Header.Set("Content-Type", "text/csv")
 	} else {

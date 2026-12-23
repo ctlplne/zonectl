@@ -8,6 +8,23 @@ servers:
 security:
   - localToken: []
 paths:
+  /ready:
+    get:
+      operationId: ready
+      summary: Local management database readiness only
+      security: []
+      responses:
+        '200':
+          description: Connected with the configured runtime role and isolation guards
+          content:
+            application/json:
+              schema: {const: ready}
+        '503':
+          description: Management unavailable
+          content:
+            application/json:
+              schema: {const: unavailable}
+        default: {$ref: '#/components/responses/Error'}
   /identity:
     get:
       operationId: identity
