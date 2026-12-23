@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 ./lab/run verify
 umask 077
 docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops zonectl-ddi-service zonectl export >build/exit.tmp
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops zonectl-ddi-service zonectl history >build/history.tmp
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -11,6 +12,9 @@ p=Path('build/exit.tmp')
 bundle=json.loads(p.read_text())
 assert bundle['Format']=='zonectl.local/v1' and bundle['Inventory']['Plan']
 assert bundle['Inventory']['Records'] and bundle['Inventory']['Network']['Reservations']
+h=Path('build/history.tmp')
+assert json.loads(h.read_text())==bundle['History']
+h.replace('build/history.json')
 assert bundle['History'][-1]['Kind']=='export' and bundle['Exceptions']
 print('PASS export',len(bundle['Inventory']['Records']),'RRsets,',len(bundle['Ownership']),'changes,',len(bundle['History']),'events')
 p.replace('build/exit.json')

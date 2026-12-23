@@ -24,3 +24,8 @@ endif
 .PHONY: tenant-test-bin
 tenant-test-bin: console
 	CGO_ENABLED=0 GOOS=linux go test -c -tags lab -trimpath -o build/tenants.test ./cmd/zonectl
+
+.PHONY: proof
+proof:
+	go build -trimpath -o build/zoneproof ./cmd/zoneproof
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/zoneproof-linux ./cmd/zoneproof

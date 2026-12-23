@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+test -x build/zoneproof
+test -x build/zoneproof-linux
+test -s build/exit.json
+test -s build/browser-exit.json
+offline=
+dir=$(mktemp -d build/signing.XXXXXXXX)
+cleanup(){
+ if test -n "${offline:-}";then docker stop "$offline" >/dev/null || true;fi
+ for f in secret.pem verifier.pem sig changed;do
+  if test -f "$dir/$f";then unlink "$dir/$f";fi
+ done
+ rmdir "$dir"
+}
+trap cleanup EXIT
+openssl genpkey -algorithm ED25519 -out "$dir/secret.pem"
+openssl pkey -in "$dir/secret.pem" -pubout -out "$dir/verifier.pem"
+test -s build/history.json
+offline=$(docker run --rm -d --network none --name zonectl-proof-$$ --entrypoint sleep postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139 300)
+docker cp build/zoneproof-linux "$offline:/usr/local/bin/zoneproof"
+docker cp "$dir/verifier.pem" "$offline:/tmp/public.pem"
+for file in build/exit.json build/browser-exit.json build/history.json;do
+ openssl pkeyutl -sign -inkey "$dir/secret.pem" -rawin -in "$file" -out "$dir/sig"
+ openssl pkeyutl -verify -pubin -inkey "$dir/verifier.pem" -sigfile "$dir/sig" -rawin -in "$file"
+ docker cp "$file" "$offline:/tmp/export.json"
+ docker cp "$dir/sig" "$offline:/tmp/export.sig"
+ checked=$(docker exec "$offline" zoneproof /tmp/public.pem /tmp/export.sig /tmp/export.json)
+ local_result=$(build/zoneproof "$dir/verifier.pem" "$dir/sig" "$file")
+ test "$checked" = "$local_result"
+ echo "$checked"
+ cp "$file" "$dir/changed"
+ printf '\n' >>"$dir/changed"
+ if result=$(build/zoneproof "$dir/verifier.pem" "$dir/sig" "$dir/changed" 2>&1);then exit 1;fi
+ echo "$result" | grep -q "signature does not match"
+ echo 'PASS original verified and edited bytes rejected'
+done
