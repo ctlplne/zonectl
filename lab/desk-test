@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Scripted regression only. Requires a clean ./lab/run exercise."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+os.chdir(Path(__file__).resolve().parents[1])
+os.umask(0o077)
+
+def drive(commands, expected):
+    result = subprocess.run(['./lab/desk'], input=commands, text=True, stdout=subprocess.PIPE)
+    if result.returncode:
+        print(result.stdout[-800:])
+        raise SystemExit(result.returncode)
+    output = result.stdout
+    for needle in expected:
+        if needle not in output:
+            raise SystemExit('Missing browser result '+needle)
+    if 'Please fill out this field.' in output:
+        raise SystemExit('Unexpected validation warning')
+    folder = Path(output.split('Session files in ',1)[1].splitlines()[0])
+    actions = [json.loads(line) for line in (folder/'actions.jsonl').read_text().splitlines()]
+    if len(actions)!=len(commands.strip().splitlines()) or not all(a['control_ok'] for a in actions):
+        raise SystemExit('Incomplete action log')
+    print('PASS',folder,len(actions),'controls',actions[-1]['elapsed'],'seconds',flush=True)
+    return folder
+
+def printer(num):
+    return f"""role requester
+click Request a device
+fill Hostname=printer-{num}.lab.test
+fill MAC address=02:00:00:00:00:{num}
+fill Owner=Facilities
+fill Reason=Replace lobby printer
+fill Retire on=2030-01-01
+click Submit request
+role approver
+click printer-{num}.lab.test.
+text
+click Approve this revision
+role operator
+click printer-{num}.lab.test.
+"""
+
+checks = ['Claim held.', 'Approved. Provider execution', 'Published. Waiting for acquisition',
+          'Verified the client, lease and DNS observations.', 'PASS stock client acquisition']
+first = drive("""role operator
+key Tab
+look
+station plotter
+plan
+click Preview
+text
+picture
+click Save observations
+station off
+""" + printer('07') + """station fault
+click Apply approved change
+station repair
+click printer-07.lab.test.
+click Check live state and retry
+role observer
+station printer
+report
+click Verify observations
+role requester
+click printer-07.lab.test.
+fill Retirement reason=Replace device
+click Request retirement
+role approver
+click printer-07.lab.test.
+click Approve retirement
+role operator
+click printer-07.lab.test.
+click Withdraw approved values
+click printer-07.lab.test.
+text
+click Check for safe release
+station off
+""", checks+['No plan yet.', 'PTR differs', 'Lease conflict at 192.0.2.46',
+             'Uncertain PTR', 'Earliest release', 'printer-07.lab.test. · on-hold'])
+shot, = first.glob('*-screen.png')
+if shot.read_bytes()[:8]!=b'\x89PNG\r\n\x1a\n' or shot.stat().st_mode & 0o077:
+    raise SystemExit('Private screen capture failed')
+# Allow the last lease and caches to expire before checking the actual hold.
+time.sleep(40)
+second = drive("""role operator
+click printer-07.lab.test.
+click Check for safe release
+text
+""" + printer('08') + """click Apply approved change
+role observer
+station reuse
+station collect
+report
+click Verify observations
+role operator
+click Export configuration
+click Export history
+""",checks+['printer-07.lab.test. · retired'])
+bundle, = second.glob('*-export.json')
+history, = second.glob('*-history.json')
+data = json.loads(bundle.read_text())
+if data['History']!=json.loads(history.read_text()) or len(data['Inventory']['Network']['Reservations'])!=2:
+    raise SystemExit('Browser downloads differ or missing reservation')
+if sorted((w['State'], w['Plan']['Claim']['Address']) for w in data['Ownership'])!=[('retired','192.0.2.50'),('verified','192.0.2.50')]:
+    raise SystemExit('Expected retired and verified clients at the same address')
+print('PASS isolated browser exercise, interrupted reverse update, hold, replacement client and downloads')

@@ -1,0 +1,48 @@
+# Drive the isolated browser yourself
+
+Use this lab to practise a device change with synthetic data. It starts with a blank zonectl inventory and a populated PowerDNS and Kea site. The service and client run on a disposable, internal Docker bridge. Chromium shares only the service guest's network namespace. You control the page through the terminal. No host ports, host networking, host resolver changes or customer data are needed.
+
+## Set up one disposable site
+
+Use a local Docker installation with Linux containers of your machine's architecture, support for isolated bridge gateways and GRETAP. Install Go 1.26, Node with npm, Python 3.9 or newer and make. Read [the lab's trust boundaries](BOUNDARIES.md). Use a clean copy of this source tree. Download the dependencies and build the two images before working offline. If the images are already available locally, skip the build and pull.
+
+```sh
+npm --prefix web ci
+make check lab-bin
+docker build -t zonectl-lab:bookworm lab
+docker pull mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321
+./lab/run exercise
+./lab/desk
+```
+
+The site names are fixed. If they already exist, stop and check which exercise is active. The desk refuses a site created for a different lab. It writes a separate private directory under `build/desk-*` for each session. The desk guest expires after two hours. You can quit and reopen the desk on the same site. An interrupted action may have reached a provider. Check that change's state and history before you retry.
+
+## Operate the page
+
+At the desk prompt, enter `role operator`, then `look`. Each role starts on a fresh page. Sign-in uses temporary role files inside the guests. Never paste credentials into the prompt. The desk can switch among synthetic roles for training. Production separation of duties requires distinct people.
+
+| Command | Effect |
+| --- | --- |
+| `look` or `text` | Read the accessibility tree or the visible page text. |
+| `picture` | Save a full-page PNG with the credential field covered. Open the printed local path. |
+| `key Tab`, `key Shift+Tab`, `key Enter` | Navigate and activate the focused control. The prompt reports focus and page status. |
+| `click Reload` | Click by exact visible button or link label. For a collapsible section, use a unique part of its summary. |
+| `fill Owner=Facilities` | Fill a visible input by its label. Use a four-digit year and ISO dates. |
+| `plan` or `report` | Attach the supplied CSV or most recently collected client JSON to the visible file field. Submission is a separate browser action. |
+| `status`, `help`, `quit` | Read the page status, list controls, or close the browser. |
+
+Try keyboard navigation alongside visual inspection. If an action is refused, check the current role, open section, field validation and page status. Use `text` to inspect history and long tables. The operator's export buttons save the browser downloads in the session directory. Treat all session files as private. The action log records the command category, UTC time, elapsed seconds and whether the desk handled that command. It does not certify an application outcome or identify the participant.
+
+## Equipment and roles
+
+- The operator can compare the supplied [plan](plan.csv), save observations, execute an approved change, check release conditions and export. For an active comparison use `station plotter` before preview. That starts the existing device on the private link. Read the observation timestamps before interpreting results.
+- The requester submits the name, MAC, owner, purpose and future retirement date. The approver inspects the selected address, old and new values and recovery actions before approving that revision. Use `role requester` and `role approver` to switch roles.
+- The operator applies the approved revision. To rehearse a reverse update outage, run `station fault` before applying. Use `station repair` to restore that path. Recheck the change before recovering. Neither command approves or retries a change.
+- One client can be connected at a time. Use `station off` to turn off the current device without releasing its lease. Use `station printer` for printer-07.lab.test with MAC 02:00:00:00:00:07 and `station reuse` for printer-08.lab.test with MAC 02:00:00:00:00:08. The printer fixture expects a published reservation at 192.0.2.50. The station checks acquisition, renewal, client options and DNS, then collects a fresh report.
+- Use `role observer` to attach and verify the client report. If the last observed renewal is 30 seconds old, run `station collect` and attach the new report. Read the change history after verification.
+- Retirement starts with the original requester, requires its own approval and leaves a hold after withdrawal. Check why the claim is held and when to look again. A device can still have a valid lease after removal. Check live evidence before reuse.
+- To preserve observations, save screenshots and export through the operator page before quitting. Record the source revision, tool versions, elapsed times, problems and any help received separately.
+
+## Finish
+
+After `quit`, run `./lab/run verify` then `make clean-lab` to dispose of this site's guests and network. This deletes the site's live database and serving state. It leaves your local session directories in place. If the terminal closes unexpectedly, verify the site before continuing. Do not publish ports or join this lab to an existing network.

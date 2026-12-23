@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Operate a guest Chromium session without publishing a port or mounting the host."""
+from pathlib import Path
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+os.chdir(Path(__file__).resolve().parents[1])
+os.umask(0o077)
+IMAGE = 'mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321'
+HELP = """Browser
+  role operator | role requester | role approver | role observer
+  look                    See accessible names and controls
+  text | status | picture Read the page, check status or save a screenshot
+  click Label             Exact button or link, or a unique part of a summary
+  fill Label=value        Use YYYY-MM-DD for a date
+  key Tab                 Also Shift+Tab, Enter, Space, Escape, ArrowUp, ArrowDown
+  plan | report           Attach the lab CSV or the last collected client report
+Lab equipment
+  station plotter | station printer | station reuse | station off
+  station collect         Collect a fresh report for the connected printer
+  station fault | station repair   Block or restore reverse updates
+  help | quit
+Use only the synthetic fixture. Do not enter credentials."""
+
+def call(*args, **opts):
+    return subprocess.run(args, check=True, **opts)
+
+def docker(*args):
+    return subprocess.check_output(['docker', *args], text=True).strip()
+
+def verify():
+    call('./lab/run', 'verify')
+    site = docker('inspect', '--type', 'container', '--format', '{{.Id}}', 'zonectl-ddi-service')
+    if docker('exec', site, 'cat', '/run/desk-site') != 'isolated-exercise-v1':
+        raise SystemExit('Use a fresh ./lab/run exercise site.')
+    return site
+
+def transfer(site, browser, source, destination):
+    # Direct pipe between guest processes. No role files on the host.
+    with subprocess.Popen(['docker', 'exec', site, 'cat', source], stdout=subprocess.PIPE) as proc:
+        call('docker', 'exec', '-i', browser, 'sh', '-ec',
+             'umask 077; cat >"$1"; test -s "$1"', 'sh', '/tmp/'+destination, stdin=proc.stdout)
+        if proc.wait():
+            raise SystemExit('Failed to read guest file.')
+
+def station(site, browser, action):
+    if site != verify():
+        raise SystemExit('The exercise site changed.')
+    if action in ('fault', 'repair'):
+        docker('exec', site, 'touch' if action == 'fault' else 'unlink', '/run/fail-ptr')
+        print('Reverse updates blocked.' if action == 'fault' else 'Reverse updates restored.')
+        return
+    if action == 'off':
+        call('./lab/poweroff')
+        print('Client powered off without a lease release.')
+        return
+    if action == 'plotter':
+        call('./lab/client', 'discrepancy', 'serving')
+        return
+    if action not in ('printer', 'reuse', 'collect'):
+        raise ValueError('Unknown station command.')
+    if action == 'collect':
+        mac = docker('exec', 'zonectl-ddi-device', 'cat', '/sys/class/net/ddi0/address')
+    else:
+        mac = '02:00:00:00:00:' + ('07' if action == 'printer' else '08')
+    if mac not in ('02:00:00:00:00:07', '02:00:00:00:00:08'):
+        raise ValueError('A printer must be connected first.')
+    # Select a single already-published change. Never approve, apply or upload here.
+    docker('exec', '-e', 'ZONECTL_TOKEN_FILE=/run/zc/netops', site, 'sh', '-ec', """
+        umask 077
+        zonectl changes >/run/desk-changes
+        jq -e --arg mac "$1" --arg name "$2" '
+         [.[] | select(.State=="awaiting-observation" and .Plan.Claim.Device==$mac and
+          .Plan.Claim.Address=="192.0.2.50" and .Plan.Claim.Name==$name)] |
+          if length==1 then .[0] | {ID:.Plan.ID,Revision}
+          else error("Expected one published printer waiting for observation") end' /run/desk-changes >/run/approve
+    """, 'sh', mac, 'printer-'+mac[-2:]+'.lab.test.')
+    if action != 'collect':
+        call('./lab/client', action, 'serving')
+    call('./lab/attest', 'collect')
+    transfer(site, browser, '/run/client-report', 'client-report')
+    print('Client report collected. It has not been submitted.')
+
+def read(proc):
+    raw = proc.stdout.readline()
+    if not raw:
+        raise SystemExit('Guest session ended.')
+    reply = json.loads(raw)
+    print(reply.get('text', ''), flush=True)
+    if 'error' in reply:
+        raise ValueError(reply['error'])
+    return reply.get('file')
+
+def session(site, browser, folder):
+    for path in ('web/node_modules/playwright-core','lab/plan.csv','lab/desk.cjs'):
+        docker('cp', path, browser+':/tmp/'+Path(path).name)
+    for role in ('netops','developer','reviewer','client'):
+        transfer(site, browser, '/run/zc/'+role, role)
+    with subprocess.Popen(['docker','exec','-i',browser,'node','/tmp/desk.cjs'],
+                          text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        read(proc)
+        print(HELP, flush=True)
+        errors = 0
+        count = 0
+        started = time.monotonic()
+        try:
+            while True:
+                try:
+                    line = input('desk> ' if sys.stdin.isatty() else '').strip()
+                except EOFError:
+                    break
+                if line == 'quit':
+                    break
+                if not line or line == 'help':
+                    print(HELP)
+                    continue
+                count += 1
+                verb = line.split(' ', 1)[0]
+                verb = verb if verb in ('role','click','fill','key','plan','report','station','look','text','picture','status') else 'unknown'
+                ok = False
+                try:
+                    if len(line)>1024 or not line.isprintable():
+                        raise ValueError('Use one line of printable text.')
+                    if verb == 'station':
+                        station(site, browser, line[8:])
+                    else:
+                        print(line, file=proc.stdin, flush=True)
+                        file = read(proc)
+                        if file in ('export.json','history.json','screen.png'):
+                            dest = folder / (str(count)+'-'+file)
+                            docker('cp', browser+':/tmp/'+file, str(dest))
+                            dest.chmod(0o600)
+                            print('Saved', dest, 'SHA-256', hashlib.sha256(dest.read_bytes()).hexdigest())
+                    ok = True
+                except (subprocess.CalledProcessError, ValueError) as exc:
+                    errors += 1
+                    print(str(exc) if isinstance(exc, ValueError) else 'Lab action failed. Check site, client and change state.', file=sys.stderr)
+                    if not sys.stdin.isatty():
+                        return 1
+                finally:
+                    with (folder/'actions.jsonl').open('a') as log:
+                        log.write(json.dumps(dict(step=count,command=verb,control_ok=ok,
+                          utc=datetime.now(timezone.utc).isoformat(),elapsed=round(time.monotonic()-started,3)))+'\n')
+        finally:
+            proc.stdin.close()
+        return proc.wait() or int(errors>0)
+
+def main():
+    site = verify()
+    folder = Path(tempfile.mkdtemp(prefix='desk-', dir='build'))
+    print('Session files in', folder, flush=True)
+    browser = docker('run','-d','--rm','--pull','never','--name','zonectl-ddi-desk',
+                     '--label','org.zonectl.lab=isolated-v1','--network','container:'+site,
+                     '--cap-drop','ALL',IMAGE,'sleep','7200')
+    try:
+        mode = docker('inspect','--format','{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}}',browser)
+        if mode != 'container:'+site+' 0':
+            raise SystemExit('Unexpected browser network.')
+        return session(site, browser, folder)
+    finally:
+        subprocess.run(['docker','stop','-t','2',browser], stdout=subprocess.DEVNULL)
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, subprocess.CalledProcessError, ValueError):
+        sys.exit('Exercise interrupted. Verify site state before continuing.')
