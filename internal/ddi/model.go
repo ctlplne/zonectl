@@ -188,6 +188,11 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	if len(s.Network.Relays) > 0 || len(s.Network.Classes) > 0 {
 		add(Assignment{}, "Kea subnet", "Relay or client class policy is read-only.", "Confirm the relay path and actual options on a client before changing Kea.")
 	}
+	for _, l := range s.Network.Leases {
+		if l.State == 1 {
+			add(Assignment{Address: l.Address}, "Kea leases", "Client declined this address. Kea probation ends "+time.Unix(l.End, 0).UTC().Format(time.RFC3339)+".", "Keep the address on hold. Investigate the conflicting device and confirm reclamation on all peers before reuse.")
+		}
+	}
 	seen := map[string]bool{}
 	for _, a := range s.Plan {
 		for _, k := range []string{a.Address, a.Name, a.Device} {
@@ -225,8 +230,11 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		for _, l := range s.Network.Leases {
 			if (l.Address == a.Address || l.Device == a.Device) && (l.End > now.Unix() || l.State == 1) {
 				live = true
+				if l.State == 1 {
+					continue // Declines are reported once per lease, even outside the plan.
+				}
 				if l.Address != a.Address || l.Device != a.Device || l.State != 0 {
-					add(a, "Kea", "Lease conflict or decline at "+l.Address, "Confirm the client and wait for lease authority.")
+					add(a, "Kea", "Lease conflict at "+l.Address, "Confirm the client and wait for lease authority.")
 				}
 			}
 		}

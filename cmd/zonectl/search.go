@@ -119,6 +119,9 @@ func inventorySearch(s ddi.Snapshot, jobs []store.Work, query string, now time.T
 	}
 	for _, l := range s.Network.Leases {
 		detail := fmt.Sprintf("State %d", l.State)
+		if l.State == 1 {
+			detail = "Declined"
+		}
 		if l.State == 0 {
 			detail = "Expired"
 			if l.End > now.Unix() {

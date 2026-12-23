@@ -1,0 +1,137 @@
+#!/bin/sh
+# Run after the planned handoff. Stop only the verified primary DHCP
+# process, without notifying the standby. Never partition two live writers.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' zonectl-ddi-v1)" = ha
+p=zonectl-ddi-service
+s=zonectl-ddi-downstream
+c=zonectl-ddi-device
+
+state(){
+ docker exec "$1" sh -ec '
+  printf "{\"command\":\"status-get\"}" | socat -T 4 - UNIX-CONNECT:/run/kea/dhcp4.sock
+ ' | docker exec -i "$1" jq -er '.arguments["high-availability"][0]["ha-servers"].local.state'
+}
+test "$(state "$p")" = hot-standby
+test "$(state "$s")" = hot-standby
+docker exec "$c" sh -ec '
+ for dev in trial1 trial2;do
+  test ! -d "/sys/class/net/$dev"
+  test ! -e "/run/$dev.pid"
+ done
+ test "$(cat /proc/$(cat /run/client.pid)/comm)" = dhclient
+'
+docker exec "$p" sh -ec '
+ pid=$(cat /run/kea.pid)
+ test "$(cat /proc/$pid/comm)" = kea-dhcp4
+ kill -TERM "$pid"
+ for n in $(seq 1 10);do
+  if ! test -S /run/kea/dhcp4.sock;then exit 0;fi
+  sleep 1
+ done
+ exit 1
+'
+restart(){
+ docker exec "$p" sh -ec '
+  test ! -S /run/kea/dhcp4.sock
+  kea-dhcp4 -c /run/kea/kea.conf >>/run/kea-ha.log 2>&1 &
+  echo $! >/run/kea.pid
+ '
+}
+stopped=yes
+finish(){
+ if [ "$stopped" = yes ];then restart;fi
+ docker exec "$c" sh -ec '
+  for dev in trial1 trial2;do
+   if [ -f /run/$dev.pid ];then
+    pid=$(cat /run/$dev.pid)
+    if [ -r /proc/$pid/comm ] && [ "$(cat /proc/$pid/comm)" = dhclient ];then kill -KILL "$pid";fi
+    unlink /run/$dev.pid
+   fi
+   if [ -d "/sys/class/net/$dev" ];then ip link del "$dev";fi
+  done
+ '
+}
+trap finish EXIT
+since=$(docker exec "$c" date +%s)
+# Two stock clients on the same private bridge supply genuine DHCP
+# retransmissions while the original client keeps its independent lease.
+docker exec -i "$c" sh -es <<'INNER'
+cat >/run/extra-hook <<'HOOK'
+#!/bin/sh
+set -eu
+case "$interface" in trial1|trial2) ;; *) exit 1;;esac
+case "$reason" in
+ BOUND|RENEW|REBIND)
+  ip -4 address replace "$new_ip_address/24" dev "$interface" noprefixroute
+  printf '%s %s %s %s %s\n' "$reason" "$new_ip_address" "$new_dhcp_server_identifier" "$new_domain_name_servers" "$(date +%s)" >>"/run/$interface.records"
+ ;;
+esac
+HOOK
+chmod 700 /run/extra-hook
+for n in 1 2;do
+ dev="trial$n"
+ ip link add link ddi0 name "$dev" address "02:00:00:00:01:0$n" type macvlan mode bridge
+ ip link set "$dev" up
+ : >/run/$dev.leases
+ : >/run/$dev.records
+ dhclient -4 -d -v -pf "/run/$dev.dhcp.pid" -lf "/run/$dev.leases" -sf /run/extra-hook "$dev" >"/run/$dev.log" 2>&1 &
+ echo $! >"/run/$dev.pid"
+done
+test -z "$(ip route show default)"
+for dev in trial1 trial2;do
+ test "$(cat /sys/class/net/$dev/iflink)" = "$(cat /sys/class/net/ddi0/ifindex)"
+done
+INNER
+for n in $(seq 1 35);do
+ current=$(state "$s")
+ if [ "$current" = partner-down ];then break;fi
+ sleep 1
+done
+if [ "$current" != partner-down ];then
+ docker exec "$s" tail -15 /run/kea-ha.log
+ docker exec "$c" sh -ec 'tail -8 /run/trial1.log;tail -8 /run/trial2.log'
+ exit 1
+fi
+echo "PASS standby detected unannounced stop after $since, observed partner-down at $(docker exec "$c" date +%s)"
+docker exec -i "$c" sh -es <<'INNER'
+for dev in trial1 trial2;do
+ for n in $(seq 1 45);do
+  if grep -q "^RENEW " /run/$dev.records;then break;fi
+  sleep 1
+ done
+ cat /run/$dev.records
+ for action in BOUND RENEW;do
+  grep -Eq "^$action 192[.]0[.]2[.]1[0-4][0-9] 192[.]0[.]2[.]11 192[.]0[.]2[.]10 " /run/$dev.records
+ done
+done
+test "$(awk '/^BOUND/{print $2}' /run/trial1.records /run/trial2.records | sort -u | wc -l)" = 2
+test -z "$(ip route show default)"
+INNER
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es <<'INNER'
+zonectl refresh /lab/plan.csv >/run/ha-fault
+jq -e '.Snapshot.Peer.Network.HA.State=="partner-down" and .Snapshot.Network.Leases==null and
+ any(.Findings[];.Source=="Kea peer") and
+ ([.Snapshot.Peer.Network.Leases[]|select(.State==0 and .End>now and (.Device|startswith("02:00:00:00:01:")))]|length)==2' /run/ha-fault
+if zonectl export >/dev/null 2>&1;then exit 1;fi
+INNER
+restart
+stopped=no
+for n in $(seq 1 45);do
+ if [ "$(state "$p" 2>/dev/null || true)" = hot-standby ] && [ "$(state "$s")" = hot-standby ];then break;fi
+ sleep 1
+done
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es <<'INNER'
+for n in $(seq 1 25);do
+ if zonectl export >/run/ha-synced 2>/dev/null;then break;fi
+ sleep 1
+done
+jq -e '(.Inventory.Network.Leases|sort_by(.Address))==(.Inventory.Peer.Network.Leases|sort_by(.Address)) and
+ ([.Inventory.Network.Leases[]|select(.State==0 and .End>now and (.Device|startswith("02:00:00:00:01:")))]|length)==2' /run/ha-synced
+INNER
+finish
+trap - EXIT
+./lab/run verify
+echo 'PASS automatic takeover, distinct dynamic leases, blocked export and convergence after return'

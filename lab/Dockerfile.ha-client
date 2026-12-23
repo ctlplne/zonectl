@@ -1,0 +1,2 @@
+FROM zonectl-lab:ha-2.2.0-6
+RUN test -x /usr/sbin/policy-rc.d && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iputils-arping=3:20221126-1+deb12u1 && apt-get clean

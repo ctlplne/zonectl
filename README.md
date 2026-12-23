@@ -150,6 +150,7 @@ make lab-bin
 ./lab/browser ha
 ./lab/ha-observer
 ./lab/ha-maintenance
+./lab/ha-outage
 make clean-lab
 ```
 
@@ -157,7 +158,24 @@ The client bridge connects only two private Ethernet tunnels. A separate point-t
 
 In **DHCP peer coverage**, check both local roles, states, last reported partner states and observed lease counts. The API returns the primary observation in Snapshot.Network and the independent observation in Snapshot.Peer. The comparison checks supported subnet settings, reservations and the observed address, MAC, start, expiry and state on each lease. Review freshness and repeat after a renewal if the reads straddle an update. An active heartbeat alone cannot establish lease coverage. A missing or inconsistent peer stops export and allocation. Matched pairs remain read-only. Exports include the observations and identify the manual recovery work.
 
-The observer test hides the standby read socket, verifies renewal and restores observation. The maintenance test verifies both roles before stopping the primary DHCP process. It checks an existing lease and a new client on the standby before restarting the primary and comparing the lease stores. These tests exclude host loss, network partitions and unplanned failover.
+The observer test hides the standby read socket, verifies renewal and restores observation. The maintenance test verifies both roles before stopping the primary DHCP process. It checks an existing lease and a new client on the standby before restarting the primary and comparing the lease stores.
+
+The outage test stops the primary DHCP process without warning the standby. Two new clients retry on the private bridge. They must acquire distinct addresses and renew on the standby. Export stays blocked while the primary is unavailable. The test restarts the primary and compares the lease stores again. Host loss and network partitions require separate tests.
+
+### Investigate a declined address
+
+Start from the clean lab above. The client image adds Debian iputils-arping. The [dhclient hook](https://manpages.debian.org/bookworm/isc-dhcp-client/dhclient-script.8.en.html) checks only the synthetic address offered to this client, on its isolated interface. The standby temporarily holds that address to reproduce a duplicate. The client must send DHCPDECLINE and leave the address unconfigured.
+
+```sh
+docker build --pull=false -t zonectl-lab:ha-client-2.2.0-6 - < lab/Dockerfile.ha-client
+./lab/run ha-decline
+./lab/ha-setup
+./lab/ha-decline
+./lab/browser decline
+make clean-lab
+```
+
+Review the address on both peers and in **Review findings**. A client can decline an address outside the imported plan. [Kea's probation period](https://kea.readthedocs.io/en/kea-2.2.0/arm/dhcp4-srv.html) gives you time to investigate the duplicate. Check the actual device and obtain fresh lease data from both servers before considering reuse. A past deadline alone cannot confirm reclamation.
 
 ## Relay and class-specific DHCPv4 options
 

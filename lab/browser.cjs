@@ -42,6 +42,13 @@ async function main() {
   const history=JSON.parse(readFileSync(file,'utf8'))
   assert.equal(history.at(-1).Kind,'refresh')
   assert.equal(history.at(-1).Body.Plan[0].Address,'192.0.2.45')
+  if(process.argv[2]==='decline'){
+   const issue=page.locator('#findings tbody tr').filter({hasText:'Client declined this address'})
+   assert.equal(await issue.count(),1)
+   assert.match(await issue.innerText(),/192\.0\.2\.46/)
+   assert.match(await issue.innerText(),/Keep the address on hold/)
+   console.log('PASS declined address shown separately from CSV intent with hold guidance')
+  }
   if(process.argv[2]==='ha'){
    await page.getByText('DHCP peer coverage',{exact:true}).waitFor()
    assert.match(await page.locator('#pair-status').innerText(),/settings agree/)

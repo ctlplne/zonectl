@@ -57,3 +57,14 @@ func TestTaggedPlan(t *testing.T) {
 		}
 	}
 }
+
+func TestDeclineOutsidePlan(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := Snapshot{Scope: scope, Network: DHCP{Leases: []Lease{{Address: "192.0.2.46", State: 1, End: 2000}}}}
+	for _, f := range s.Findings(now) {
+		if f.Address == "192.0.2.46" && strings.Contains(f.Problem, "declined") && strings.Contains(f.Action, "on hold") {
+			return
+		}
+	}
+	t.Fatal("declined lease was hidden outside the plan")
+}

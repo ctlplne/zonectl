@@ -1,0 +1,85 @@
+#!/bin/sh
+# Stock dhclient must reject its own lab-only reservation while a synthetic
+# station holds it. Duplicate-address detection is restricted to this single IP.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' zonectl-ddi-v1)" = ha
+p=zonectl-ddi-service
+s=zonectl-ddi-downstream
+c=zonectl-ddi-device
+docker exec "$c" sh -ec 'test -x "$(command -v arping)";test ! -f /run/client.pid; test ! -e /run/decline.pid'
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -ec '
+ zonectl refresh /lab/plan.csv >/run/before-decline
+ jq -e ".Snapshot.Network.HA.InTouch and .Snapshot.Peer.Network.HA.InTouch and .Snapshot.Network.Leases==[] and .Snapshot.Peer.Network.Leases==[]" /run/before-decline
+'
+docker exec "$s" ip -4 addr add 192.0.2.46/32 dev lan0
+cleanup(){
+ docker exec "$c" sh -ec '
+  if [ -f /run/decline.pid ];then
+   pid=$(cat /run/decline.pid)
+   if [ -r /proc/$pid/comm ] && [ "$(cat /proc/$pid/comm)" = dhclient ];then kill -KILL "$pid";fi
+   unlink /run/decline.pid
+  fi
+ '
+ docker exec "$s" ip -4 addr del 192.0.2.46/32 dev lan0
+}
+trap cleanup EXIT
+docker exec -i "$c" sh -es <<'INNER'
+ip link set ddi0 down
+ip link set ddi0 address 02:00:00:00:00:45
+ip link set ddi0 up
+cat >/run/conflict-hook <<'HOOK'
+#!/bin/sh
+set -eu
+test "$interface" = ddi0
+if [ "$reason" = BOUND ];then
+ test "$new_ip_address" = 192.0.2.46
+ test "$new_dhcp_server_identifier" = 192.0.2.10
+ if arping -D -c 2 -w 3 -I ddi0 192.0.2.46 >/run/duplicate.log 2>&1;then
+  echo 'No duplicate observed' > /run/unexpected
+  exit 0
+ else
+  code=$?
+  test "$code" = 1 && grep -Eq 'reply|Received [1-9]' /run/duplicate.log && date +%s >/run/duplicate-confirmed
+  exit 1
+ fi
+fi
+HOOK
+chmod 700 /run/conflict-hook
+: >/run/decline.leases
+INNER
+docker exec -d "$c" sh -ec 'echo $$ >/run/decline.pid; exec dhclient -4 -d -v -sf /run/conflict-hook -lf /run/decline.leases -pf /run/decline.dhcp.pid ddi0 >/run/decline.log 2>&1'
+docker exec "$c" sh -ec '
+ for n in $(seq 1 30);do
+  if grep -q DHCPDECLINE /run/decline.log;then break;fi
+  test ! -f /run/unexpected
+  sleep 1
+ done
+ tail -10 /run/decline.log
+ grep -q DHCPDECLINE /run/decline.log
+ test -s /run/duplicate-confirmed || { cat /run/duplicate.log;exit 1; }
+ test -z "$(ip -4 -o addr show dev ddi0)"
+'
+cleanup
+trap - EXIT
+for peer in "$p" "$s";do
+ docker exec -i "$peer" sh -es <<'INNER'
+for n in $(seq 1 12);do
+ printf '{"command":"lease4-get-all","arguments":{"subnets":[7]}}' | socat -T 4 - UNIX-CONNECT:/run/kea/dhcp4.sock >/run/declined
+ if jq -e 'any(.arguments.leases[]; .["ip-address"]=="192.0.2.46" and .state==1 and (.cltt+.["valid-lft"])>now)' /run/declined >/dev/null;then break;fi
+ sleep 1
+done
+jq -e '.arguments.leases[]|select(.["ip-address"]=="192.0.2.46")|{state,cltt,lifetime:.["valid-lft"]}' /run/declined
+jq -e 'any(.arguments.leases[]; .["ip-address"]=="192.0.2.46" and .state==1 and (.cltt+.["valid-lft"])>now)' /run/declined
+INNER
+done
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es <<'INNER'
+zonectl refresh /lab/plan.csv >/run/after-decline
+jq -e 'any(.Findings[];.Address=="192.0.2.46" and (.Problem|contains("Client declined"))) and
+ any(.Snapshot.Network.Leases[];.Address=="192.0.2.46" and .State==1) and
+ any(.Snapshot.Peer.Network.Leases[];.Address=="192.0.2.46" and .State==1)' /run/after-decline
+zonectl search 192.0.2.46 | jq -e 'any(.Entries[];.Kind=="Kea lease" and (.Detail|contains("Declined")))'
+INNER
+./lab/run verify
+echo 'PASS duplicate detected, client declined, both peers held the address and zonectl displayed the conflict'

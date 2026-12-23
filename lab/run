@@ -16,7 +16,7 @@ forward=net.ipv6.conf.all.forwarding=1
 case "${1:-}" in
  dual) image=zonectl-lab:dual ;;
  routed) image=zonectl-lab:dual;topology=routed ;;
- ha) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
+ ha|ha-decline) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
  relay) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
 esac
 if [ "${1:-}" = clean ]; then
@@ -65,7 +65,9 @@ if [ "${1:-}" = replay ];then
 fi
 test -x build/zonectl-linux
 if [ "${1:-}" != boot ];then
-docker image inspect "$image" >/dev/null
+station=$image
+if [ "${1:-}" = ha-decline ];then station=zonectl-lab:ha-client-2.2.0-6;fi
+docker image inspect "$image" "$station" >/dev/null
 if [ "$topology" = ha ];then
  if docker volume inspect "$monitor" >/dev/null 2>&1;then echo "HA observation volume exists. Verify ownership before cleanup." >&2; exit 1;fi
  docker volume create --label "$project=$owner" --label org.zonectl.monitor=ha-v1 "$monitor"
@@ -78,7 +80,7 @@ else
  docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
 fi
 if [ "$topology" = ha ];then
- docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 --cap-add NET_ADMIN "$image"
+ docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 --cap-add NET_ADMIN "$station"
  docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 --cap-add NET_ADMIN -v "$monitor:/run/ha-monitor" "$image"
 elif [ "$topology" = routed ];then
  docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
