@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+umask 077
+base=/run/guest
+mkdir "$base" "$base/recursor"
+ip addr add 192.0.2.13/24 dev ddi0
+sqlite3 "$base/db" <"$(find /usr/share -name schema.sqlite3.sql | head -1)"
+cat >"$base/pdns.conf" <<END
+launch=gsqlite3
+gsqlite3-database=$base/db
+local-address=192.0.2.13
+local-port=5300
+socket-dir=$base
+disable-axfr=yes
+cache-ttl=0
+query-cache-ttl=0
+negquery-cache-ttl=0
+security-poll-suffix=
+END
+guest(){ pdnsutil --config-dir="$base" "$@"; }
+guest create-zone lab.test ns.lab.test.
+guest add-record lab.test ns A 10 192.0.2.13
+guest add-record lab.test plotter A 10 192.0.2.48
+guest replace-rrset lab.test @ SOA 10 'ns.lab.test. hostmaster.lab.test. 1 60 10 3600 10'
+cat >"$base/recursor/recursor.conf" <<END
+local-address=192.0.2.13
+socket-dir=$base/recursor
+allow-from=192.0.2.15/32,192.0.2.10/32,192.0.2.13/32
+forward-zones=lab.test=192.0.2.13:5300,.=192.0.2.13:5300
+dnssec=process-no-validate
+hint-file=no
+dont-query=
+security-poll-suffix=
+max-negative-ttl=10
+disable-packetcache=yes
+END
+pdns_server --config-dir="$base" --daemon=no --guardian=no >"$base/log" 2>&1 &
+echo $! >"$base/pid"
+pdns_recursor --config-dir="$base/recursor" --daemon=no >"$base/recursor/log" 2>&1 &
+echo $! >"$base/recursor/pid"
+for i in $(seq 1 15);do
+ if dig +short +tries=1 +time=1 @192.0.2.13 plotter.lab.test A | grep -qx 192.0.2.48;then exit;fi
+ sleep 1
+done
+tail -10 "$base/recursor/log"
+exit 1

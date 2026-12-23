@@ -42,6 +42,14 @@ async function main() {
   const history=JSON.parse(readFileSync(file,'utf8'))
   assert.equal(history.at(-1).Kind,'refresh')
   assert.equal(history.at(-1).Body.Plan[0].Address,'192.0.2.45')
+  if(process.argv[2]==='views'){
+   await page.getByText('DNS views',{exact:true}).waitFor()
+   assert.equal(await page.locator('#viewResults tbody tr').count(),3)
+   const text=await page.locator('#viewResults').innerText()
+   for(const ip of ['192.0.2.46','192.0.2.48','192.0.2.49'])assert.ok(text.includes(ip))
+   assert.equal((text.match(/Both observers returned/g)??[]).length,3)
+   console.log('PASS two views and three matched probes')
+  }
   if(process.argv[2]==='replicas'){
    await page.getByText('Authoritative DNS replication').waitFor()
    assert.match(await page.locator('#replicaStatus').innerText(),/selected answers match/)

@@ -25,7 +25,7 @@ Installation
   zonectl serve CONFIG            Run the API on 127.0.0.1 port 8771
 
 Operator commands use ZONECTL_TOKEN_FILE
-  identity | inventory | history | changes | export | dhcp6 | validation
+  identity | inventory | history | changes | export | dhcp6 | validation | views
   evidence CHANGE_ID
   preview PLAN.csv | refresh PLAN.csv
   request FILE.json | approve FILE.json | apply FILE.json | observe FILE.json

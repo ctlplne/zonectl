@@ -1,0 +1,45 @@
+#!/bin/sh
+# Exercise explicit source ACLs and cached positive and negative responses.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+docker exec "$client" sh -ec '
+ ip -4 addr show dev ddi0 | grep -q 192.0.2.46/24
+ ip address replace 192.0.2.15/24 dev ddi0
+ ask(){ dig -b "$1" +time=1 +tries=1 +short @"$2" plotter.lab.test A; }
+ test "$(ask 192.0.2.46 192.0.2.10)" = 192.0.2.46
+ test "$(ask 192.0.2.15 192.0.2.13)" = 192.0.2.48
+ if ask 192.0.2.46 192.0.2.13 >/run/guest-denied;then exit 1;fi
+ grep -Eq "timed out|no servers could be reached" /run/guest-denied
+ if ask 192.0.2.15 192.0.2.10 >/run/internal-denied;then exit 1;fi
+ grep -Eq "timed out|no servers could be reached" /run/internal-denied
+ echo "PASS internal and guest answers differ and each client is denied recursion in the other view"
+'
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+guest(){ pdnsutil --config-dir=/run/guest "$@"; }
+guest replace-rrset lab.test plotter A 10 192.0.2.47
+if test -n "$(dig +time=1 +tries=1 +short @192.0.2.13 -p 5300 new.lab.test A)";then guest delete-rrset lab.test new A;fi
+rec_control --socket-dir=/run/guest/recursor wipe-cache plotter.lab.test. new.lab.test.
+zonectl views >/run/unpublished
+jq -e 'length==3 and .[0].Matched and all(.[1:][]; .Matched==false and .RecheckAfter==null and (.Explanation|contains("authority differs")))' /run/unpublished
+guest replace-rrset lab.test plotter A 10 192.0.2.48
+guest add-record lab.test new A 10 192.0.2.49
+zonectl views >/run/delayed
+jq '[.[]|{Name,Owner,authoritative:.Authority.Values,recursive:.Resolver.Values,status:.Resolver.Status,ttl:.Resolver.TTL,negative:.Resolver.NegativeTTL,RecheckAfter}]' /run/delayed
+jq -e '.[0].Matched and all(.[1:][]; .Matched==false and .RecheckAfter!=null) and
+ .[1].Authority.Values==["192.0.2.48"] and .[1].Resolver.Values==["192.0.2.47"] and .[1].Resolver.TTL>0 and
+ .[2].Authority.Values==["192.0.2.49"] and .[2].Resolver.Status=="NXDOMAIN" and .[2].Resolver.NegativeTTL>0' /run/delayed
+echo 'PASS stale positive answer and negative cache distinguished from publication drift'
+sleep 11
+zonectl views >/run/converged
+jq -e 'length==3 and all(.[]; .Matched and .RecheckAfter==null)' /run/converged
+echo 'PASS all view probes converged without a cache flush after publication'
+INNER
+docker exec "$client" sh -ec '
+ test "$(dig -b 192.0.2.15 +time=2 +tries=1 +short @192.0.2.13 plotter.lab.test A)" = 192.0.2.48
+ test "$(dig -b 192.0.2.15 +time=2 +tries=1 +short @192.0.2.13 new.lab.test A)" = 192.0.2.49
+ echo "PASS guest client agrees with both final records"
+'

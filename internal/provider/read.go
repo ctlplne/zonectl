@@ -21,6 +21,7 @@ import (
 )
 
 type Config struct {
+	Views                                     []View `json:",omitempty"`
 	Secondary                                 string `json:",omitempty"`
 	Scope                                     ddi.Scope
 	API, KeyFile, Socket, Authority, Resolver string
@@ -81,9 +82,17 @@ func (c Config) Validate() error {
 	if c.Secondary != "" {
 		observers = append(observers, c.Secondary)
 	}
+	if e := endpoints(observers...); e != nil {
+		return e
+	}
+	return c.validateViews()
+}
+
+func endpoints(observers ...string) error {
 	seen := map[netip.AddrPort]bool{}
 	for _, addr := range observers {
 		a, e := netip.ParseAddrPort(addr)
+		a = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
 		if e != nil || a.Port() == 0 || a.Addr().Zone() != "" || a.Addr().IsUnspecified() || a.Addr().IsMulticast() || seen[a] {
 			return errors.New("need distinct literal observer addresses and nonzero ports")
 		}
@@ -272,7 +281,9 @@ func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ
 		if !strings.EqualFold(rr.Header().Name, name) {
 			continue
 		}
-		a.TTL = rr.Header().Ttl
+		if len(a.Values) == 0 || rr.Header().Ttl < a.TTL {
+			a.TTL = rr.Header().Ttl
+		}
 		switch v := rr.(type) {
 		case *dns.A:
 			a.Values = append(a.Values, v.A.String())
@@ -282,7 +293,30 @@ func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ
 			a.Values = append(a.Values, "CNAME "+v.Target)
 		}
 	}
+	if len(a.Values) == 0 {
+		a.NegativeTTL = negativeTTL(name, r)
+		if a.NegativeTTL == nil {
+			a.Source.Problem = "Missing SOA for negative answer"
+		}
+	}
 	return a
+}
+
+// RFC 2308 section 5 bounds negative caching by both the SOA TTL and MINIMUM.
+func negativeTTL(name string, response *dns.Msg) *uint32 {
+	var out *uint32
+	for _, r := range response.Ns {
+		soa, ok := r.(*dns.SOA)
+		if !ok || soa.Hdr.Class != dns.ClassINET || !dns.IsSubDomain(soa.Hdr.Name, name) {
+			continue
+		}
+		if out != nil {
+			return nil
+		}
+		ttl := min(soa.Hdr.Ttl, soa.Minttl)
+		out = &ttl
+	}
+	return out
 }
 func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot {
 	s := ddi.Snapshot{Scope: c.Scope, Plan: plan}

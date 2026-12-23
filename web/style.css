@@ -16,3 +16,5 @@ th{background:#e4eeeb;font-size:.9rem}pre{overflow:auto}summary{cursor:pointer}
 @media(max-width:650px){main{width:94%}input{max-width:68vw}header,form{gap:.65rem}td{min-width:9rem}}
 [hidden]{display:none!important}#request{margin-top:1.5rem}#request label{display:grid;gap:.25rem}
 #changes details{margin-bottom:.75rem}#changes code{overflow-wrap:anywhere}#proposals details>div{margin:1rem 0;overflow:auto}
+
+#viewResults,#serials{overflow:auto}

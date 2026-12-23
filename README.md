@@ -135,3 +135,18 @@ The local observer follows the [PowerDNS Recursor trust-anchor interface](https:
 Set the optional `Secondary` field in the read-only profile to a distinct authorized IP and port. Preview and refresh query the SOA of both configured zones and compare the selected A and PTR answers, including TTLs, at the primary and secondary. Inspect `Snapshot.Replication` and `Findings` in the CLI or API, or **Authoritative DNS replication** in the console. A missing SOA appears as unavailable. Zero is a valid serial. If an answer, serial or view differs, check publication and transfer state before authorizing work. The check is limited to the selected names and observation time.
 
 On a fresh isolated lab run `./lab/run replicas`, `./lab/client discrepancy`, `./lab/browser replicas`, `./lab/replicas`, then `make clean-lab`. The fixture uses [PowerDNS primary and secondary operation](https://doc.powerdns.com/authoritative/modes-of-operation.html) and [transfer access controls](https://doc.powerdns.com/authoritative/settings.html#allow-axfr-ips). The primary permits transfers only from 192.0.2.12. The secondary uses its own SQLite database with notifications disabled for controlled retrieval. The disposable fixture changes the primary record and serial while the secondary is stale. The CLI must refuse a new claim and a configuration export until the secondary catches up. The client then queries the secondary directly with the primary stopped. This single-container test covers process loss. Independent servers, authenticated transfers and automatic resolver failover remain unqualified.
+
+## Explain a name in two DNS views
+
+Configure an optional `Views` array in the site profile. Each entry authorizes one owner name and a specific pair of observers. This example expects different addresses for the same host.
+
+```json
+[
+  {"Name":"internal","Owner":"plotter.lab.test.","Expected":"192.0.2.46","Authority":"192.0.2.10:5300","Resolver":"192.0.2.10:53"},
+  {"Name":"guest","Owner":"plotter.lab.test.","Expected":"192.0.2.48","Authority":"192.0.2.13:5300","Resolver":"192.0.2.13:53"}
+]
+```
+
+Use `zonectl views`, GET /v1/views or **DNS views** in the console. Check each authority first. A wrong published address needs a zone review. If only the resolver differs, check its policy and forwarding, and repeat the query after the displayed interval. A previous positive answer can last until its TTL expires. For a negative answer with an SOA, zonectl uses the smaller of the SOA TTL and MINIMUM per [RFC 2308 section 5](https://www.rfc-editor.org/rfc/rfc2308.html#section-5). Local cache limits may shorten that interval. A cache deadline does not guarantee convergence. Reload for a fresh result.
+
+Run `./lab/run views`, `./lab/client discrepancy`, `./lab/views` and `./lab/browser views` on a fresh isolated fixture. Use `make clean-lab` afterward. The fixture uses two source addresses in one client namespace, two separate authorities, two [source-restricted recursors](https://docs.powerdns.com/recursor/settings.html#allow-from) and one synthetic zone. It checks that the views differ, denies cross-view recursion, then demonstrates an old positive answer and a cached NXDOMAIN after publication. The guest recursor uses the record cache with the packet cache disabled. The probes run at the site, with separate dig checks in the client namespace. This read-only profile covers single IPv4 A expectations. It grants no serving policy write access.

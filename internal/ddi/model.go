@@ -49,6 +49,7 @@ type DHCP struct {
 	Leases                       []Lease
 }
 type Answer struct {
+	NegativeTTL        *uint32 `json:",omitempty"`
 	Server, Name, Type string
 	Values             []string
 	TTL                uint32

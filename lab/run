@@ -62,5 +62,7 @@ dual=no
 if [ "${1:-}" = dual ];then dual=yes;fi
 replicas=no
 if [ "${1:-}" = replicas ];then replicas=yes;fi
-docker exec -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
+views=no
+if [ "${1:-}" = views ];then views=yes;fi
+docker exec -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
 docker exec "$server" sh /lab/check

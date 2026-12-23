@@ -1,6 +1,6 @@
 type Assignment = {Address:string, Name:string, Device:string, Owner:string}
 type Source = {System:string, Observed:string, Expires:string, Problem:string}
-type Answer = {Server:string, Name:string, Type:string, Source:Source, Values:string[], Status:string}
+type Answer = {TTL:number,NegativeTTL?:number,Server:string, Name:string, Type:string, Source:Source, Values:string[], Status:string}
 type Lease = {Device:string, Address:string, End:number, State:number}
 type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:string}
 type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer[],Serials:{Zone:string,Primary:number|null,Secondary:number|null}[]}
@@ -24,9 +24,19 @@ function table(id:string,headers:string[],rows:string[][]){
  for(const row of rows){const r=b.insertRow();for(const v of row)r.insertCell().textContent=v}
  el(id).replaceChildren(t)
 }
-const fresh=(x:Source)=>!x.Problem&&Date.parse(x.Expires)>Date.now()
+const fresh=(x:Source)=>!x.Problem&&Date.parse(x.Observed)<=Date.now()&&Date.parse(x.Expires)>Date.now()
+type ViewResult={Name:string,Owner:string,Expected:string,Authority:Answer,Resolver:Answer,Explanation:string,RecheckAfter?:string}
+let views:ViewResult[]=[]
+function drawViews(){
+ const answer=(a:Answer)=>a.Source.Problem||((a.Values?.join(', ')||(a.Status==='NOERROR'?'No data':a.Status))+' · '+(a.NegativeTTL??a.TTL)+' s')
+ table('viewResults',['View and name','Expected','Authoritative','Recursive','Next action'], views.map(v=>[
+  v.Name+'\n'+v.Owner,v.Expected,answer(v.Authority),answer(v.Resolver),
+  !fresh(v.Authority.Source)||!fresh(v.Resolver.Source)?'Repeat the check. An observation is missing or expired.':v.Explanation+(v.RecheckAfter?'\nRecheck after '+v.RecheckAfter:'')
+ ]))
+}
 function render(){
  if(!current)return
+ if(views.length)drawViews()
  const {Snapshot:s,Findings:issues}=current
  const site=s.Scope
  el('scope').textContent=[site.Tenant,site.Site,site.View,site.Prefix].join(' / ')
@@ -127,6 +137,9 @@ async function changes(){
  el('export').hidden=user.Role!=='operator'
  el('observer').hidden=user.Role!=='observer'
  el('request-panel').hidden=user.Role!=='requester'
+ el('views').hidden=!user.Views
+ views=user.Views?await api('views'):[]
+ if(user.Views)drawViews()
  el('validator').hidden=!user.Validation
  if(user.Validation){
   const status=await api('validation')

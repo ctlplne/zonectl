@@ -98,6 +98,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST /v1/request", "POST /v1/approve":
 		s.change(ctx, w, r, u)
 		return
+	case "GET /v1/views":
+		if len(s.Provider.Views) == 0 {
+			send(w, 404, "No view checks configured.")
+			return
+		}
+		result = s.Provider.CheckViews(ctx)
 	case "GET /v1/validation":
 		if s.Validation == nil {
 			send(w, 404, "No validation probe authorized.")
@@ -111,7 +117,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "Views": len(s.Provider.Views) > 0, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.List(); return e })
 	case "GET /v1/evidence":
@@ -239,7 +245,7 @@ func run(args []string) error {
 			return errors.New("provide a change ID")
 		}
 		args[0] += "?id=" + args[1]
-	case "history", "validation", "dhcp6", "inventory", "changes", "export", "identity":
+	case "history", "views", "validation", "dhcp6", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}

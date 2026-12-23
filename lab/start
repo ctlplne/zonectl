@@ -29,7 +29,11 @@ if os.getenv('DUAL')=='yes':
 validation=None
 if profile:
  validation=dict(Parent='192.0.2.20:53',Child='192.0.2.21:53',Resolver='192.0.2.22:53',Zone='edge.signed.test.',Owner='printer.edge.signed.test.',Address='192.0.2.50')
-json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '',Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
+views=[]
+if os.getenv('VIEWS')=='yes':
+ for view,owner,ip,expected in [('internal','plotter',10,46),('guest','plotter',13,48),('guest','new',13,49)]:
+  views.append(dict(Name=view,Owner=owner+'.lab.test.',Authority=f'192.0.2.{ip}:5300',Resolver=f'192.0.2.{ip}:53',Expected=f'192.0.2.{expected}'))
+json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '',Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
 PY
 chown zonectl_runtime /run/zc/key /run/zc/config
 schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
@@ -72,9 +76,11 @@ add 2.0.192.in-addr.arpa 45 PTR 20 unexpected.lab.test.
 fi
 pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >/run/pdns.log 2>&1 &
 echo $! >/run/authority.pid
+allowed=192.0.2.0/24
+if [ "${VIEWS:-no}" = yes ];then allowed=192.0.2.10/32,192.0.2.46/32;fi
 cat >/run/pdns-recursor/recursor.conf <<END
 local-address=192.0.2.10
-allow-from=192.0.2.0/24
+allow-from=$allowed
 forward-zones=lab.test=192.0.2.10:5300,2.0.192.in-addr.arpa=192.0.2.10:5300,.=192.0.2.10:5300
 dnssec=process-no-validate
 hint-file=no
@@ -107,6 +113,7 @@ for n in $(seq 1 30); do
  sleep 1
 done
 if [ "${REPLICAS:-no}" = yes ];then sh /lab/start-secondary;fi
+if [ "${VIEWS:-no}" = yes ];then sh /lab/start-views;fi
 python3 /lab/guard.py >/run/guard.log 2>&1 &
 chmod 600 /run/kea/dhcp4.sock
 sh /lab/api

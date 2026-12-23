@@ -23,6 +23,30 @@ paths:
                   ID: {type: string}
                   Role: {enum: [operator, requester, approver, observer]}
         default: {$ref: '#/components/responses/Error'}
+  /views:
+    get:
+      operationId: views
+      summary: Compare authorized A record expectations, authority and resolver for each configured DNS view
+      responses:
+        '200':
+          description: Site-local observations with advertised cache intervals and UTC recheck times
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [Name, Owner, Expected, Authority, Resolver, Matched, Explanation, RecheckAfter]
+                  properties:
+                    Name: {type: string}
+                    Owner: {type: string}
+                    Expected: {type: string, format: ipv4}
+                    Authority: {type: object}
+                    Resolver: {type: object}
+                    Matched: {type: boolean}
+                    Explanation: {type: string}
+                    RecheckAfter: {type: [string, 'null'], format: date-time}
+        default: {$ref: '#/components/responses/Error'}
   /validation:
     get:
       operationId: validation
