@@ -57,7 +57,9 @@ if [ "$mode" = journey ];then
  journey_phase reuse
  observe_client reuse
  journey_phase exit
- docker cp "$browser:/tmp/browser-exit.json" build/browser-exit.json
+ umask 077
+ docker exec "$browser" cat /tmp/browser-exit.json >build/browser-exit.tmp
+ mv build/browser-exit.tmp build/browser-exit.json
  shasum -a 256 build/browser-exit.json
 else
  docker exec "$browser" node /tmp/browser.cjs "$mode"
