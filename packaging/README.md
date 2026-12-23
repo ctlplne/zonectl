@@ -1,0 +1,31 @@
+# Linux management tools for isolated evaluation
+
+This local build contains the management API, embedded console, CLI, SQL installation and upgrade scripts inside zonectl, the independent zoneproof verifier, site example, API description, dependency notices, a [CycloneDX 1.6](https://cyclonedx.org/docs/1.6/json/) component inventory and build metadata. There are no post-install scripts. Installing it does not create a database or start network services.
+
+This is an engineering test package. Distribution terms and an independently authenticated release are pending. Keep it in the isolated evaluation environment. Obtain PostgreSQL 15 or 16 separately. PowerDNS and Kea are separate serving dependencies for a connected lab. The management tools can start with no serving endpoints reachable.
+
+## Build and check
+
+Build on the target architecture with Go 1.26, Node, npm and Python 3. After populating the Go module and npm caches, use `npm --prefix web ci --offline` and `GOPROXY=off make bundle`. For a Debian package also use `make deb` with the local zonectl-lab:bookworm image. The [Debian package builder](https://manpages.debian.org/bookworm/dpkg/dpkg-deb.1.en.html) runs in a container with no external networking. No service image or database is part of the resulting package.
+
+Use `build/package` for the tarball, optional Debian file, build.json, sbom.cdx.json and SHA256SUMS. A modified checkout is marked in build.json and the package version. Build from a clean commit for comparisons. The component inventory includes embedded Go dependencies and the runtime. Build-only npm packages have separate entries in build.json. Inspect dependency notices before any distribution.
+
+Transfer the files via an approved offline channel. Check the manifest against a separately trusted copy before relying on it. In the transfer directory run `sha256sum -c SHA256SUMS`. A matching checksum detects accidental edits. Establish the origin of the manifest independently. Do not proceed on any mismatch.
+
+## Evaluate in a disposable guest
+
+For an unprivileged tar installation, create an empty private directory, extract the verified archive there and run `sha256sum -c usr/share/zonectl/SHA256SUMS` from that directory. Use `usr/bin/zonectl` or `usr/bin/zoneproof` directly.
+
+For Debian use `dpkg -i zonectl.deb` as the guest administrator. Check the installed files from the guest root with `sha256sum -c usr/share/zonectl/SHA256SUMS`. Run `zonectl help`. The operator guide and site profile are installed below `/usr/share/zonectl`. Follow the blank installation instructions in README.md with a dedicated database and unprivileged runtime identity. The example refers to unavailable local provider endpoints. Always keep credentials, configuration, history and backups outside the package directory.
+
+## Upgrade, rollback and removal
+
+Before an upgrade, stop management, fence provider writes, keep the previous package and save a database backup and protected site configuration. Verify the new package. Rehearse on a restored copy. Install with the same command as above or extract the new tarball to a different empty directory. For the original preview database only, review the subnet isolation migration in README.md. Restart with the same site and compare history, ownership and current observations. Reconcile provider state before enabling writes.
+
+For rollback with an unchanged schema, stop management and reinstall the verified previous package or switch to the previous tar directory. Incompatible migrations require the matching database backup and reconciliation of any intervening changes. Never restore old live leases from an export. To uninstall the Debian tools use `dpkg -r zonectl` after stopping the API. For a tar installation remove only the extracted files under its dedicated directory. Retain configuration, identity files, provider data and the database. Removing the management tools cannot decommission independent DNS or DHCP services.
+
+## Repeat the disconnected package check
+
+Run `./lab/package` after `make deb`. It verifies the tar and Debian contents, starts an empty PostgreSQL site, saves an offline comparison, restarts the management process and removes the tools. It compares the history, provider configuration, credentials and database across the relevant steps. The disposable guest has no network or host mounts.
+
+For a two-version check, retain a known earlier package and its original checksum manifest as `build/package-baseline/zonectl.deb` and `build/package-baseline/SHA256SUMS`. Build the later revision into `build/package` and run `./lab/package upgrade`. This tests a compatible-schema package upgrade and rollback. Test database migrations separately with `./lab/db-test`. For a reproducibility check save the first SHA256SUMS outside the package directory, run `make deb` again at the same clean revision with the same build tools and compare the two manifests byte for byte.

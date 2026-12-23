@@ -29,3 +29,9 @@ tenant-test-bin: console
 proof:
 	go build -trimpath -o build/zoneproof ./cmd/zoneproof
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/zoneproof-linux ./cmd/zoneproof
+
+.PHONY: bundle deb
+bundle: lab-bin proof
+	python3 -B packaging/bundle.py
+deb: bundle
+	./packaging/deb

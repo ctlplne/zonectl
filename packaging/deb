@@ -1,0 +1,38 @@
+#!/bin/sh
+# Turn the audited file list into a Debian archive without a bind mount.
+set -eu
+cd "$(dirname "$0")/../build/package"
+shasum -a 256 -c SHA256SUMS
+id=$(docker run --pull never -d --rm --network none --name zonectl-pkg-$$ zonectl-lab:bookworm sleep 300)
+trap 'docker stop -t 1 "$id" >/dev/null' EXIT
+docker cp zonectl-linux.tar.gz "$id:/tmp/archive"
+docker exec -i "$id" sh -es <<'INNER'
+set -eu
+mkdir -p /tmp/root/DEBIAN
+cd /tmp/root
+tar -xzf /tmp/archive
+doc=usr/share/zonectl
+sha256sum -c "$doc/SHA256SUMS" --quiet
+arch=$(jq -er .arch "$doc/build.json")
+test "$arch" = "$(dpkg --print-architecture)"
+version=$(jq -er .version "$doc/build.json")
+SOURCE_DATE_EPOCH=$(jq -er .epoch "$doc/build.json")
+export SOURCE_DATE_EPOCH
+cat >DEBIAN/control <<CONTROL
+Package: zonectl
+Version: $version
+Architecture: $arch
+Section: net
+Priority: optional
+Maintainer: zonectl local builds <build@zonectl.invalid>
+Description: Local evaluation of the zonectl management tools
+ DNS, DHCP and IP address management console and independent history
+ verifier. The database and serving engines are installed separately.
+CONTROL
+find . -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
+dpkg-deb -Zgzip -z6 --root-owner-group --build . /tmp/zonectl.deb
+dpkg-deb --info /tmp/zonectl.deb
+INNER
+docker cp "$id:/tmp/zonectl.deb" zonectl.deb
+shasum -a 256 build.json sbom.cdx.json zonectl-linux.tar.gz zonectl.deb >SHA256SUMS
+cat SHA256SUMS

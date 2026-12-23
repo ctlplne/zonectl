@@ -1,0 +1,101 @@
+#!/bin/sh
+# Evaluate the local package on a fresh disconnected Debian guest. No bind mounts.
+set -eu
+cd "$(dirname "$0")/.."
+(cd build/package && shasum -a 256 -c SHA256SUMS)
+grep -q '  zonectl.deb$' build/package/SHA256SUMS
+mode=install
+if [ "${1:-}" = upgrade ];then
+ mode=upgrade
+ (cd build/package-baseline && grep '  zonectl.deb$' SHA256SUMS | shasum -a 256 -c -)
+fi
+guest=$(docker run --pull never -d --rm --network none --name zonectl-install-$$ zonectl-lab:bookworm sleep 300)
+trap 'docker stop -t 1 "$guest" >/dev/null' EXIT
+test "$(docker inspect -f '{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}}' "$guest")" = 'none 0'
+docker cp build/package "$guest:/transfer"
+docker cp lab/plan.csv "$guest:/tmp/plan.csv"
+if test "$mode" = upgrade;then docker cp build/package-baseline/zonectl.deb "$guest:/tmp/previous.deb";fi
+docker exec -e MODE="$mode" -i "$guest" sh -es <<'INNER'
+set -eu
+test -z "$(ip -4 route show default; ip -6 route show default)"
+cd /transfer
+sha256sum --quiet -c SHA256SUMS
+mkdir /tmp/extracted
+tar -C /tmp/extracted -xzf zonectl-linux.tar.gz
+doc=usr/share/zonectl
+(cd /tmp/extracted && sha256sum --quiet -c "$doc/SHA256SUMS" && usr/bin/zonectl help >/dev/null)
+jq -e '.bomFormat=="CycloneDX" and (.components|length)>3 and any(.components[]; .name=="zoneproof")' sbom.cdx.json
+echo 'PASS tar extraction, checksums and component inventory'
+echo "listen_addresses = ''" >>/etc/postgresql/15/main/postgresql.conf
+pg_ctlcluster 15 main start
+useradd --system zonectl_runtime
+install -d -m 0700 -o zonectl_runtime /var/lib/zonectl
+runuser -u postgres -- createdb zonectl
+find /etc/kea /etc/powerdns -type f -exec sha256sum {} + >/tmp/serving.before
+test -s /tmp/serving.before
+install_tools(){
+ dpkg -i "$1"
+ (cd / && sha256sum -c "$doc/SHA256SUMS" --quiet)
+ zonectl help >/dev/null
+ test -x /usr/bin/zoneproof
+}
+if test "$MODE" = upgrade;then
+ prev=$(dpkg-deb -f /tmp/previous.deb Version)
+ next=$(dpkg-deb -f /transfer/zonectl.deb Version)
+ dpkg --compare-versions "$prev" lt "$next"
+ install_tools /tmp/previous.deb
+else
+ install_tools /transfer/zonectl.deb
+fi
+zonectl schema | runuser -u postgres -- psql -Xq -v ON_ERROR_STOP=1 -d zonectl
+runuser -u zonectl_runtime -- zonectl init "/$doc/site.json" /var/lib/zonectl/site
+export ZONECTL_TOKEN_FILE=/var/lib/zonectl/site/operator.token
+start_api(){
+ runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql dbname=zonectl user=zonectl_runtime sslmode=disable' zonectl serve /var/lib/zonectl/site/server.json >/tmp/api.log 2>&1 &
+ parent=$!
+ for i in $(seq 1 20);do
+  if zonectl inventory >/tmp/inventory 2>/dev/null;then return;fi
+  sleep 1
+ done
+ cat /tmp/api.log
+ exit 1
+}
+stop_api(){
+ for child in $(cat "/proc/$parent/task/$parent/children");do
+  test "$(cat /proc/$child/comm)" = zonectl
+  kill -TERM "$child"
+ done
+ wait "$parent" || true
+}
+start_api
+jq -e '.Snapshot.Plan==null' /tmp/inventory
+zonectl refresh /tmp/plan.csv >/tmp/saved
+jq -e '(.Snapshot.Plan|length)==1 and (.Snapshot.Sources|length)==4 and all(.Snapshot.Sources[]; .Problem!="")' /tmp/saved
+zonectl history >/tmp/saved-history
+jq -e 'length==1 and .[0].Kind=="refresh"' /tmp/saved-history
+stop_api
+check_state(){
+ start_api
+ zonectl history >/tmp/check-history
+ cmp /tmp/saved-history /tmp/check-history
+ jq -e '.Snapshot.Plan[0].Address=="192.0.2.45"' /tmp/inventory
+ stop_api
+}
+check_state
+echo 'PASS installed empty API, saved offline comparison and retained exact history across restart'
+if test "$MODE" = upgrade;then
+ install_tools /transfer/zonectl.deb
+ check_state
+ install_tools /tmp/previous.deb
+ check_state
+ echo 'PASS distinct package upgrade and rollback with matching history and configuration'
+fi
+dpkg -r zonectl
+test ! -e /usr/bin/zonectl
+test ! -e /usr/bin/zoneproof
+test -s "$ZONECTL_TOKEN_FILE"
+test -s /var/lib/zonectl/site/server.json
+test "$(runuser -u postgres -- psql -XAt -d zonectl -c 'SELECT count(*) FROM zonectl.events')" = 1
+sha256sum --quiet -c /tmp/serving.before
+echo 'PASS removal retained the database, site credentials, Kea and PowerDNS files'
+INNER

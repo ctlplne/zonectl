@@ -12,6 +12,8 @@ The API listens on 127.0.0.1 port 8771 in the service namespace. Use a protected
 
 This early adapter requires a dedicated Kea DHCPv4 instance, one /24 and its matching reverse zone. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
 
+For an offline Linux evaluation see the [package and rollback guide](packaging/README.md). Run `make bundle` for the tarball or `make deb` for the Debian package after building the lab image. Test installation and removal with `./lab/package`. The package only contains the management tools and operator materials.
+
 ## Start with a blank database
 
 Run `./lab/browser offline` after building to rehearse setup without external networking. This creates a fresh PostgreSQL database, runs the commands below, checks the empty console and tries a synthetic CSV. All four observers should report missing data. The two temporary containers are removed on exit.
