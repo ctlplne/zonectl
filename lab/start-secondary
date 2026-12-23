@@ -1,0 +1,41 @@
+#!/bin/sh
+# Dedicated SQLite backend and a second loopback-free address on the private tunnel.
+set -eu
+umask 077
+base=/run/secondary
+mkdir "$base"
+ip addr add 192.0.2.12/24 dev ddi0
+sqlite3 "$base/zone.db" <"$(find /usr/share -name schema.sqlite3.sql | head -1)"
+cat >"$base/pdns.conf" <<END
+launch=gsqlite3
+gsqlite3-database=$base/zone.db
+local-address=192.0.2.12
+local-port=5300
+query-local-address=192.0.2.12
+socket-dir=$base
+secondary=yes
+disable-axfr=yes
+allow-notify-from=
+cache-ttl=0
+query-cache-ttl=0
+negquery-cache-ttl=0
+security-poll-suffix=
+END
+for zone in lab.test 2.0.192.in-addr.arpa; do
+ pdnsutil --config-dir="$base" create-secondary-zone "$zone" 192.0.2.10:5300
+done
+pdns_server --config-dir="$base" --daemon=no --guardian=no >"$base/log" 2>&1 &
+echo $! >"$base/pid"
+for i in $(seq 1 20);do
+ if dig +time=1 +tries=1 +short @192.0.2.12 -p 5300 plotter.lab.test A | grep -qx 192.0.2.46 &&
+    dig +time=1 +tries=1 +short @192.0.2.12 -p 5300 -x 192.0.2.45 | grep -qx unexpected.lab.test.;then
+  echo 'PASS native forward and reverse zone transfers'
+  exit
+ fi
+ if test "$i" = 2;then
+  for zone in lab.test 2.0.192.in-addr.arpa;do pdns_control --socket-dir="$base" retrieve "$zone";done
+ fi
+ sleep 1
+done
+tail -24 "$base/log"
+exit 1

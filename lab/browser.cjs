@@ -42,6 +42,13 @@ async function main() {
   const history=JSON.parse(readFileSync(file,'utf8'))
   assert.equal(history.at(-1).Kind,'refresh')
   assert.equal(history.at(-1).Body.Plan[0].Address,'192.0.2.45')
+  if(process.argv[2]==='replicas'){
+   await page.getByText('Authoritative DNS replication').waitFor()
+   assert.match(await page.locator('#replicaStatus').innerText(),/selected answers match/)
+   assert.equal(await page.locator('#serials tbody tr').count(),2)
+   assert.match(await page.locator('#assignments').innerText(),/secondary 192.0.2.12:5300/)
+   console.log('PASS secondary answers and both zone comparisons')
+  }
   if(process.argv[2]==='signed'){
    await page.getByText('DNSSEC validation').waitFor()
    assert.match(await page.locator('#decision').innerText(),/Validated at bench\/internal/)

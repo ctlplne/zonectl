@@ -18,6 +18,7 @@ type Range struct{ First, Last string }
 type Request struct{ Name, Device, Owner, Reason, RetireOn string }
 type Step struct{ Provider, Target, Before, After, Recovery string }
 type Plan struct {
+	Secondary                       string `json:",omitempty"`
 	Retirement                      *Retirement
 	ID, Requester, Reason, RetireOn string
 	Scope                           Scope
@@ -120,7 +121,7 @@ func Propose(s Snapshot, delegated Range, existing []Assignment, req Request, ac
 			continue
 		}
 		claim := Assignment{addr, name, mac, req.Owner}
-		return Plan{ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
+		return Plan{Secondary: s.replicaTarget(), ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
 			Prerequisites: Fingerprint([]any{s.Scope, delegated, s.Plan, s.Records, s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests}),
 			Steps: []Step{
 				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},

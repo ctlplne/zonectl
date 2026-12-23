@@ -29,7 +29,7 @@ if os.getenv('DUAL')=='yes':
 validation=None
 if profile:
  validation=dict(Parent='192.0.2.20:53',Child='192.0.2.21:53',Resolver='192.0.2.22:53',Zone='edge.signed.test.',Owner='printer.edge.signed.test.',Address='192.0.2.50')
-json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
+json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '',Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
 PY
 chown zonectl_runtime /run/zc/key /run/zc/config
 schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
@@ -50,8 +50,18 @@ cache-ttl=0
 query-cache-ttl=0
 negquery-cache-ttl=0
 END
+if [ "${REPLICAS:-no}" = yes ];then
+ sed -i 's/disable-axfr=yes/disable-axfr=no/' /run/pdns/pdns.conf
+ cat >> /run/pdns/pdns.conf <<END
+allow-axfr-ips=192.0.2.12/32
+primary=yes
+only-notify=192.0.2.12/32
+security-poll-suffix=
+END
+fi
 for zone in lab.test 2.0.192.in-addr.arpa; do
  pdnsutil --config-dir=/run/pdns create-zone "$zone" ns.lab.test
+ if [ "${REPLICAS:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-kind "$zone" primary;fi
 done
 add(){ pdnsutil --config-dir=/run/pdns add-record "$@"; }
 if [ ! -f /run/exit.json ];then
@@ -96,6 +106,7 @@ for n in $(seq 1 30); do
  if test -S /run/kea/dhcp4.sock && dig +time=1 +tries=1 +short @192.0.2.10 plotter.lab.test A | grep -qx 192.0.2.46;then break;fi
  sleep 1
 done
+if [ "${REPLICAS:-no}" = yes ];then sh /lab/start-secondary;fi
 python3 /lab/guard.py >/run/guard.log 2>&1 &
 chmod 600 /run/kea/dhcp4.sock
 sh /lab/api

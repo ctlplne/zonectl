@@ -25,7 +25,7 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 		client.Queried > now.Unix() || client.Renewed <= now.Unix()-30 || client.Lifetime <= 0 {
 		return errors.New("client acquisition, renewal, options and DNS must be current and match this revision")
 	}
-	if s.Scope != p.Scope || !s.Complete(now) || !s.dnsPaths(a, now) {
+	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || !s.dnsPaths(a, now) {
 		return errors.New("incomplete observation coverage")
 	}
 	if s.Network.Options["domain-name-servers"] != client.DNS || s.Network.Options["domain-name"] != client.Domain {

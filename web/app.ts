@@ -3,7 +3,8 @@ type Source = {System:string, Observed:string, Expires:string, Problem:string}
 type Answer = {Server:string, Name:string, Type:string, Source:Source, Values:string[], Status:string}
 type Lease = {Device:string, Address:string, End:number, State:number}
 type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:string}
-type InventoryReport = {Snapshot:{Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:{Leases:Lease[]},Answers:Answer[]},Findings:Finding[]}
+type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer[],Serials:{Zone:string,Primary:number|null,Secondary:number|null}[]}
+type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:{Leases:Lease[]},Answers:Answer[]},Findings:Finding[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -36,11 +37,19 @@ function render(){
   if(!fresh(x))node.className='bad'
   return node
  }))
+ const secondary=s.Replication
+ el('replication').hidden=!secondary
+ if(secondary){
+  const failure=issues.find(x=>x.Source==='PowerDNS secondary')
+  const timely=[secondary.Source,...(secondary.Answers??[]).map(a=>a.Source),...(s.Answers??[]).filter(a=>a.Source.System==='authority').map(a=>a.Source)].every(fresh)
+  el('replicaStatus').textContent=!timely?'Refresh both authorities before making changes.':failure?.Problem??'Both serials and the selected answers match.'
+  table('serials',['Zone','Primary '+secondary.Primary,'Secondary '+secondary.Secondary],secondary.Serials.map(v=>[v.Zone,String(v.Primary??'Unavailable'),String(v.Secondary??'Unavailable')]))
+ }
  const query=input('search').value.toLowerCase()
  const plan=(s.Plan??[]).filter(a=>Object.values(a).join(' ').toLowerCase().includes(query))
  table('assignments',['CSV assignment','Owner and device','Kea lease','Forward lookup','Reverse lookup'],plan.map(a=>{
   const leases=(s.Network.Leases??[]).filter(l=>l.Device===a.Device||l.Address===a.Address)
-  const answers=(typ:string)=>(s.Answers??[]).filter(r=>r.Type===typ&&r.Name===(typ==='A'?a.Name:a.Address.split('.').reverse().join('.')+'.in-addr.arpa.')).map(r=>r.Server+'\n'+(fresh(r.Source)?'':'Unconfirmed · ')+(r.Values?.join(', ')||r.Status||'Unavailable')).join('\n')
+  const answers=(typ:string)=>[...(s.Answers??[]),...(secondary?.Answers??[])].filter(r=>r.Type===typ&&r.Name===(typ==='A'?a.Name:a.Address.split('.').reverse().join('.')+'.in-addr.arpa.')).map(r=>r.Server+'\n'+(fresh(r.Source)?'':'Unconfirmed · ')+(r.Values?.join(', ')||r.Status||'Unavailable')).join('\n')
   return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device,leases.map(l=>l.Address+' · '+l.Device+'\n'+(l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired')).join('\n')||'No lease observed',answers('A'),answers('PTR')]
  }))
  table('findings',['Name or IP','Source','Observation','Next action'],issues.map(x=>[x.Name||x.Address,x.Source,x.Problem,x.Action]))

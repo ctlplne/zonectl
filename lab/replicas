@@ -1,0 +1,106 @@
+#!/bin/sh
+# Run after ./lab/client discrepancy in an isolated replicas fixture.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+docker exec "$client" sh -ec '
+ ip -4 addr show dev ddi0 | grep -q 192.0.2.46/24
+ for endpoint in 192.0.2.10 192.0.2.12;do
+  for zone in lab.test 2.0.192.in-addr.arpa;do
+   dig +time=2 +tries=1 @"$endpoint" -p 5300 "$zone" AXFR >/run/transfer || true
+   grep -q "Transfer failed" /run/transfer
+   if grep -q "IN[[:space:]]*SOA" /run/transfer;then exit 1;fi
+  done
+  test "$(dig +time=2 +tries=1 +short @"$endpoint" -p 5300 plotter.lab.test A)" = 192.0.2.46
+ done
+ echo "PASS client can query both authorities and cannot transfer either zone"
+'
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+test -f /run/secondary/pid
+for log in /run/secondary/log /run/pdns.log;do
+ for zone in lab.test 2.0.192.in-addr.arpa;do
+  grep -F "AXFR-out zone '$zone', client '192.0.2.46'" "$log" | grep -Fq 'failed: client may not request AXFR'
+ done
+done
+echo 'PASS both server logs confirm client policy refusal'
+primary(){ pdnsutil --config-dir=/run/pdns "$@"; }
+refresh(){ zonectl refresh /lab/plan.csv >/run/replication; }
+matched(){
+ jq -e '(.Snapshot.Replication.Serials|length)==2 and all(.Snapshot.Replication.Serials[]; .Primary!=null and .Primary==.Secondary) and
+ (.Snapshot.Replication.Answers|length)==2 and all(.Snapshot.Replication.Answers[]; .Source.Problem=="") and
+ all(.Findings[]; .Source!="PowerDNS secondary")' /run/replication
+}
+transfer(){
+ pdns_control --socket-dir=/run/secondary retrieve lab.test
+ for i in $(seq 1 25);do
+  refresh
+  if matched >/dev/null;then return;fi
+  sleep 1
+ done
+ tail -12 /run/secondary/log
+ exit 1
+}
+refresh
+matched
+primary replace-rrset lab.test plotter A 20 192.0.2.47
+primary increase-serial lab.test
+refresh
+jq -e 'any(.Findings[]; .Source=="PowerDNS secondary" and (.Problem|contains("serials differ"))) and
+ any(.Snapshot.Answers[]; .Source.System=="authority" and .Type=="A" and .Values==["192.0.2.47"]) and
+ any(.Snapshot.Replication.Answers[]; .Type=="A" and .Values==["192.0.2.46"])' /run/replication
+jq '.Snapshot.Replication.Serials' /run/replication
+if zonectl export >/dev/null 2>/run/export-error;then exit 1;fi
+grep -q 'request failed (409)' /run/export-error
+if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/dev/null 2>/run/claim-error;then exit 1;fi
+grep -q 'request failed (409)' /run/claim-error
+echo 'PASS serial and answer drift block export and claims'
+transfer
+test "$(dig +tries=1 +time=2 +short @192.0.2.12 -p 5300 plotter.lab.test A)" = 192.0.2.47
+primary replace-rrset lab.test plotter A 20 192.0.2.46
+primary increase-serial lab.test
+transfer
+echo 'PASS native retrieval recovered both serial and observed answer'
+INNER
+restore(){
+ docker exec "$server" sh -ec '
+  pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >/run/pdns.log 2>&1 &
+  echo $! >/run/authority.pid
+  sleep 2
+  kill -0 "$(cat /run/authority.pid)"
+ '
+}
+docker exec "$server" sh -ec '
+ pid=$(cat /run/authority.pid)
+ test "$(cat /proc/"$pid"/comm)" = pdns_server
+ kill -TERM "$pid"
+'
+trap restore EXIT
+sleep 2
+docker exec "$client" sh -ec '
+ if dig +time=1 +tries=1 +short @192.0.2.10 -p 5300 plotter.lab.test A >/dev/null;then exit 1;fi
+ test "$(dig +time=2 +tries=1 +short @192.0.2.12 -p 5300 plotter.lab.test A)" = 192.0.2.46
+ test "$(dig +time=2 +tries=1 +short @192.0.2.12 -p 5300 -x 192.0.2.45)" = unexpected.lab.test.
+ echo "PASS secondary answers both directions with primary stopped"
+'
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl refresh /lab/plan.csv >build/primary-down.json
+python3 - <<'PY'
+import json
+x=json.load(open('build/primary-down.json'))
+assert any(f['Source']=='PowerDNS secondary' for f in x['Findings'])
+r=x['Snapshot']['Replication']
+assert all(z['Primary'] is None and z['Secondary'] is not None for z in r['Serials'])
+assert all(not a['Source']['Problem'] for a in r['Answers'])
+print('PASS missing primary remains visible while secondary answers are recorded')
+PY
+trap - EXIT
+restore
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl refresh /lab/plan.csv >/run/replication
+jq -e 'all(.Findings[]; .Source!="PowerDNS secondary") and all(.Snapshot.Sources[]; .Problem=="")' /run/replication
+echo 'PASS refreshed both authorities after primary restart'
+INNER

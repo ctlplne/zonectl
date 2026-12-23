@@ -90,7 +90,7 @@ func ReservationDigest(n DHCP, a Assignment) (string, error) {
 	return digest, nil
 }
 func (s Snapshot) Complete(now time.Time) bool {
-	if len(s.Sources) != 4 || s.Network.Prefix != s.Scope.Prefix || s.Network.Leases == nil {
+	if s.ReplicaProblem(now) != "" || len(s.Sources) != 4 || s.Network.Prefix != s.Scope.Prefix || s.Network.Leases == nil {
 		return false
 	}
 	expected := []string{"PowerDNS " + s.Scope.Zone, "PowerDNS " + s.Scope.Reverse, "Kea subnet", "Kea leases"}
@@ -103,7 +103,7 @@ func (s Snapshot) Complete(now time.Time) bool {
 }
 func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
 	a := p.Claim
-	if s.Scope != p.Scope || !s.Complete(now) || seconds < 1 || strings.TrimSpace(reason) == "" || p.Retirement != nil {
+	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || seconds < 1 || strings.TrimSpace(reason) == "" || p.Retirement != nil {
 		return Plan{}, ErrDrift
 	}
 	digest, err := ReservationDigest(verified, a)
@@ -134,7 +134,7 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 }
 func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 	r := p.Retirement
-	if r == nil || !s.Complete(now) || p.Scope != s.Scope || r.SettingsDigest != s.Network.SettingsDigest {
+	if r == nil || s.replicaTarget() != p.Secondary || !s.Complete(now) || p.Scope != s.Scope || r.SettingsDigest != s.Network.SettingsDigest {
 		return 0, ErrDrift
 	}
 	f, err := r.Forward.Match(s.Records)
@@ -182,7 +182,7 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 		h.ID = p.ID
 		h.CacheUntil = now.Unix() + PublishTTL
 	}
-	if s.Scope != p.Scope || !s.Complete(now) {
+	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) {
 		block("Refresh provider data for the original site and network.")
 	}
 	if !s.dnsPaths(p.Claim, now) {

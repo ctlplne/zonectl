@@ -322,5 +322,25 @@ components:
             type: object
             required: [Snapshot, Findings]
             properties:
-              Snapshot: {type: object}
+              Snapshot:
+                type: object
+                properties:
+                  Replication:
+                    type: object
+                    description: Present when a secondary is configured. Compare both zones, selected answers, and observation expiry.
+                    required: [Primary, Secondary, Source, Serials, Answers]
+                    properties:
+                      Primary: {type: string}
+                      Secondary: {type: string}
+                      Source: {type: object}
+                      Serials:
+                        type: array
+                        items:
+                          type: object
+                          required: [Zone, Primary, Secondary]
+                          properties:
+                            Zone: {type: string}
+                            Primary: {type: [integer, 'null']}
+                            Secondary: {type: [integer, 'null']}
+                      Answers: {type: [array, 'null'], items: {type: object}}
               Findings: {type: array, items: {type: object}}

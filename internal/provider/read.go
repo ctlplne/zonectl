@@ -21,6 +21,7 @@ import (
 )
 
 type Config struct {
+	Secondary                                 string `json:",omitempty"`
 	Scope                                     ddi.Scope
 	API, KeyFile, Socket, Authority, Resolver string
 }
@@ -73,13 +74,20 @@ func (c Config) Validate() error {
 		return err
 	}
 	api, e := netip.ParseAddrPort(c.API)
-	if e != nil || !api.Addr().IsLoopback() || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
+	if e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
 		return errors.New("expected loopback API, absolute Kea socket and secret file")
 	}
-	for _, addr := range []string{c.Authority, c.Resolver} {
-		if _, e := netip.ParseAddrPort(addr); e != nil {
-			return errors.New("need literal observer address and port")
+	observers := []string{c.Authority, c.Resolver}
+	if c.Secondary != "" {
+		observers = append(observers, c.Secondary)
+	}
+	seen := map[netip.AddrPort]bool{}
+	for _, addr := range observers {
+		a, e := netip.ParseAddrPort(addr)
+		if e != nil || a.Port() == 0 || a.Addr().Zone() != "" || a.Addr().IsUnspecified() || a.Addr().IsMulticast() || seen[a] {
+			return errors.New("need distinct literal observer addresses and nonzero ports")
 		}
+		seen[a] = true
 	}
 	return nil
 }
@@ -251,7 +259,11 @@ func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ
 	m.RecursionDesired = !authoritative
 	client := dns.Client{Timeout: 2 * time.Second}
 	r, _, err := client.ExchangeContext(ctx, m, addr)
-	if err != nil || r.Truncated || (authoritative && !r.Authoritative) || (!authoritative && !r.RecursionAvailable) || (r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError) {
+	if err == nil && r.Truncated {
+		client.Net = "tcp"
+		r, _, err = client.ExchangeContext(ctx, m, addr)
+	}
+	if err != nil || r.Truncated || !r.Response || len(r.Question) != 1 || r.Question[0] != m.Question[0] || (authoritative && !r.Authoritative) || (!authoritative && !r.RecursionAvailable) || (r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError) {
 		a.Source.Problem = "No usable DNS response"
 		return a
 	}
@@ -291,6 +303,9 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 		for _, auth := range []bool{true, false} {
 			s.Answers = append(s.Answers, c.Lookup(ctx, auth, a.Name, dns.TypeA), c.Lookup(ctx, auth, rev, dns.TypePTR))
 		}
+	}
+	if c.Secondary != "" {
+		s.Replication = c.replica(ctx, s.Answers)
 	}
 	return s
 }

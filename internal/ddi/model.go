@@ -56,12 +56,13 @@ type Answer struct {
 	Source             Source
 }
 type Snapshot struct {
-	Scope   Scope
-	Plan    []Assignment
-	Sources []Source
-	Records []Record
-	Network DHCP
-	Answers []Answer
+	Replication *Replication `json:",omitempty"`
+	Scope       Scope
+	Plan        []Assignment
+	Sources     []Source
+	Records     []Record
+	Network     DHCP
+	Answers     []Answer
 }
 type Finding struct{ Address, Name, Source, Problem, Action string }
 
@@ -139,6 +140,9 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	out := []Finding{}
 	add := func(a Assignment, src, msg, action string) {
 		out = append(out, Finding{a.Address, a.Name, src, msg, action})
+	}
+	if problem := s.ReplicaProblem(now); problem != "" {
+		add(Assignment{}, "PowerDNS secondary", problem, "Check both authorities and the last transfer before any change.")
 	}
 	if len(s.Sources) == 0 {
 		add(Assignment{}, "inventory", "No observations", "Connect the authorized sources. Do not allocate.")
