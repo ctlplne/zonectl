@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"regexp"
 	"time"
@@ -14,9 +12,9 @@ import (
 	"zonectl/internal/store"
 )
 
-type Submission struct {
-	ID, Revision string
-	Request      ddi.Request
+type proposal struct {
+	ID      string
+	Request ddi.Request
 }
 
 var validID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,80}$`)
@@ -41,11 +39,15 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		send(w, 403, "Use the separate requester or approver identity for this action.")
 		return
 	}
-	var body Submission
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if dec.Decode(&body) != nil || dec.Decode(&struct{}{}) != io.EOF || !validID.MatchString(body.ID) {
-		send(w, 400, "Use a stable request ID with 8 to 80 letters, digits, hyphens or underscores.")
+	var body proposal
+	var revision string
+	if approve {
+		if !readDecision(r.Body, &body.ID, &revision, nil) {
+			send(w, 400, "Supply only ID and the exact 64-character revision.")
+			return
+		}
+	} else if !readProposal(r.Body, &body.ID, &body.Request) {
+		send(w, 400, "Supply one ID and a complete device request. IDs use 8 to 80 letters, digits, hyphens or underscores.")
 		return
 	}
 	var result store.Work
@@ -83,7 +85,7 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			}
 			return nil
 		}
-		if current.Plan.Requester == u.ID || body.Revision != current.Revision || ddi.Fingerprint(current.Plan) != body.Revision {
+		if current.Plan.Requester == u.ID || revision != current.Revision || ddi.Fingerprint(current.Plan) != revision {
 			problem = "Requires a second user and the exact plan revision."
 			return nil
 		}

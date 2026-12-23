@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -15,15 +14,19 @@ import (
 )
 
 func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
-	var in struct{ ID, Revision, Reason string }
-	if json.NewDecoder(r.Body).Decode(&in) != nil || !validID.MatchString(in.ID) {
-		send(w, 400, "Invalid retirement input.")
-		return
-	}
 	action := r.URL.Path
 	role := map[string]string{"/v1/retire": "requester", "/v1/review": "approver", "/v1/withdraw": "operator", "/v1/release": "operator"}[action]
 	if u.Role != role {
 		send(w, 403, "Use the authorized retirement role.")
+		return
+	}
+	var in struct{ ID, Revision, Reason string }
+	var reason *string
+	if action == "/v1/retire" {
+		reason = &in.Reason
+	}
+	if !readDecision(r.Body, &in.ID, &in.Revision, reason) {
+		send(w, 400, "Supply ID, Revision and a Reason only when requesting retirement.")
 		return
 	}
 	writer, e := s.Provider.Writer(s.Execution)

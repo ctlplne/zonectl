@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: zonectl site API
   version: 0.1.0-dev
-  description: Local development API. Every token belongs to one configured site and role.
+  description: Local development API. Every token belongs to one configured site and role. Submit a single UTF-8 JSON object of at most 1 MiB for each JSON action. Use the exact field names once each. Unknown, duplicate and missing fields are rejected.
 servers:
   - url: http://127.0.0.1:8771/v1
 security:
@@ -218,11 +218,13 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
               required: [ID, Request]
               properties:
                 ID: {$ref: '#/components/schemas/ID'}
                 Request:
                   type: object
+                  additionalProperties: false
                   required: [Name, Device, Owner, Reason, RetireOn]
                   properties:
                     Name: {type: string}
@@ -258,6 +260,7 @@ paths:
         content:
           application/json:
             schema:
+              unevaluatedProperties: false
               allOf:
                 - {$ref: '#/components/schemas/Decision'}
                 - type: object
@@ -286,6 +289,7 @@ paths:
         content:
           application/json:
             schema:
+              unevaluatedProperties: false
               allOf:
                 - {$ref: '#/components/schemas/Decision'}
                 - type: object
@@ -352,7 +356,9 @@ components:
       required: true
       content:
         application/json:
-          schema: {$ref: '#/components/schemas/Decision'}
+          schema:
+            $ref: '#/components/schemas/Decision'
+            unevaluatedProperties: false
   schemas:
     ID: {type: string, pattern: '^[a-zA-Z0-9_-]{8,80}$'}
     Decision:

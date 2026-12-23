@@ -92,7 +92,7 @@ func TestOverlappingSites(t *testing.T) {
 			t.Fatal("duplicate not shown")
 		}
 		call(x, "operator", "refresh", csv+x.owner, 200)
-		body, _ := json.Marshal(Submission{ID: id, Request: ddi.Request{Name: "printer-07.lab.test", Device: "02:00:00:00:00:07", Owner: x.owner, Reason: "new device", RetireOn: "2099-01-01"}})
+		body, _ := json.Marshal(proposal{ID: id, Request: ddi.Request{Name: "printer-07.lab.test", Device: "02:00:00:00:00:07", Owner: x.owner, Reason: "new device", RetireOn: "2099-01-01"}})
 		var w store.Work
 		if json.Unmarshal([]byte(call(x, "requester", "request", string(body), 200)), &w) != nil || w.Plan.Claim.Address != "192.0.2.50" || w.Plan.Scope != x.s.Provider.Scope {
 			t.Fatal("wrong proposal")
@@ -123,7 +123,7 @@ func TestOverlappingSites(t *testing.T) {
 	}
 	t.Log("PASS missing and mismatched claim protection rejected inside a rolled-back transaction")
 	approval := func(rev string) string {
-		body, _ := json.Marshal(Submission{ID: id, Revision: rev})
+		body, _ := json.Marshal(decision{ID: id, Revision: rev})
 		return string(body)
 	}
 	call(b, "approver", "approve", approval(jobs[0].Revision), 409)

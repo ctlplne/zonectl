@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"time"
@@ -18,9 +17,7 @@ func (s *Server) observe(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return
 	}
 	var report ddi.ClientReport
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if dec.Decode(&report) != nil || !validID.MatchString(report.ID) {
+	if !readReport(r.Body, &report) {
 		send(w, 400, "Invalid client report.")
 		return
 	}

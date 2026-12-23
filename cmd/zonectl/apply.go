@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -22,8 +21,8 @@ func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Reque
 		send(w, 403, "Requires an operator and exclusive execution grant.")
 		return
 	}
-	var body Submission
-	if json.NewDecoder(r.Body).Decode(&body) != nil || !validID.MatchString(body.ID) {
+	var body decision
+	if !readDecision(r.Body, &body.ID, &body.Revision, nil) {
 		send(w, 400, "Expected an approved ID and revision.")
 		return
 	}

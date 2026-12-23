@@ -1,0 +1,41 @@
+#!/bin/sh
+# Expect API admission errors before dispatch for incomplete or ambiguous input.
+set -eu
+./lab/run verify
+docker exec -i zonectl-ddi-service sh -es <<'INNER'
+set -eu
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl history >/run/before-contract
+revision=$(printf '%064d' 0)
+id=absent-lab-id
+bad=0
+reject(){
+ user=$1
+ op=$2
+ if { awk 'NR==1{print;exit}' "/run/zc/$user"; printf '%s\n' "$3"; } | zonectl --token-stdin "$op" - >/run/reply 2>/run/contract-err; then
+  echo "unexpected success for $op"
+  exit 1
+ fi
+ if ! grep -Fq 'request failed (400)' /run/contract-err;then
+  printf '%s ' "$op"
+  tail -1 /run/contract-err
+  bad=1
+ fi
+}
+decision=$(jq -nc --arg id "$id" --arg r "$revision" '{ID:$id,Revision:$r}')
+approve=$(jq -nc --arg id "$id" --arg r "$revision" '{ID:$id,Revision:$r,Extra:true}')
+proposal=$(jq -c '.ID="absent-lab-id"|.Request.Name="printer-99.lab.test"' /lab/request.json)
+report=$(jq -nc --arg id "$id" --arg r "$revision" '{ID:$id,Revision:$r,Device:"02:00:00:00:00:07",Address:"192.0.2.50",Domain:"lab.test",DNS:"192.0.2.10",Forward:"192.0.2.50",Reverse:"printer-07.lab.test.",Location:"bench/internal",Bound:1,Renewed:2,Queried:3,Lifetime:30}')
+reject developer request "$proposal {}"
+reject reviewer approve "$approve"
+reject netops apply "$decision {}"
+reject client observe "$report {}"
+reject developer retire "$(echo "$decision" | jq -c '.Reason="test"') {}"
+reject reviewer review "$approve"
+reject netops withdraw "$approve"
+reject netops release "$decision {}"
+zonectl history | cmp /run/before-contract -
+test "$bad" = 0
+echo 'PASS eight streamed JSON commands reject malformed input with 400 and unchanged history'
+INNER
