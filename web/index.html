@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inventory · zonectl</title><link rel="stylesheet" href="/style.css"><script defer src="/dist/app.js"></script></head>
+<body><header><div><strong>zonectl</strong><span id="scope">Local workspace</span></div>
+<form id="login"><label>Access token <input type="password" id="token" required autocomplete="off"></label><button>Connect</button></form></header>
+<main><p role="status" id="message">Connect with a local operator token to view inventory.</p>
+<section id="workspace" hidden>
+<div class="tools"><h1>Address inventory</h1><button id="reload">Reload</button><button id="history">Export history</button><button id="export" hidden>Export configuration</button></div>
+<form id="import"><label>Address plan <input required id="csv" type="file" accept=".csv"></label>
+<button value="preview">Preview</button><button value="refresh">Save observations</button></form>
+<p id="mode"></p>
+<div id="sources"></div>
+<label>Find an assignment <input type="search" id="search" placeholder="Name, address, owner or device"></label>
+<div id="assignments"></div>
+<section id="validator" hidden>
+<h2>DNSSEC validation</h2>
+<p id="decision"></p><div id="chain"></div>
+</section>
+<section id="ipv6" hidden>
+<h2>IPv6 addresses and delegated prefixes</h2>
+<p id="scope6"></p>
+<div id="leases6"></div>
+</section>
+<section id="changes">
+<h2>Device changes</h2>
+<details id="request-panel"><summary>Request a device</summary>
+<form id="request">
+<label>Hostname <input name="Name" required></label>
+<label>MAC address <input name="Device" required></label>
+<label>Owner <input name="Owner" required></label>
+<label>Reason <input name="Reason" required></label>
+<label>Retire on <input name="RetireOn" type="date" required></label>
+<button>Submit request</button>
+</form></details>
+<form id="observer" hidden><label>Client report <input id="report" type="file" accept=".json" required></label>
+<button>Verify observations</button></form>
+<div id="proposals"></div>
+</section>
+<h2>Review findings</h2><div id="findings"></div>
+<details><summary>Provider inventory and observation times</summary><pre id="raw"></pre></details>
+</section></main></body></html>

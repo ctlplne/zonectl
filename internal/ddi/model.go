@@ -1,0 +1,208 @@
+// Package ddi models operator intent independently of network observations.
+package ddi
+
+import (
+	"encoding/csv"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+type Scope struct {
+	Tenant, Site, Domain, View, Prefix, Zone, Reverse string
+	SubnetID                                          int
+}
+type Assignment struct{ Address, Name, Device, Owner string }
+type Source struct {
+	System, Location  string
+	Observed, Expires time.Time
+	Problem           string
+}
+type Record struct {
+	HasComments      bool
+	Zone, Name, Type string
+	TTL              uint32
+	Values, Disabled []string
+	ManagedType      bool
+}
+type Lease struct {
+	Address, Device string
+	Start, End      int64
+	State           int
+}
+type DHCP struct {
+	Lifetime, Renew, Rebind      int
+	Options                      map[string]string
+	ConfigDigest, SettingsDigest string
+	ReservationDigests           []string
+	Prefix                       string
+	Pools                        []string
+	Reservations                 []Assignment
+	Leases                       []Lease
+}
+type Answer struct {
+	Server, Name, Type string
+	Values             []string
+	TTL                uint32
+	Status             string
+	Source             Source
+}
+type Snapshot struct {
+	Scope   Scope
+	Plan    []Assignment
+	Sources []Source
+	Records []Record
+	Network DHCP
+	Answers []Answer
+}
+type Finding struct{ Address, Name, Source, Problem, Action string }
+
+var label = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func Host(s string) (string, error) {
+	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	if len(name) > 253 {
+		return "", errors.New("long DNS name")
+	}
+	for _, part := range strings.Split(name, ".") {
+		if !label.MatchString(part) {
+			return "", errors.New("invalid ASCII hostname")
+		}
+	}
+	return name + ".", nil
+}
+func MAC(s string) (string, error) {
+	a, err := net.ParseMAC(s)
+	if err != nil || len(a) != 6 || a[0]&1 != 0 || a.String() == "00:00:00:00:00:00" {
+		return "", errors.New("invalid unicast MAC")
+	}
+	return a.String(), nil
+}
+func (s Scope) Validate() error {
+	p, e := netip.ParsePrefix(s.Prefix)
+	z, ze := Host(s.Zone)
+	r, re := Host(s.Reverse)
+	if s.Tenant == "" || s.Site == "" || s.Domain == "" || s.View == "" || s.SubnetID <= 0 || e != nil || p.Masked() != p || !p.Addr().Is4() || p.Bits() != 24 || ze != nil || re != nil || z != s.Zone || r != s.Reverse {
+		return errors.New("require a named site, view, tenant, routing domain, IPv4 /24, subnet ID and canonical zones")
+	}
+	want, _ := dns.ReverseAddr(p.Addr().String())
+	if "0."+r != want {
+		return errors.New("reverse zone does not match prefix")
+	}
+	return nil
+}
+func (s Scope) InZone(name string) bool { return strings.HasSuffix(name, "."+s.Zone) }
+func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {
+	if err := s.Validate(); err != nil {
+		return nil, err
+	}
+	src := csv.NewReader(reader)
+	header, err := src.Read()
+	if err != nil || !slices.Equal(header, []string{"address", "name", "device", "owner"}) {
+		return nil, errors.New("expected header address,name,device,owner")
+	}
+	p := netip.MustParsePrefix(s.Prefix)
+	var out []Assignment
+	for line := 2; ; line++ {
+		f, err := src.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("invalid CSV record %d", line)
+		}
+		ip, ie := netip.ParseAddr(f[0])
+		name, ne := Host(f[1])
+		mac, me := MAC(f[2])
+		if ie != nil || !p.Contains(ip) || p.Addr() == ip || !p.Contains(ip.Next()) || ne != nil || !s.InZone(name) || me != nil || strings.TrimSpace(f[3]) == "" {
+			return nil, fmt.Errorf("invalid or out-of-scope CSV record %d", line)
+		}
+		out = append(out, Assignment{ip.String(), name, mac, strings.TrimSpace(f[3])})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty plan is not availability evidence")
+	}
+	return out, nil
+}
+func (s Source) Fresh(now time.Time) bool {
+	return s.Problem == "" && !now.Before(s.Observed) && now.Before(s.Expires)
+}
+func (s Snapshot) Findings(now time.Time) []Finding {
+	out := []Finding{}
+	add := func(a Assignment, src, msg, action string) {
+		out = append(out, Finding{a.Address, a.Name, src, msg, action})
+	}
+	if len(s.Sources) == 0 {
+		add(Assignment{}, "inventory", "No observations", "Connect the authorized sources. Do not allocate.")
+	}
+	for _, src := range s.Sources {
+		if !src.Fresh(now) {
+			add(Assignment{}, src.System, "Unavailable or expired. "+src.Problem, "Refresh before making a change.")
+		}
+	}
+	for _, r := range s.Records {
+		if !r.ManagedType {
+			add(Assignment{Name: r.Name}, "PowerDNS", r.Type+" is outside adapter coverage", "Retain this record at the provider.")
+		}
+	}
+	seen := map[string]bool{}
+	for _, a := range s.Plan {
+		for _, k := range []string{a.Address, a.Name, a.Device} {
+			if seen[k] {
+				add(a, "CSV", "Duplicate "+k, "Resolve ownership in the address plan.")
+			}
+			seen[k] = true
+		}
+		rev, _ := dns.ReverseAddr(a.Address)
+		for _, pair := range []struct{ name, typ, want string }{{a.Name, "A", a.Address}, {rev, "PTR", a.Name}} {
+			found := false
+			for _, r := range s.Records {
+				if r.Name == pair.name && r.Type == pair.typ {
+					found = true
+					if len(r.Values) != 1 || r.Values[0] != pair.want {
+						add(a, "PowerDNS", pair.typ+" differs: "+strings.Join(r.Values, ", "), "Review "+pair.name+" and intended "+pair.want+" with the zone owner.")
+					}
+				}
+			}
+			if !found {
+				add(a, "PowerDNS", "No "+pair.typ+" observed", "Confirm coverage before proposing "+pair.want+".")
+			}
+			for _, ans := range s.Answers {
+				if ans.Name != pair.name || ans.Type != pair.typ {
+					continue
+				}
+				if !ans.Source.Fresh(now) {
+					add(a, ans.Server, "Answer unavailable or expired", "Repeat the lookup from "+ans.Source.Location+".")
+				} else if ans.Status != "NOERROR" || len(ans.Values) != 1 || ans.Values[0] != pair.want {
+					add(a, ans.Server, pair.typ+" "+ans.Status+" "+strings.Join(ans.Values, ", "), "Check publication and cache lifetime for "+pair.want+".")
+				}
+			}
+		}
+		live := false
+		for _, l := range s.Network.Leases {
+			if (l.Address == a.Address || l.Device == a.Device) && (l.End > now.Unix() || l.State == 1) {
+				live = true
+				if l.Address != a.Address || l.Device != a.Device || l.State != 0 {
+					add(a, "Kea", "Lease conflict or decline at "+l.Address, "Confirm the client and wait for lease authority.")
+				}
+			}
+		}
+		if !live {
+			add(a, "Kea", "No current lease observed", "Check client connectivity. Absence does not prove availability.")
+		}
+		for _, r := range s.Network.Reservations {
+			if (r.Address == a.Address || r.Device == a.Device) && (r.Address != a.Address || r.Device != a.Device) {
+				add(a, "Kea", "Reservation differs at "+r.Address, "Review the identifier with the subnet owner.")
+			}
+		}
+	}
+	return out
+}

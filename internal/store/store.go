@@ -1,0 +1,97 @@
+// Package store establishes a transaction-local scope for every runtime query.
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"strings"
+	"time"
+	"zonectl/internal/ddi"
+)
+
+type DB struct {
+	Pool  *pgxpool.Pool
+	Scope ddi.Scope
+}
+type Event struct {
+	Seq                  int64
+	Actor, Kind, Request string
+	Body                 json.RawMessage
+	Occurred             time.Time
+}
+type Tx struct {
+	pgx.Tx
+	ctx         context.Context
+	Tenant, Key string
+}
+
+func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
+	if err := db.Scope.Validate(); err != nil {
+		return err
+	}
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	s := db.Scope
+	keyBytes, _ := json.Marshal([]string{s.Site, s.Domain, s.View, s.Prefix, s.Zone, s.Reverse})
+	key := string(keyBytes)
+	var ok bool
+	err = tx.QueryRow(ctx, `SELECT current_user='zonectl_runtime' AND NOT rolsuper AND NOT rolbypassrls
+ AND (SELECT count(*)=3 AND bool_and(relforcerowsecurity AND relrowsecurity AND relowner<>r.oid) FROM pg_class
+ WHERE relnamespace='zonectl'::regnamespace AND relname IN ('events','claims','work'))
+ FROM pg_roles r WHERE rolname=current_user`).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("unsafe runtime role or RLS")
+	}
+	if _, err = tx.Exec(ctx, "SELECT set_config('zonectl.tenant',$1,true),set_config('zonectl.scope',$2,true)", s.Tenant, key); err != nil {
+		return err
+	}
+	if write {
+		if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", strings.Join([]string{s.Tenant, key}, "/")); err != nil {
+			return err
+		}
+	}
+	if err = fn(&Tx{tx, ctx, s.Tenant, key}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+func (t *Tx) Append(actor, kind, request string, body any) error {
+	_, err := t.Exec(t.ctx, "INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body) VALUES($1,$2,$3,$4,$5,$6)", t.Tenant, t.Key, actor, kind, request, body)
+	return err
+}
+func (t *Tx) Latest(kind string, v any) error {
+	var b []byte
+	err := t.QueryRow(t.ctx, "SELECT body FROM zonectl.events WHERE kind=$1 ORDER BY seq DESC LIMIT 1", kind).Scan(&b)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+func (t *Tx) History() ([]Event, error) {
+	rows, err := t.Query(t.ctx, "SELECT seq,actor,kind,request,body,occurred FROM zonectl.events ORDER BY seq")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
+}
+
+// Evidence handles mixed event schemas. Inventory plans are arrays, while
+// work plans and client attestations identify a single change.
+func (t *Tx) Evidence(id string) ([]Event, error) {
+	rows, err := t.Query(t.ctx, `SELECT seq,actor,kind,request,body,occurred FROM zonectl.events
+ WHERE body->>'ID'=$1 OR body->'Plan'->>'ID'=$1 OR body->'Client'->>'ID'=$1
+ ORDER BY seq`, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
+}

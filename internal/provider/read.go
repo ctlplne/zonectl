@@ -1,0 +1,296 @@
+// Package provider connects to explicitly configured, site-local services.
+// The Kea socket must represent one authorized subnet on a dedicated instance.
+package provider
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+	"zonectl/internal/ddi"
+)
+
+type Config struct {
+	Scope                                     ddi.Scope
+	API, KeyFile, Socket, Authority, Resolver string
+}
+type Zone struct {
+	Name   string
+	Serial uint32
+	RRSets []struct {
+		Comments   []json.RawMessage
+		Name, Type string
+		TTL        uint32
+		Records    []struct {
+			Content  string
+			Disabled bool
+		}
+	}
+}
+type Config4 struct {
+	Dhcp4 struct {
+		Subnets []struct {
+			Lifetime     int                           `json:"valid-lifetime"`
+			Renew        int                           `json:"renew-timer"`
+			Rebind       int                           `json:"rebind-timer"`
+			Options      []struct{ Name, Data string } `json:"option-data"`
+			ID           int
+			Subnet       string
+			Pools        []struct{ Pool string }
+			Reservations []struct {
+				IP       string `json:"ip-address"`
+				MAC      string `json:"hw-address"`
+				Hostname string
+			}
+		} `json:"subnet4"`
+		Shared []any `json:"shared-networks"`
+		Global []any `json:"reservations"`
+	}
+}
+type LeaseList struct {
+	Leases []struct {
+		IP       string `json:"ip-address"`
+		MAC      string `json:"hw-address"`
+		CLTT     int64
+		Lifetime int64 `json:"valid-lft"`
+		State    int
+		ID       int `json:"subnet-id"`
+	}
+}
+
+func (c Config) Validate() error {
+	if err := c.Scope.Validate(); err != nil {
+		return err
+	}
+	api, e := netip.ParseAddrPort(c.API)
+	if e != nil || !api.Addr().IsLoopback() || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
+		return errors.New("expected loopback API, absolute Kea socket and secret file")
+	}
+	for _, addr := range []string{c.Authority, c.Resolver} {
+		if _, e := netip.ParseAddrPort(addr); e != nil {
+			return errors.New("need literal observer address and port")
+		}
+	}
+	return nil
+}
+func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]byte, error) {
+	if zone != c.Scope.Zone && zone != c.Scope.Reverse {
+		return nil, errors.New("outside zone")
+	}
+	key, err := os.ReadFile(c.KeyFile)
+	if err != nil || len(bytes.TrimSpace(key)) == 0 {
+		return nil, errors.New("missing API key")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.API+"/api/v1/servers/localhost/zones/"+zone, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-API-Key", strings.TrimSpace(string(key)))
+	req.Header.Set("Content-Type", "application/json")
+	client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, errors.New("PowerDNS unavailable")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("PowerDNS HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error) {
+	data, err := c.power(ctx, http.MethodGet, zone, nil)
+	if err != nil {
+		return nil, err
+	}
+	var z Zone
+	if json.Unmarshal(data, &z) != nil || z.Name != zone || len(z.RRSets) == 0 {
+		return nil, errors.New("invalid zone response")
+	}
+	var out []ddi.Record
+	soa := false
+	for _, set := range z.RRSets {
+		name := strings.ToLower(set.Name)
+		if !dns.IsSubDomain(zone, name) {
+			return nil, errors.New("out-of-zone record")
+		}
+		r := ddi.Record{HasComments: len(set.Comments) > 0, Name: name, Zone: zone, Type: set.Type, TTL: set.TTL, ManagedType: set.Type == "A" || set.Type == "PTR"}
+		for _, v := range set.Records {
+			value := v.Content
+			if set.Type == "PTR" {
+				value = strings.ToLower(value)
+			}
+			if v.Disabled {
+				r.Disabled = append(r.Disabled, value)
+			} else {
+				r.Values = append(r.Values, value)
+			}
+		}
+		if set.Type == "SOA" && name == zone && len(r.Values) == 1 {
+			soa = true
+		}
+		out = append(out, r)
+	}
+	if !soa {
+		return nil, errors.New("incomplete zone, no active SOA")
+	}
+	return out, nil
+}
+func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", c.Socket)
+	if err != nil {
+		return errors.New("Kea socket unavailable")
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(4 * time.Second))
+	msg := map[string]any{"command": cmd}
+	if args != nil {
+		msg["arguments"] = args
+	}
+	if err = json.NewEncoder(conn).Encode(msg); err != nil {
+		return errors.New("Kea send failed")
+	}
+	var result struct {
+		Result    *int
+		Arguments json.RawMessage
+	}
+	if err = json.NewDecoder(io.LimitReader(conn, 8<<20)).Decode(&result); err != nil || result.Result == nil {
+		return errors.New("incomplete Kea reply")
+	}
+	if *result.Result != 0 && !((cmd == "lease4-get-all" || cmd == "lease6-get-all") && *result.Result == 3) {
+		return fmt.Errorf("Kea rejected %s (%d)", cmd, *result.Result)
+	}
+	if out != nil && json.Unmarshal(result.Arguments, out) != nil {
+		return errors.New("missing Kea arguments")
+	}
+	return nil
+}
+func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
+	var conf Config4
+	var d ddi.DHCP
+	var raw map[string]any
+	if err := c.kea(ctx, "config-get", nil, &raw); err != nil {
+		return d, err
+	}
+	data, err := json.Marshal(raw)
+	if err != nil || json.Unmarshal(data, &conf) != nil {
+		return d, errors.New("malformed Kea configuration")
+	}
+	subMap, res, err := configParts(raw, c.Scope)
+	if err != nil {
+		return d, err
+	}
+	d.ConfigDigest = ddi.Fingerprint(raw)
+	for _, v := range res {
+		d.ReservationDigests = append(d.ReservationDigests, ddi.Fingerprint(v))
+	}
+	delete(subMap, "reservations")
+	d.SettingsDigest = ddi.Fingerprint(raw)
+	if len(conf.Dhcp4.Subnets) != 1 || len(conf.Dhcp4.Shared) != 0 || len(conf.Dhcp4.Global) != 0 {
+		return d, errors.New("require a dedicated Kea instance without shared or global reservations")
+	}
+	sub := conf.Dhcp4.Subnets[0]
+	if sub.ID != c.Scope.SubnetID || sub.Subnet != c.Scope.Prefix {
+		return d, errors.New("Kea scope mismatch")
+	}
+	d.Prefix = sub.Subnet
+	d.Lifetime, d.Renew, d.Rebind = sub.Lifetime, sub.Renew, sub.Rebind
+	d.Options = map[string]string{}
+	for _, opt := range sub.Options {
+		if opt.Name == "domain-name" || opt.Name == "domain-name-servers" {
+			d.Options[opt.Name] = opt.Data
+		}
+	}
+	for _, p := range sub.Pools {
+		d.Pools = append(d.Pools, p.Pool)
+	}
+	for _, r := range sub.Reservations {
+		d.Reservations = append(d.Reservations, ddi.Assignment{Address: r.IP, Device: r.MAC, Name: r.Hostname})
+	}
+	return d, nil
+}
+func (c Config) Leases(ctx context.Context) ([]ddi.Lease, error) {
+	var result LeaseList
+	if err := c.kea(ctx, "lease4-get-all", map[string]any{"subnets": []int{c.Scope.SubnetID}}, &result); err != nil {
+		return nil, err
+	}
+	if result.Leases == nil {
+		return nil, errors.New("incomplete lease coverage")
+	}
+	leases := []ddi.Lease{}
+	for _, l := range result.Leases {
+		ip, e := netip.ParseAddr(l.IP)
+		if l.ID != c.Scope.SubnetID || e != nil || !netip.MustParsePrefix(c.Scope.Prefix).Contains(ip) || l.CLTT <= 0 || l.Lifetime <= 0 {
+			return nil, errors.New("unexpected lease")
+		}
+		leases = append(leases, ddi.Lease{Address: l.IP, Device: l.MAC, Start: l.CLTT, End: l.CLTT + l.Lifetime, State: l.State})
+	}
+	return leases, nil
+}
+func (c Config) source(system string) ddi.Source {
+	t := time.Now().UTC()
+	return ddi.Source{System: system, Location: c.Scope.Site + "/" + c.Scope.View, Observed: t, Expires: t.Add(30 * time.Second)}
+}
+func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ uint16) ddi.Answer {
+	addr, role := c.Resolver, "resolver"
+	if authoritative {
+		addr, role = c.Authority, "authority"
+	}
+	a := ddi.Answer{Server: role + " " + addr, Name: name, Type: dns.TypeToString[typ], Source: c.source(role)}
+	m := new(dns.Msg).SetQuestion(name, typ)
+	m.RecursionDesired = !authoritative
+	client := dns.Client{Timeout: 2 * time.Second}
+	r, _, err := client.ExchangeContext(ctx, m, addr)
+	if err != nil || r.Truncated || (authoritative && !r.Authoritative) || (!authoritative && !r.RecursionAvailable) || (r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError) {
+		a.Source.Problem = "No usable DNS response"
+		return a
+	}
+	a.Status = dns.RcodeToString[r.Rcode]
+	for _, rr := range r.Answer {
+		if !strings.EqualFold(rr.Header().Name, name) {
+			continue
+		}
+		a.TTL = rr.Header().Ttl
+		switch v := rr.(type) {
+		case *dns.A:
+			a.Values = append(a.Values, v.A.String())
+		case *dns.PTR:
+			a.Values = append(a.Values, strings.ToLower(v.Ptr))
+		case *dns.CNAME:
+			a.Values = append(a.Values, "CNAME "+v.Target)
+		}
+	}
+	return a
+}
+func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot {
+	s := ddi.Snapshot{Scope: c.Scope, Plan: plan}
+	read := func(system string, f func() error) {
+		src := c.source(system)
+		if err := f(); err != nil {
+			src.Problem = err.Error()
+		}
+		s.Sources = append(s.Sources, src)
+	}
+	for _, z := range []string{c.Scope.Zone, c.Scope.Reverse} {
+		read("PowerDNS "+z, func() error { r, e := c.ReadZone(ctx, z); s.Records = append(s.Records, r...); return e })
+	}
+	read("Kea subnet", func() error { n, e := c.Network(ctx); s.Network = n; return e })
+	read("Kea leases", func() error { leases, e := c.Leases(ctx); s.Network.Leases = leases; return e })
+	for _, a := range plan {
+		rev, _ := dns.ReverseAddr(a.Address)
+		for _, auth := range []bool{true, false} {
+			s.Answers = append(s.Answers, c.Lookup(ctx, auth, a.Name, dns.TypeA), c.Lookup(ctx, auth, rev, dns.TypePTR))
+		}
+	}
+	return s
+}

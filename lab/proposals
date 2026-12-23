@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+docker cp lab/request.json zonectl-ddi-service:/lab/request.json
+docker exec -i zonectl-ddi-service sh -es <<'INNER'
+set -eu
+export ZONECTL_TOKEN_FILE=/run/zc/developer
+zonectl request /lab/request.json >/run/proposed
+jq -e '.State=="proposed" and .Plan.Claim.Address=="192.0.2.50" and (.Plan.Steps|length)==4' /run/proposed
+zonectl request /lab/request.json | cmp /run/proposed -
+jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
+if zonectl approve /run/approve >/dev/null 2>&1;then exit 1;fi
+jq '.Revision="wrong"' /run/approve >/run/stale
+if ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/stale >/dev/null 2>&1;then exit 1;fi
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/run/approved
+jq -e '.State=="approved"' /run/approved
+echo 'PASS request, retry, claim and exact independent approval'
+for n in 1 2 3 4 5 6 7 8;do
+ jq --arg n "$n" '.ID=("competing-"+$n)|.Request.Name="shared.lab.test"|.Request.Device=("02:00:00:00:01:0"+$n)' /lab/request.json >"/run/race-$n"
+ (if zonectl request "/run/race-$n" >"/run/result-$n" 2>/dev/null;then echo "$n" >>/run/winners;fi)&
+done
+wait
+test "$(wc -l </run/winners)" -eq 1
+zonectl changes >/run/changes
+jq -e 'length==2 and ([.[].Plan.Claim.Address]|sort)==["192.0.2.50","192.0.2.51"]' /run/changes
+zonectl history >/run/events
+jq -e '[.[]|select(.Kind=="proposed")]|length==2' /run/events
+echo 'PASS one of eight competing requesters claimed the name and a distinct address'
+INNER
+docker exec -i zonectl-ddi-service sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/reviewer
+jq '.[]|select(.State=="proposed")|{ID:.Plan.ID,Revision}' /run/changes >/run/oldrevision
+pdnsutil --config-dir=/run/pdns add-record lab.test shared A 60 192.0.2.90
+if zonectl approve /run/oldrevision >/run/stale-result 2>/dev/null;then exit 1;fi
+grep -q 'Prerequisites changed' /run/stale-result
+echo 'PASS out-of-band record stopped approval'
+INNER

@@ -1,0 +1,41 @@
+package ddi
+
+import (
+	"testing"
+	"time"
+)
+
+func TestVerificationEvidence(t *testing.T) {
+	now := time.Unix(1000, 0)
+	a := Assignment{"192.0.2.50", "printer.lab.test.", "02:00:00:00:00:07", "Facilities"}
+	p := Plan{ID: "printer-1", Claim: a, Scope: scope}
+	c := ClientReport{ID: p.ID, Revision: Fingerprint(p), Device: a.Device, Address: a.Address, DNS: "192.0.2.10", Domain: "lab.test", Forward: a.Address, Reverse: a.Name, Location: "lab/internal", Bound: 990, Renewed: 998, Queried: 999, Lifetime: 30}
+	s := Snapshot{Scope: scope, Network: DHCP{Reservations: []Assignment{a}}}
+	for _, system := range []string{"resolver", "authority"} {
+		src := Source{system, c.Location, now, now.Add(time.Second), ""}
+		s.Sources = append(s.Sources, src, src)
+		s.Answers = append(s.Answers, Answer{Name: a.Name, Type: "A", Values: []string{a.Address}, Source: src, Status: "NOERROR"}, Answer{Name: "50.2.0.192.in-addr.arpa.", Type: "PTR", Values: []string{a.Name}, Source: src, Status: "NOERROR"})
+	}
+	verify := func() error { return Verify(p, c, s, "192.0.2.10:53", now) }
+	if verify() == nil {
+		t.Fatal("reservation alone passed")
+	}
+	s.Network.Leases = []Lease{{a.Address, a.Device, 997, 1027, 0}}
+	if err := verify(); err != nil {
+		t.Fatal(err)
+	}
+	c.Renewed = 990
+	if verify() == nil {
+		t.Fatal("no renewal")
+	}
+	c.Renewed = 998
+	s.Answers[0].Source.Problem = "offline"
+	if verify() == nil {
+		t.Fatal("resolver offline")
+	}
+	s.Answers[0].Source.Problem = ""
+	s.Answers[0] = s.Answers[2]
+	if verify() == nil {
+		t.Fatal("duplicated authority passed")
+	}
+}

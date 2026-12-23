@@ -1,0 +1,133 @@
+package ddi
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+const PublishTTL = 20
+
+type Range struct{ First, Last string }
+type Request struct{ Name, Device, Owner, Reason, RetireOn string }
+type Step struct{ Provider, Target, Before, After, Recovery string }
+type Plan struct {
+	Retirement                      *Retirement
+	ID, Requester, Reason, RetireOn string
+	Scope                           Scope
+	Claim                           Assignment
+	Steps                           []Step
+	Prerequisites                   string
+}
+
+func Fingerprint(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error) {
+	var bad = errors.New("dedicated reservation range must be inside scope and outside all known pools")
+	lo, e := netip.ParseAddr(r.First)
+	hi, e2 := netip.ParseAddr(r.Last)
+	p, pe := netip.ParsePrefix(s.Prefix)
+	if pe != nil || p.Bits() != 24 || !p.Addr().Is4() || e != nil || e2 != nil || !p.Contains(lo) || !p.Contains(hi.Next()) || hi.Less(lo) || lo == p.Addr() || len(pools) == 0 {
+		return lo, hi, bad
+	}
+	for _, pool := range pools {
+		a, b, ok := strings.Cut(pool, "-")
+		x, xe := netip.ParseAddr(strings.TrimSpace(a))
+		y, ye := netip.ParseAddr(strings.TrimSpace(b))
+		if !ok || xe != nil || ye != nil || !p.Contains(x) || !p.Contains(y) || y.Less(x) || (!y.Less(lo) && !hi.Less(x)) {
+			return lo, hi, bad
+		}
+	}
+	return lo, hi, nil
+}
+
+// Propose requires a separately delegated range. Missing data is never an allocation policy.
+func Propose(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time) (Plan, error) {
+	var plan Plan
+	if err := s.Scope.Validate(); err != nil {
+		return plan, err
+	}
+	name, ne := Host(req.Name)
+	mac, me := MAC(req.Device)
+	end, te := time.Parse(time.DateOnly, req.RetireOn)
+	if ne != nil || !s.Scope.InZone(name) || me != nil || te != nil || !end.After(now) || strings.TrimSpace(req.Owner) == "" || strings.TrimSpace(req.Reason) == "" || actor == "" || id == "" {
+		return plan, errors.New("provide an authorized hostname, MAC, owner, reason and future retirement date")
+	}
+	missing := errors.New("refresh the complete address plan and serving sources before allocation")
+	if len(s.Plan) == 0 || !s.Complete(now) {
+		return plan, missing
+	}
+	lo, hi, err := delegated.Addresses(s.Scope, s.Network.Pools)
+	if err != nil {
+		return plan, err
+	}
+	used := map[string]bool{}
+	collision := errors.New("device identifier or name already in use")
+	for _, list := range [][]Assignment{s.Plan, s.Network.Reservations, existing} {
+		for _, a := range list {
+			if a.Address == "" || a.Device == "" {
+				return plan, missing
+			}
+			if a.Device == mac || strings.EqualFold(strings.TrimSuffix(a.Name, "."), strings.TrimSuffix(name, ".")) {
+				return plan, collision
+			}
+			used[a.Address] = true
+		}
+	}
+	for _, l := range s.Network.Leases {
+		if l.Device == mac {
+			return plan, collision
+		}
+		used[l.Address] = true
+	}
+	soa := map[string]bool{}
+	owners := map[string]bool{}
+	for _, r := range s.Records {
+		if r.Type == "SOA" && r.Name == r.Zone && len(r.Values) == 1 {
+			soa[r.Zone] = true
+		}
+		if r.Name == name || strings.HasPrefix(r.Name, "*.") || (r.Type == "NS" && r.Name != r.Zone) {
+			return plan, collision
+		}
+		owners[r.Name] = true
+		for _, v := range append(append([]string{}, r.Values...), r.Disabled...) {
+			if r.Type == "A" {
+				used[v] = true
+			}
+			if r.Type == "PTR" && strings.EqualFold(v, name) {
+				return plan, collision
+			}
+		}
+	}
+	if !soa[s.Scope.Zone] || !soa[s.Scope.Reverse] {
+		return plan, missing
+	}
+	for ip := lo; ip.Compare(hi) <= 0; ip = ip.Next() {
+		addr := ip.String()
+		rev, _ := dns.ReverseAddr(addr)
+		if used[addr] || owners[rev] {
+			continue
+		}
+		claim := Assignment{addr, name, mac, req.Owner}
+		return Plan{ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
+			Prerequisites: Fingerprint([]any{s.Scope, delegated, s.Plan, s.Records, s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests}),
+			Steps: []Step{
+				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},
+				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, "."), "Remove only the matching reservation. Keep any live lease on hold."},
+				{"PowerDNS", name + " A", "absent", fmt.Sprintf("%s TTL %d", addr, PublishTTL), "Remove only this A value after readback."},
+				{"PowerDNS", rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, PublishTTL), "Remove only this PTR value after readback."},
+			}}, nil
+	}
+	return plan, errors.New("no eligible address in the reservation range")
+}

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Requires an empty lab namespace. Never tears down existing containers.
+set -eu
+cd "$(dirname "$0")/.."
+shasum -a 256 -c build/exit.sha256
+./lab/run restore
+docker exec -i zonectl-ddi-service python3 - <<'PY'
+import json
+old=json.load(open('/run/exit.json'))['Inventory']
+new=json.load(open('/run/current'))['Snapshot']
+assert old['Plan']==new['Plan']
+def records(s):
+ return sorted(s['Records'],key=lambda r:(r['Name'],r['Type']))
+assert records(old)==records(new)
+for k in ['Prefix','Pools','Options','Reservations','Lifetime','Renew','Rebind']:
+ assert old['Network'][k]==new['Network'][k],k
+assert not new['Network']['Leases']
+print('PASS fresh provider state matches supported export and lease store starts empty')
+PY
+./lab/client reuse

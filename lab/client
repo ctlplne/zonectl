@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+client=zonectl-ddi-device
+case "${1:-}" in
+ discrepancy) mac=02:00:00:00:00:45; address=192.0.2.46; name=plotter.lab.test ;;
+ printer) mac=02:00:00:00:00:07; address=192.0.2.50; name=printer-07.lab.test ;;
+ reuse) mac=02:00:00:00:00:08; address=192.0.2.50; name=printer-08.lab.test ;;
+ *) echo 'use discrepancy, printer or reuse'; exit 1 ;;
+esac
+docker cp lab/lease-hook "$client:/run/lease-hook"
+docker exec "$client" sh -ec '
+ test ! -f /run/dhcp.pid || ! kill -0 "$(cat /run/dhcp.pid)" 2>/dev/null
+ ip -4 addr flush dev ddi0
+ ip link set ddi0 down
+ ip link set ddi0 address "$1"
+ ip link set ddi0 up
+ : >/run/observations
+ : >/run/client.leases
+' sh "$mac"
+docker exec -d "$client" sh -ec 'echo $$ >/run/client.pid; exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/client.log 2>&1'
+docker exec "$client" sh -ec '
+ for i in $(seq 1 45);do
+  if grep -q "^RENEW " /run/observations;then break;fi
+  sleep 1
+ done
+ cat /run/observations
+ for action in BOUND RENEW;do
+  grep -Fq "$action $1 192.0.2.10 lab.test 30 " /run/observations || { tail -15 /run/client.log;exit 1; }
+ done
+ ip -4 addr show dev ddi0 | grep -F "$1/24"
+ for port in 5300 53;do
+  test "$(dig +time=3 +tries=1 +short @192.0.2.10 -p "$port" "$2" A)" = "$1"
+  if [ "$3" != discrepancy ]; then
+   test "$(dig +time=3 +tries=1 +short @192.0.2.10 -p "$port" -x "$1")" = "$2."
+  fi
+ done
+ echo "PASS stock client acquisition, renewal, address, options and dig"
+' sh "$address" "$name" "$1"
+docker exec zonectl-ddi-service sh -ec '
+ export ZONECTL_TOKEN_FILE=/run/zc/netops
+ zonectl refresh /lab/plan.csv >/run/leased
+ jq -e --arg mac "$1" --arg ip "$2" "any(.Snapshot.Network.Leases[]; .Address==\$ip and .Device==\$mac and .State==0 and .End>now)" /run/leased
+' sh "$mac" "$address"

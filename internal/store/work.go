@@ -1,0 +1,93 @@
+package store
+
+import (
+	"errors"
+	"github.com/jackc/pgx/v5"
+	"zonectl/internal/ddi"
+)
+
+type Work struct {
+	Revision, State string
+	Plan            ddi.Plan
+}
+
+func (t *Tx) Work(id string) (Work, error) {
+	var w Work
+	err := t.QueryRow(t.ctx, "SELECT revision,state,plan FROM zonectl.work WHERE id=$1", id).Scan(&w.Revision, &w.State, &w.Plan)
+	return w, err
+}
+func (t *Tx) List() ([]Work, error) {
+	rows, e := t.Query(t.ctx, "SELECT revision,state,plan FROM zonectl.work ORDER BY id")
+	if e != nil {
+		return nil, e
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Work])
+}
+func (t *Tx) Claims(except string) ([]ddi.Assignment, error) {
+	rows, e := t.Query(t.ctx, "SELECT host(address),name,device,'' FROM zonectl.claims WHERE change_id<>$1", except)
+	if e != nil {
+		return nil, e
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.Assignment])
+}
+func (t *Tx) Propose(plan ddi.Plan) (Work, error) {
+	w := Work{ddi.Fingerprint(plan), "proposed", plan}
+	a := plan.Claim
+	_, err := t.Exec(t.ctx, "INSERT INTO zonectl.claims (tenant,domain,scope,address,name,device,change_id) VALUES ($1,$2,$3,$4,$5,$6,$7)", t.Tenant, plan.Scope.Domain, t.Key, a.Address, a.Name, a.Device, plan.ID)
+	if err != nil {
+		return Work{}, err
+	}
+	_, err = t.Exec(t.ctx, "INSERT INTO zonectl.work (tenant,scope,id,revision,state,plan) VALUES ($1,$2,$3,$4,$5,$6)", t.Tenant, t.Key, plan.ID, w.Revision, w.State, plan)
+	if err != nil {
+		return Work{}, err
+	}
+	return w, t.Append(plan.Requester, w.State, "propose/"+plan.ID, w)
+}
+func (t *Tx) Transition(w *Work, actor, state string) error {
+	tag, e := t.Exec(t.ctx, "UPDATE zonectl.work SET state=$1 WHERE id=$2 AND revision=$3 AND state=$4", state, w.Plan.ID, w.Revision, w.State)
+	if e != nil {
+		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("stale change")
+	}
+	w.State = state
+	return t.Append(actor, state, state+"/"+w.Plan.ID, w)
+}
+
+func (t *Tx) Retire(w *Work, p ddi.Plan, actor string) error {
+	rev := ddi.Fingerprint(p)
+	tag, e := t.Exec(t.ctx, "UPDATE zonectl.work SET plan=$1,revision=$2,state='retire-proposed' WHERE id=$3 AND revision=$4 AND state='verified'", p, rev, p.ID, w.Revision)
+	if e != nil {
+		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("verified job no longer current")
+	}
+	*w = Work{rev, "retire-proposed", p}
+	return t.Append(actor, w.State, "retire-proposed/"+p.ID, w)
+}
+func (t *Tx) VerifiedNetwork(id string) (ddi.DHCP, error) {
+	var d ddi.DHCP
+	err := t.QueryRow(t.ctx, `SELECT body->'Readback'->'Network' FROM zonectl.events
+ WHERE kind='observation' AND body->'Client'->>'ID'=$1 AND body->>'Issue'='' ORDER BY seq DESC LIMIT 1`, id).Scan(&d)
+	return d, err
+}
+func (t *Tx) Hold(id string) (ddi.Hold, error) {
+	var h ddi.Hold
+	err := t.QueryRow(t.ctx, `SELECT body FROM zonectl.events WHERE kind='hold' AND body->>'ID'=$1 ORDER BY seq DESC LIMIT 1`, id).Scan(&h)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return h, nil
+	}
+	return h, err
+}
+func (t *Tx) Release(w *Work, actor string) error {
+	tag, e := t.Exec(t.ctx, "DELETE FROM zonectl.claims WHERE change_id=$1 AND address=$2 AND device=$3", w.Plan.ID, w.Plan.Claim.Address, w.Plan.Claim.Device)
+	if e != nil {
+		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("claim no longer matches")
+	}
+	return t.Transition(w, actor, "retired")
+}

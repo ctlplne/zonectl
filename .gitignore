@@ -1,0 +1,23 @@
+/build/
+/web/node_modules/
+/web/dist/
+.env
+.DS_Store
+
+# Local project instructions and qualification workspace
+AGENTS.md
+GOAL.md
+PROMPT.md
+STATUS.md
+/qualification/
+.agents/
+.codex/
+.aws/
+
+# Private local configuration and role credentials
+.env.*
+!.env.example
+*.token
+*.key
+*.pem
+/server.json

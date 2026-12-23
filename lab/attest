@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+docker exec zonectl-ddi-device sh -ec '
+ mac=$(cat /sys/class/net/ddi0/address)
+ address=$(ip -4 -o addr show dev ddi0 | tr -s " " | cut -d" " -f4 | cut -d/ -f1)
+ bound=$(grep "^BOUND " /run/observations | tail -1 | cut -d" " -f6)
+ set -- $(grep "^RENEW " /run/observations | tail -1)
+ test "$2" = "$address"
+ name=$(dig +time=2 +tries=1 +short @"$3" -x "$address")
+ forward=$(dig +time=2 +tries=1 +short @"$3" "$name" A)
+ jq -n --arg mac "$mac" --arg ip "$address" --arg domain "$4" --arg ns "$3" --arg name "$name" --arg a "$forward" --argjson life "$5" --argjson bound "$bound" --argjson renewed "$6" "{Device:\$mac,Address:\$ip,Domain:\$domain,DNS:\$ns,Forward:\$a,Reverse:\$name,Lifetime:\$life,Bound:\$bound,Renewed:\$renewed,Queried:(now|floor),Location:\"bench/internal\"}"
+' | docker exec -e MODE="${1:-verify}" -i zonectl-ddi-service sh -ec '
+ jq -s ".[0]*.[1]" /run/approve - >/run/client-report
+ if [ "$MODE" = collect ];then exit;fi
+ export ZONECTL_TOKEN_FILE=/run/zc/client
+ jq ".Renewed=.Bound" /run/client-report >/run/incomplete
+ if zonectl observe /run/incomplete >/dev/null 2>&1;then exit 1;fi
+ zonectl observe /run/client-report >/run/verified || { cat /run/verified;exit 1; }
+ jq -e ".State==\"verified\"" /run/verified
+ echo "PASS rejected incomplete renewal and verified independent client report and live provider data"
+'

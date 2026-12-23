@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+name=zonectl-dbtest-$$
+id=$(docker run --rm -d --network none --name "$name" --tmpfs /var/lib/postgresql/data -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139 -c listen_addresses=)
+trap 'docker stop "$id" >/dev/null' EXIT
+i=0
+until docker exec "$id" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q'; do
+ i=$((i+1)); [ "$i" -lt 60 ]; sleep 1
+done
+cat internal/store/schema.sql lab/isolation.sql | docker exec -i "$id" psql -Xq -U postgres -v ON_ERROR_STOP=1
+docker exec "$id" postgres --version

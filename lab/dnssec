@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+s=zonectl-ddi-service
+c=zonectl-ddi-device
+docker cp lab/signing "$s:/lab/signing"
+sign(){ docker exec "$s" sh /lab/signing "$1"; }
+status(){
+ docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$s" zonectl validation >build/validation.json
+ python3 - "$1" <<'PYC'
+import json,sys
+v=json.load(open('build/validation.json'))
+print('Validation',v['ResolverStatus'],'parent DS',v['ParentTags'],'published',v['PublishedTags'],'matched',v['MatchedTags'],'TTL',v['DSTTL'],v['KeyTTL'])
+assert v['Ready']==(sys.argv[1]=='ready'),v['Source']['Problem']
+if sys.argv[1]=='blocked':
+ assert not v['MatchedTags'] and v['ResolverStatus']=='SERVFAIL' and v['Source']['Problem']
+PYC
+}
+verify(){
+ docker exec "$c" sh -ec '
+ dig +timeout=3 +tries=1 +dnssec @192.0.2.22 printer.edge.signed.test A >/run/validation
+ grep -q "status: NOERROR" /run/validation
+ grep -Eq "flags: .* ad[; ]" /run/validation
+ grep -Eq "^printer.edge.signed.test.\s+[0-9]+\s+IN\s+A\s+192.0.2.50$" /run/validation
+ echo "PASS validated signed child data"
+ '
+}
+if [ "${1:-}" != replay ];then
+ docker exec "$c" sh -ec 'test -z "$(ip -4 addr show dev ddi0)";ip addr add 192.0.2.11/24 dev ddi0'
+ sign start
+fi
+verify
+status ready
+sign mismatch
+docker exec "$c" sh -ec '
+ dig +timeout=3 +tries=1 +dnssec @192.0.2.22 printer.edge.signed.test A >/run/bogus
+ grep -q "status: SERVFAIL" /run/bogus
+ grep -q "ANSWER: 0" /run/bogus
+ echo "PASS mismatched DS blocked validation"
+'
+status blocked
+sign recover
+verify
+status ready

@@ -1,0 +1,107 @@
+#!/bin/sh
+set -eu
+ip -4 addr show dev ddi0 | grep -Fq 192.0.2.10/24
+test -z "$(ip route show default)"
+umask 077
+mkdir -p /run/kea /run/pdns /run/pdns-recursor /run/zc
+useradd --system zonectl_runtime
+chown zonectl_runtime /run/zc
+echo "listen_addresses = ''" >>/etc/postgresql/15/main/postgresql.conf
+pg_ctlcluster 15 main start
+runuser -u postgres -- createdb zonectl
+runuser -u postgres -- psql -qX -v ON_ERROR_STOP=1 -d zonectl -f /lab/schema.sql -f /lab/isolation.sql
+python3 - <<'PY'
+import os,json,secrets,hashlib
+s={"Tenant":"demo","Site":"bench","Domain":"office","View":"internal","Prefix":"192.0.2.0/24","Zone":"lab.test.","Reverse":"2.0.192.in-addr.arpa.","SubnetID":7}
+users=[]
+for name,role in [('netops','operator'),('developer','requester'),('reviewer','approver'),('client','observer')]:
+ t=secrets.token_hex(32)
+ open('/run/zc/'+name,'w').write(t)
+ users.append(dict(ID=name,Role=role,Digest=hashlib.sha256(t.encode()).hexdigest()))
+open('/run/zc/key','w').write(secrets.token_hex(32))
+grant={}
+if os.getenv('MANAGED')=='yes':
+ grant=dict(Scope=s,Exclusive=True,API='127.0.0.1:8083',Socket='/run/zc/writer.sock',Lock='/run/zc/write.lock')
+profile=None
+if os.getenv('DUAL')=='yes':
+ profile=dict(Socket='/run/zc/readonly6.sock',Scope=dict(SubnetID=17,Subnet='2001:db8:7::/64',Delegation='2001:db8:7100::/48',DelegatedBits=64))
+validation=None
+if profile:
+ validation=dict(Parent='192.0.2.20:53',Child='192.0.2.21:53',Resolver='192.0.2.22:53',Zone='edge.signed.test.',Owner='printer.edge.signed.test.',Address='192.0.2.50')
+json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/key /run/zc/config
+schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
+test -n "$schema"
+sqlite3 /run/pdns/zone.db < "$schema"
+cat >/run/pdns/pdns.conf <<END
+launch=gsqlite3
+gsqlite3-database=/run/pdns/zone.db
+local-address=192.0.2.10
+local-port=5300
+disable-axfr=yes
+api=yes
+api-key=$(cat /run/zc/key)
+webserver=yes
+webserver-address=127.0.0.1
+webserver-port=8081
+cache-ttl=0
+query-cache-ttl=0
+negquery-cache-ttl=0
+END
+for zone in lab.test 2.0.192.in-addr.arpa; do
+ pdnsutil --config-dir=/run/pdns create-zone "$zone" ns.lab.test
+done
+add(){ pdnsutil --config-dir=/run/pdns add-record "$@"; }
+if [ ! -f /run/exit.json ];then
+add lab.test ns A 30 192.0.2.10
+add lab.test plotter A 20 192.0.2.46
+add lab.test owner TXT 20 '"preserve"'
+add 2.0.192.in-addr.arpa 45 PTR 20 unexpected.lab.test.
+fi
+pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >/run/pdns.log 2>&1 &
+echo $! >/run/authority.pid
+cat >/run/pdns-recursor/recursor.conf <<END
+local-address=192.0.2.10
+allow-from=192.0.2.0/24
+forward-zones=lab.test=192.0.2.10:5300,2.0.192.in-addr.arpa=192.0.2.10:5300,.=192.0.2.10:5300
+dnssec=process-no-validate
+hint-file=no
+dont-query=
+security-poll-suffix=
+max-negative-ttl=5
+END
+pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 &
+echo $! >/run/recursor.pid
+hook=$(find /usr/lib -name libdhcp_lease_cmds.so | head -1)
+test -n "$hook"
+cat >/run/kea/kea.conf <<END
+{"Dhcp4":{
+ "interfaces-config":{"interfaces":["ddi0"]},
+ "control-socket":{"socket-type":"unix","socket-name":"/run/kea/dhcp4.sock"},
+ "hooks-libraries":[{"library":"$hook"}],
+ "lease-database":{"type":"memfile","persist":true,"name":"/run/kea/leases.csv","lfc-interval":0},
+ "expired-leases-processing":{"reclaim-timer-wait-time":2,"flush-reclaimed-timer-wait-time":2,"hold-reclaimed-time":1},
+ "valid-lifetime":30,"renew-timer":8,"rebind-timer":20,
+ "subnet4":[{"id":7,"subnet":"192.0.2.0/24","pools":[{"pool":"192.0.2.100 - 192.0.2.149"}],
+ "option-data":[{"name":"domain-name-servers","data":"192.0.2.10"},{"name":"domain-name","data":"lab.test"}],
+ "reservations":[{"hw-address":"02:00:00:00:00:45","ip-address":"192.0.2.46","hostname":"plotter"}]}]
+}}
+END
+if [ -f /run/exit.json ];then python3 /lab/restore.py;fi
+kea-dhcp4 -c /run/kea/kea.conf >/run/kea.log 2>&1 &
+echo $! >/run/kea.pid
+for n in $(seq 1 30); do
+ if test -S /run/kea/dhcp4.sock && dig +time=1 +tries=1 +short @192.0.2.10 plotter.lab.test A | grep -qx 192.0.2.46;then break;fi
+ sleep 1
+done
+python3 /lab/guard.py >/run/guard.log 2>&1 &
+chmod 600 /run/kea/dhcp4.sock
+sh /lab/api
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+for n in $(seq 1 15);do
+ if zonectl inventory 2>/dev/null | jq -e '.Snapshot.Plan==null' | grep -qx true;then echo 'PASS blank installation';exit;fi
+ sleep 1
+done
+cat /run/api.log
+exit 1

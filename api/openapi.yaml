@@ -1,0 +1,320 @@
+openapi: 3.1.0
+info:
+  title: zonectl site API
+  version: 0.1.0-dev
+  description: Local development API. Every token belongs to one configured site and role.
+servers:
+  - url: http://127.0.0.1:8771/v1
+security:
+  - localToken: []
+paths:
+  /identity:
+    get:
+      operationId: identity
+      summary: Return the current user ID and role
+      responses:
+        '200':
+          description: Local identity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ID: {type: string}
+                  Role: {enum: [operator, requester, approver, observer]}
+        default: {$ref: '#/components/responses/Error'}
+  /validation:
+    get:
+      operationId: validation
+      summary: Compare parent delegation, published child keys and a validating resolver answer
+      responses:
+        '200':
+          description: Scoped DNSSEC observation. Check readiness, coverage and expiry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Source, Ready, Authenticated, ResolverStatus]
+                properties:
+                  Source: {type: object}
+                  Ready: {type: boolean}
+                  Authenticated: {type: boolean}
+                  ResolverStatus: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /dhcp6:
+    get:
+      operationId: dhcp6
+      summary: Read live leases and delegated prefixes within the configured DHCPv6 subnet
+      responses:
+        '200':
+          description: Check Source.Problem and Source.Expires before interpreting leases.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Scope, Source, Pools, Leases]
+                properties:
+                  Scope: {type: object}
+                  Source: {type: object}
+                  Pools: {type: [array, 'null'], items: {type: string}}
+                  Leases: {type: [array, 'null'], items: {type: object}}
+        default: {$ref: '#/components/responses/Error'}
+  /inventory:
+    get:
+      operationId: inventory
+      summary: Latest saved observations with current freshness findings
+      responses:
+        '200': {$ref: '#/components/responses/Inventory'}
+        default: {$ref: '#/components/responses/Error'}
+  /preview:
+    post:
+      operationId: preview
+      summary: Operator compares CSV intent to live providers without saving
+      requestBody: {$ref: '#/components/requestBodies/PlanCSV'}
+      responses:
+        '200': {$ref: '#/components/responses/Inventory'}
+        default: {$ref: '#/components/responses/Error'}
+  /refresh:
+    post:
+      operationId: refresh
+      summary: Operator records a read-only comparison in the event store
+      requestBody: {$ref: '#/components/requestBodies/PlanCSV'}
+      responses:
+        '200': {$ref: '#/components/responses/Inventory'}
+        default: {$ref: '#/components/responses/Error'}
+  /history:
+    get:
+      operationId: history
+      summary: Site events in sequence order
+      responses:
+        '200': {$ref: '#/components/responses/History'}
+        default: {$ref: '#/components/responses/Error'}
+  /evidence:
+    get:
+      operationId: evidence
+      summary: Events associated with the selected change
+      parameters:
+        - {name: id, in: query, required: true, schema: {$ref: '#/components/schemas/ID'}}
+      responses:
+        '200': {$ref: '#/components/responses/History'}
+        default: {$ref: '#/components/responses/Error'}
+  /changes:
+    get:
+      operationId: changes
+      summary: List current scoped change plans and revisions
+      responses:
+        '200':
+          description: Current plans
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Work'}}
+        default: {$ref: '#/components/responses/Error'}
+  /request:
+    post:
+      operationId: request
+      summary: Requester holds a dedicated address using a stable request ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ID, Request]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+                Request:
+                  type: object
+                  required: [Name, Device, Owner, Reason, RetireOn]
+                  properties:
+                    Name: {type: string}
+                    Device: {type: string, description: Unicast MAC address}
+                    Owner: {type: string}
+                    Reason: {type: string}
+                    RetireOn: {type: string, format: date}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /approve:
+    post:
+      operationId: approve
+      summary: Separate reviewer approves the exact current proposal
+      requestBody: {$ref: '#/components/requestBodies/Revision'}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /apply:
+    post:
+      operationId: apply
+      summary: Operator dispatches or reconciles approved actions in exclusive mode
+      requestBody: {$ref: '#/components/requestBodies/Revision'}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /observe:
+    post:
+      operationId: observe
+      summary: Observer submits device observations for independent readback
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/Decision'}
+                - type: object
+                  required: [Device, Address, DNS, Domain, Forward, Reverse, Location, Bound, Renewed, Queried, Lifetime]
+                  properties:
+                    Device: {type: string}
+                    Address: {type: string, format: ipv4}
+                    DNS: {type: string, format: ipv4}
+                    Domain: {type: string}
+                    Forward: {type: string, format: ipv4}
+                    Reverse: {type: string}
+                    Location: {type: string, description: Configured site/view}
+                    Bound: {type: integer, description: Acquisition epoch seconds}
+                    Renewed: {type: integer, description: Renewal epoch seconds}
+                    Queried: {type: integer, description: DNS check epoch seconds}
+                    Lifetime: {type: integer, description: Lease duration in seconds}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /retire:
+    post:
+      operationId: retire
+      summary: Original requester previews removal of owned values on a verified change
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: '#/components/schemas/Decision'}
+                - type: object
+                  required: [Reason]
+                  properties:
+                    Reason: {type: string, minLength: 1}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /review:
+    post:
+      operationId: review
+      summary: Reviewer approves a retirement revision
+      requestBody: {$ref: '#/components/requestBodies/Revision'}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /withdraw:
+    post:
+      operationId: withdraw
+      summary: Operator removes approved values and begins a hold
+      requestBody: {$ref: '#/components/requestBodies/Revision'}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /release:
+    post:
+      operationId: release
+      summary: Operator rechecks hold conditions and releases only if safe
+      requestBody: {$ref: '#/components/requestBodies/Revision'}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /export:
+    get:
+      operationId: export
+      summary: Operator downloads the site bundle with fresh provider data
+      responses:
+        '200':
+          description: Archived ownership and events plus current configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Format, Created, Inventory, Ownership, History, Exceptions]
+                properties:
+                  Format: {const: zonectl.local/v1}
+                  Created: {type: string, format: date-time}
+                  Inventory: {type: object}
+                  Ownership: {type: array, items: {$ref: '#/components/schemas/Work'}}
+                  History: {type: array, items: {$ref: '#/components/schemas/Event'}}
+                  Exceptions: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    localToken: {type: http, scheme: bearer}
+  requestBodies:
+    PlanCSV:
+      required: true
+      content:
+        text/csv:
+          schema: {type: string, description: 'CSV with header address,name,device,owner'}
+    Revision:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Decision'}
+  schemas:
+    ID: {type: string, pattern: '^[a-zA-Z0-9_-]{8,80}$'}
+    Decision:
+      type: object
+      required: [ID, Revision]
+      properties:
+        ID: {$ref: '#/components/schemas/ID'}
+        Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+    Event:
+      type: object
+      required: [Seq, Actor, Kind, Request, Body, Occurred]
+      properties:
+        Seq: {type: integer}
+        Actor: {type: string}
+        Kind: {type: string}
+        Request: {type: string}
+        Body: {type: object}
+        Occurred: {type: string, format: date-time}
+    Work:
+      type: object
+      required: [State, Revision, Plan]
+      properties:
+        State: {type: string}
+        Revision: {type: string}
+        Plan:
+          type: object
+          required: [ID, Claim, Scope, Steps]
+          properties:
+            ID: {$ref: '#/components/schemas/ID'}
+            Claim: {type: object}
+            Scope: {type: object}
+            Steps: {type: array, items: {type: object}}
+        Hold:
+          type: object
+          properties:
+            LeaseUntil: {type: integer}
+            CacheUntil: {type: integer}
+            HoldUntil: {type: integer}
+  responses:
+    Error:
+      description: Invalid or unauthorized request, conflict or unavailable service
+      content:
+        application/json:
+          schema: {type: string}
+    Change:
+      description: Current revision and state. Check State before assuming completion.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Work'}
+    History:
+      description: Ordered events
+      content:
+        application/json:
+          schema: {type: array, items: {$ref: '#/components/schemas/Event'}}
+    Inventory:
+      description: Read-only snapshot and current discrepancies
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [Snapshot, Findings]
+            properties:
+              Snapshot: {type: object}
+              Findings: {type: array, items: {type: object}}

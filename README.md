@@ -1,0 +1,84 @@
+# zonectl
+
+Self-hosted DNS, DHCP and IP address management. Compare an address plan with live PowerDNS and Kea data, review a device request, and check what the client actually received.
+
+This is a development preview for isolated labs. Use synthetic devices and disposable networks. The software has no production readiness verdict. A blank database has no assignments, observations or change authority.
+
+## Development
+
+Use Go 1.26, Node with npm and Docker with support for isolated internal bridges. Run `npm --prefix web ci`, `make check lab-bin`, and `./lab/db-test`. The database check has no network. The lab image build uses package repositories. Run `docker build -t zonectl-lab:bookworm lab`, then `./lab/run` on Linux containers of the build machine's architecture. Check isolation with `./lab/run verify`. Remove disposable lab resources with `make clean-lab`. No host ports are published.
+
+The API listens on 127.0.0.1 port 8771 in the service namespace. Use a protected local token file with `ZONECTL_TOKEN_FILE`. Commands are `zonectl inventory`, `zonectl preview plan.csv`, `zonectl refresh plan.csv` and `zonectl history`. Preview compares a CSV with live providers. Refresh records a snapshot in PostgreSQL. The fixture in lab/plan.csv is synthetic.
+
+This early adapter requires a dedicated Kea DHCPv4 instance, one /24 and its matching reverse zone. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
+
+## Replay a discrepancy
+
+After a successful `./lab/run`, use `./lab/client discrepancy` and then `./lab/browser leased`. The first runs ISC dhclient on the disposable client's ddi0 interface and observes BOUND and RENEW. The second uses a clean Chromium profile inside the server namespace to compare the Facilities plan, live lease and DNS answers. Use `./lab/observer` to stop and restore the local recursor, then `make clean-lab`. Run the import digest check before starting the client, since legitimate renewals change the lease store.
+
+The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. Only the two labelled containers attach. A point-to-point GRETAP link carries 192.0.2.0/24 Ethernet frames between their private namespaces. NET_ADMIN is scoped to these containers, with no host network, published ports or default routes. No host resolver files are mounted. The client hook configures only ddi0. Stop if the isolation assertions fail. PowerDNS Authoritative listens on 5300, the recursor on 53 and Kea on ddi0. A lab-only read filter logs request verbs and scoped zone paths. The lab is disposable, includes generated tokens and uses a development database. It is not an installation for shared use.
+
+## Request and review
+
+In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixture delegates .50–.59 outside the .100–.149 dynamic pool. A developer submits the hostname, device MAC, owner, reason and retirement date. In **Device changes**, expand the proposal to see previous and proposed values, recovery actions and revision. Sign in as the separate reviewer and select **Approve this revision**. Approval records a decision and leaves provider execution pending.
+
+The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. All operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
+
+## Managed failure rehearsal
+
+Read [the lab trust boundaries](lab/BOUNDARIES.md). On a clean build use the following separate runs. Both runs start with an empty database and generate fresh lab identities.
+
+```sh
+./lab/run managed
+./lab/execute interrupt
+./lab/client printer
+./lab/attest
+make clean-lab
+./lab/run managed
+./lab/execute conflict
+make clean-lab
+```
+
+The first run kills the local API process while its single-site worker is awaiting an accepted A response. Restart re-reads the live record. A separate PTR failure leaves an incomplete job. The script replays the approved revision and checks the on-disk reservation and exact write counts. The second run inserts a foreign PTR after the failure and requires a safe stop. The client uses no host resolver.
+
+Only the explicit managed fixture grants the worker execution privileges. A network operator invokes `zonectl apply approval.json` with the ID and approved revision. Repeat this command to reconcile an interrupted attempt. Use `zonectl changes` to inspect the current step and `zonectl history` for provider evidence. Awaiting observation means the provider steps finished, with no assertion about the device. The observer uses `zonectl observe report.json` after collecting real client evidence. See lab/attest for the schema. These correspond to POST /v1/apply and /v1/observe. The observer is trusted to report client events honestly. The server checks the matching live lease and performs independent forward and reverse lookups.
+
+## Retire and reuse
+
+Immediately after `./lab/attest` on the printer, run `./lab/retire` then `./lab/reuse`. These deliberately exercise shared A values, an out-of-band edit, early release refusal and a second client. The original client stops without releasing its lease. The next device waits for fresh checks, lease expiration and hold-down.
+
+The requester uses `zonectl retire FILE` with the verified ID, Revision and Reason. The reviewer posts the new retirement revision with `zonectl review FILE`. The operator uses `zonectl withdraw FILE`, then `zonectl release FILE` with the reviewed retirement ID and Revision. The matching four POST endpoints use the same JSON. An on-hold response retains the claim. Inspect CacheUntil, LeaseUntil and HoldUntil in UTC epoch seconds. If a foreign edit appears, stop and contact the owner. The fixture's restoration of synthetic data is part of the test.
+
+## Operator console rehearsal
+
+The lab uses the embedded TypeScript console on the service container's loopback interface. No ports are exposed to the host. With a freshly built binary and no previous lab, use `./lab/run managed` and `./lab/browser journey`. Playwright launches isolated Chromium sessions and uses generated local bearer tokens for each role. This is an automated regression test. A human adoption trial is outstanding.
+
+1. As the operator, select an address plan and **Preview**. Compare the expected address, current Kea lease and both answers. If data has expired, refresh it before making a decision. **Save observations** records the snapshot.
+2. As the requester, open **Request a device**, supply the hostname, MAC, owner, reason and future retirement date. Review the held address in **Device changes**.
+3. As the reviewer, expand the proposed change and check the four rows, revision and recovery actions. **Approve this revision** records the decision. An intervening provider edit may require reconciliation.
+4. As the operator, **Apply approved change**. A partial result shows the pending step. After restoring connectivity, use **Check live state and retry** for the same plan. Stop if ownership or values have changed.
+5. The device must receive and renew its lease. As the independent observer, submit the client JSON using **Verify observations**. Expand **View change history and observations** to check the renewal, reservation and both DNS paths.
+6. As requester, give a reason and **Request retirement**. The reviewer checks the retained values and approves retirement. The operator withdraws only approved values. **Check for safe release** rechecks lease and DNS evidence after the displayed deadlines. Reuse requires a separate request.
+7. **Export configuration** downloads live provider data, intent, ownership, history and exceptions. Keep the file private. It contains device identifiers. **Export history** downloads the local timeline alone.
+
+The [OpenAPI description](api/openapi.yaml) covers all local routes. `ruby api/check.rb` checks paths and local references. The CLI uses the same operations. Use `zonectl evidence ID` for a single change and `zonectl export` for the full JSON bundle.
+
+## Management interruption and independent exit
+
+Immediately after the second verified client is running, use `./lab/restart` to interrupt the local management process during renewal, then `./lab/export`. This creates private files `build/exit.json` and `build/exit.sha256`. The SHA-256 file checks accidental changes only. After verifying the export, use `make clean-lab` and `./lab/restore` to reconstruct the synthetic serving configuration and recheck printer-08. The new control database starts blank. Prior events and ownership remain in the bundle. The new lease store starts empty only because the previous disposable network has been destroyed. Do not use the lab procedure for recovering a live network.
+
+Only the lab profile can be restored. It covers two zones, A, PTR, TXT, SOA, NS, one IPv4 subnet and MAC reservations with its timers and resolver options. Disabled records and record comments stop the restore. Other provider-specific settings, signing state, hooks, credentials, active lease migration and approval history import require separate work. No launch, recovery or human qualification is claimed beyond the recorded tests.
+
+## Dual-stack observation
+
+Build the IPv4 image first. Then run `docker build --pull=false -f lab/Dockerfile.dual -t zonectl-lab:dual lab`. From a clean lab use `make lab-bin`, `./lab/run dual`, `./lab/dual`, `./lab/browser dual` and `make clean-lab`. The second image adds Kea DHCPv6 2.2.0-6. Only the private ddi0 tunnel carries DHCPv6. No router advertisement daemon runs. The harness adds an on-link route for the IPv6 resolver inside the client container.
+
+Use `zonectl dhcp6` or GET /v1/dhcp6 on the explicitly configured site. The browser shows the same leases after connecting or reloading. Check Source.Problem and Source.Expires. Lease entries distinguish addresses (IA_NA) from delegated networks (IA_PD). No raw DUIDs are included. This adapter is read-only. It requires a dedicated subnet and a separately scoped prefix delegation pool. No redundant authority, relay, v6 management or prefix-use proof is included yet. The IPv4 configuration export does not reproduce the DHCPv6 service.
+
+## DNSSEC validation and key publication
+
+On the isolated dual-stack fixture after `./lab/dual`, run `./lab/dnssec`, `./lab/rollover`, then `./lab/browser signed`. The lab creates a separate signed.test parent and edge.signed.test child in PowerDNS, with an independent validating resolver anchored at the synthetic parent. DNSSEC material stays in those engines' disposable storage. No public delegation or host resolver changes. The local signed test has a different view and explicit trust anchor from the initial unsigned lab.test demonstration.
+
+`zonectl validation` and GET /v1/validation report parent DS tags, child public keys, matching SHA-256 delegations, A signature tags and the trusted resolver's authenticated result. The check is for one configured name, answer, view and time. A matching tag alone is insufficient. If the chain is incomplete or validation fails, hold promotion, inspect both authoritative servers and restore the last verified parent DS when still valid. Never disable validation to proceed. The isolated harness tests a wrong parent DS and recovery, followed by a two-key overlap and retirement. It waits for the serving engine to publish the replacement before measuring the DNS cache window. The harness exercises engine operations directly. This build does not provide production signing-key administration.
+
+The local observer follows the [PowerDNS Recursor trust-anchor interface](https://docs.powerdns.com/recursor/lua-config/dnssec.html) and [PowerDNS Authoritative signing guidance](https://doc.powerdns.com/authoritative/dnssec/operational.html).

@@ -1,0 +1,4 @@
+{
+ "ID":"printer-07-001",
+ "Request":{"Name":"printer-07.lab.test","Device":"02:00:00:00:00:07","Owner":"Facilities","Reason":"Replace lobby printer","RetireOn":"2030-01-01"}
+}

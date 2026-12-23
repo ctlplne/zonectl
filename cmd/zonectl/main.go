@@ -1,0 +1,272 @@
+// Command zonectl provides a loopback-only operator API and its CLI.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"zonectl/internal/ddi"
+	"zonectl/internal/provider"
+	"zonectl/internal/store"
+	"zonectl/web"
+)
+
+const endpoint = "127.0.0.1:8771"
+
+type User struct{ ID, Role, Digest string }
+type Server struct {
+	Validation  *provider.ValidationProfile
+	IPv6        *provider.Profile6
+	HoldSeconds int64
+	Execution   provider.Grant
+	Provider    provider.Config
+	Delegated   ddi.Range
+	Users       []User
+	DB          store.DB `json:"-"`
+}
+type Report struct {
+	Snapshot ddi.Snapshot
+	Findings []ddi.Finding
+}
+
+func report(s ddi.Snapshot) Report { return Report{s, s.Findings(time.Now())} }
+func send(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+func (s *Server) user(r *http.Request) (User, bool) {
+	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || len(tok) < 32 {
+		return User{}, false
+	}
+	h := sha256.Sum256([]byte(tok))
+	for _, u := range s.Users {
+		if subtle.ConstantTimeCompare([]byte(u.Digest), []byte(hex.EncodeToString(h[:]))) == 1 {
+			return u, true
+		}
+	}
+	return User{}, false
+}
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Host != endpoint {
+		http.Error(w, "use the loopback address", 400)
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+		web.Serve(w, r)
+		return
+	}
+	u, ok := s.user(r)
+	if !ok {
+		send(w, 401, "Sign in with a valid token.")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+	var result any
+	var err error
+	switch r.Method + " " + r.URL.Path {
+	case "POST /v1/retire", "POST /v1/review", "POST /v1/withdraw", "POST /v1/release":
+		s.retire(ctx, w, r, u)
+		return
+	case "POST /v1/observe":
+		s.observe(ctx, w, r, u)
+		return
+	case "POST /v1/apply":
+		s.apply(ctx, w, r, u)
+		return
+	case "POST /v1/request", "POST /v1/approve":
+		s.change(ctx, w, r, u)
+		return
+	case "GET /v1/validation":
+		if s.Validation == nil {
+			send(w, 404, "No validation probe authorized.")
+			return
+		}
+		result = s.Provider.CheckValidation(ctx, *s.Validation)
+	case "GET /v1/dhcp6":
+		if s.IPv6 == nil {
+			send(w, 404, "No IPv6 scope authorized.")
+			return
+		}
+		result = s.Provider.Collect6(ctx, *s.IPv6)
+	case "GET /v1/identity":
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+	case "GET /v1/changes":
+		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.List(); return e })
+	case "GET /v1/evidence":
+		id := r.URL.Query().Get("id")
+		if !validID.MatchString(id) {
+			send(w, 400, "Supply the device change ID.")
+			return
+		}
+		result, err = s.evidence(ctx, id)
+	case "GET /v1/export":
+		if u.Role != "operator" {
+			send(w, 403, "Network operator required.")
+			return
+		}
+		result, err = s.export(ctx, u)
+		if err != nil {
+			send(w, 409, "Export requires a recorded plan and current provider data.")
+			return
+		}
+	case "GET /v1/history":
+		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.History(); return e })
+	case "GET /v1/inventory":
+		snap := ddi.Snapshot{Scope: s.Provider.Scope}
+		err = s.DB.Do(ctx, false, func(t *store.Tx) error {
+			e := t.Latest("refresh", &snap)
+			if errors.Is(e, pgx.ErrNoRows) {
+				return nil
+			}
+			return e
+		})
+		result = report(snap)
+	case "POST /v1/preview", "POST /v1/refresh":
+		if u.Role != "operator" {
+			send(w, 403, "Requires a network operator.")
+			return
+		}
+		plan, e := s.Provider.Scope.CSV(r.Body)
+		if e != nil {
+			send(w, 400, e.Error())
+			return
+		}
+		if r.URL.Path == "/v1/preview" {
+			result = report(s.Provider.Collect(ctx, plan))
+		} else {
+			err = s.DB.Do(ctx, true, func(t *store.Tx) error {
+				snap := s.Provider.Collect(ctx, plan)
+				result = report(snap)
+				return t.Append(u.ID, "refresh", rand.Text(), snap)
+			})
+		}
+	default:
+		send(w, 404, "Unknown action.")
+		return
+	}
+	if err != nil {
+		send(w, 503, "Unable to complete this operation. Check the database and scope.")
+		return
+	}
+	send(w, 200, result)
+}
+func run(args []string) error {
+	if len(args) == 0 {
+		return errors.New("use serve CONFIG, inventory, preview FILE, refresh FILE or history")
+	}
+	if args[0] == "serve" && len(args) == 2 {
+		data, err := os.ReadFile(args[1])
+		if err != nil {
+			return err
+		}
+		var s Server
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err = dec.Decode(&s); err != nil {
+			return err
+		}
+		if err = s.Provider.Validate(); err != nil {
+			return err
+		}
+		if len(s.Users) == 0 {
+			return errors.New("no operators configured")
+		}
+		seen := map[string]bool{}
+		for _, u := range s.Users {
+			if u.ID == "" || seen["id:"+u.ID] || len(u.Digest) != 64 || seen[u.Digest] {
+				return errors.New("invalid or duplicate identity")
+			}
+			seen["id:"+u.ID] = true
+			seen[u.Digest] = true
+		}
+		ctx := context.Background()
+		pool, err := pgxpool.New(ctx, os.Getenv("ZONECTL_DB"))
+		if err != nil {
+			return errors.New("invalid database config")
+		}
+		defer pool.Close()
+		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool}
+		if err = s.DB.Do(ctx, false, func(*store.Tx) error { return nil }); err != nil {
+			return errors.New("check database availability, runtime identity and isolation policies")
+		}
+		api := http.Server{Addr: endpoint, Handler: &s, ReadTimeout: 10 * time.Second, WriteTimeout: 55 * time.Second, IdleTimeout: time.Minute}
+		return api.ListenAndServe()
+	}
+	method := "GET"
+	var body io.Reader
+	switch args[0] {
+	case "evidence":
+		if len(args) != 2 || !validID.MatchString(args[1]) {
+			return errors.New("provide a change ID")
+		}
+		args[0] += "?id=" + args[1]
+	case "history", "validation", "dhcp6", "inventory", "changes", "export", "identity":
+	case "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
+		if len(args) != 2 {
+			return errors.New("provide an input file path")
+		}
+		file, err := os.Open(args[1])
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		body = file
+		method = "POST"
+	default:
+		return errors.New("unknown command")
+	}
+	tok, err := os.ReadFile(os.Getenv("ZONECTL_TOKEN_FILE"))
+	if err != nil {
+		return errors.New("set ZONECTL_TOKEN_FILE to a private token file")
+	}
+	req, err := http.NewRequest(method, "http://"+endpoint+"/v1/"+args[0], body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	if args[0] == "preview" || args[0] == "refresh" {
+		req.Header.Set("Content-Type", "text/csv")
+	} else {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	client := http.Client{Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if _, err = io.Copy(os.Stdout, resp.Body); err != nil {
+		return err
+	}
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("request failed (%d)", resp.StatusCode)
+	}
+	return nil
+}
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		log.Fatal(err)
+	}
+}

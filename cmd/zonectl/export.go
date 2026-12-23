@@ -1,0 +1,65 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"time"
+
+	"zonectl/internal/ddi"
+	"zonectl/internal/store"
+)
+
+type Bundle struct {
+	Format     string
+	Created    time.Time
+	Inventory  ddi.Snapshot
+	Ownership  []store.Work
+	History    []store.Event
+	Exceptions []string
+}
+
+func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
+	var bundle Bundle
+	err := s.DB.Do(ctx, true, func(t *store.Tx) error {
+		var last ddi.Snapshot
+		if e := t.Latest("refresh", &last); e != nil {
+			return e
+		}
+		snap := s.Provider.Collect(ctx, last.Plan)
+		if !snap.Complete(time.Now()) {
+			return errors.New("cannot read all sources")
+		}
+		jobs, e := t.List()
+		if e != nil {
+			return e
+		}
+		if e = t.Append(u.ID, "export", rand.Text(), map[string]string{"InventorySHA256": ddi.Fingerprint(snap)}); e != nil {
+			return e
+		}
+		events, e := t.History()
+		if e != nil {
+			return e
+		}
+		bundle = Bundle{Format: "zonectl.local/v1", Created: time.Now().UTC(), Inventory: snap, Ownership: jobs, History: events,
+			Exceptions: []string{
+				"Lease observations are historical. Do not reactivate them or assume absence permits reuse.",
+				"Ownership, approvals and events are archived. Reconcile with live providers before resuming management.",
+				"Provider credentials, signing material, server defaults, hook settings and transfer policy are not portable.",
+				"The DHCP profile includes IPv4 subnet, pools, MAC reservations, timers and local domain and resolver options only.",
+			}}
+		for _, r := range snap.Records {
+			if r.HasComments || len(r.Disabled) > 0 {
+				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s has comments or disabled records requiring manual review", r.Name, r.Type))
+			}
+			switch r.Type {
+			case "SOA", "NS", "A", "PTR", "TXT":
+			default:
+				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s requires provider-specific handling", r.Name, r.Type))
+			}
+		}
+		return nil
+	})
+	return bundle, err
+}

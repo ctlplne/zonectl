@@ -1,0 +1,221 @@
+type Assignment = {Address:string, Name:string, Device:string, Owner:string}
+type Source = {System:string, Observed:string, Expires:string, Problem:string}
+type Answer = {Server:string, Name:string, Type:string, Source:Source, Values:string[], Status:string}
+type Lease = {Device:string, Address:string, End:number, State:number}
+type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:string}
+type InventoryReport = {Snapshot:{Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:{Leases:Lease[]},Answers:Answer[]},Findings:Finding[]}
+const el = (id:string)=>document.getElementById(id)!
+const input = (id:string)=>el(id) as HTMLInputElement
+let token = ''
+let current:InventoryReport|undefined
+const message = (s:string)=>el('message').textContent=s
+async function api(path:string,body?:BodyInit):Promise<any>{
+ const res=await fetch('/v1/'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token},body})
+ const data=await res.json()
+ if(!res.ok)throw Error(String(data))
+ return data
+}
+function table(id:string,headers:string[],rows:string[][]){
+ const t=document.createElement('table')
+ const h=t.createTHead().insertRow()
+ for(const v of headers){const th=document.createElement('th');th.scope='col';th.textContent=v;h.append(th)}
+ const b=t.createTBody()
+ for(const row of rows){const r=b.insertRow();for(const v of row)r.insertCell().textContent=v}
+ el(id).replaceChildren(t)
+}
+const fresh=(x:Source)=>!x.Problem&&Date.parse(x.Expires)>Date.now()
+function render(){
+ if(!current)return
+ const {Snapshot:s,Findings:issues}=current
+ const site=s.Scope
+ el('scope').textContent=[site.Tenant,site.Site,site.View,site.Prefix].join(' / ')
+ el('raw').textContent=JSON.stringify(s,null,2)
+ el('sources').replaceChildren(...(s.Sources??[]).map(x=>{
+  const node=document.createElement('span')
+  node.textContent=x.System+' · '+(x.Problem|| (fresh(x)?'Observed':'Expired'))
+  if(!fresh(x))node.className='bad'
+  return node
+ }))
+ const query=input('search').value.toLowerCase()
+ const plan=(s.Plan??[]).filter(a=>Object.values(a).join(' ').toLowerCase().includes(query))
+ table('assignments',['CSV assignment','Owner and device','Kea lease','Forward lookup','Reverse lookup'],plan.map(a=>{
+  const leases=(s.Network.Leases??[]).filter(l=>l.Device===a.Device||l.Address===a.Address)
+  const answers=(typ:string)=>(s.Answers??[]).filter(r=>r.Type===typ&&r.Name===(typ==='A'?a.Name:a.Address.split('.').reverse().join('.')+'.in-addr.arpa.')).map(r=>r.Server+'\n'+(fresh(r.Source)?'':'Unconfirmed · ')+(r.Values?.join(', ')||r.Status||'Unavailable')).join('\n')
+  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device,leases.map(l=>l.Address+' · '+l.Device+'\n'+(l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired')).join('\n')||'No lease observed',answers('A'),answers('PTR')]
+ }))
+ table('findings',['Name or IP','Source','Observation','Next action'],issues.map(x=>[x.Name||x.Address,x.Source,x.Problem,x.Action]))
+}
+async function loadInventoryReport(path='inventory',body?:BodyInit){
+ try{
+  message('Loading observations…')
+  current=await api(path,body) as InventoryReport
+  el('workspace').hidden=false
+  render()
+  await changes()
+  message(current.Snapshot.Plan?.length?current.Findings.length+' findings at last check.':'No plan yet. Preview a CSV file to compare it with the connected services.')
+  el('mode').textContent=path==='preview'?'Preview only. No changes saved.':'Read-only comparison. Missing observations do not establish availability.'
+ }catch(e){message(String(e))}
+}
+el('login').onsubmit=e=>{
+ e.preventDefault()
+ token=input('token').value
+ input('token').value=''
+ current=undefined
+ el('workspace').hidden=true
+ void loadInventoryReport()
+}
+el('import').onsubmit=e=>{
+ e.preventDefault()
+ const file=input('csv').files?.[0]
+ if(file)void loadInventoryReport((e.submitter as HTMLButtonElement).value,file)
+}
+el('reload').onclick=()=>void loadInventoryReport()
+input('search').oninput=render
+async function download(path:string){
+ try{
+ const blob=new Blob([JSON.stringify(await api(path),null,2)],{type:'application/json'})
+ const a=document.createElement('a')
+ a.href=URL.createObjectURL(blob)
+ a.download='zonectl-'+path+'.json'
+ a.click()
+ URL.revokeObjectURL(a.href)
+ }catch(e){message(String(e))}
+}
+el('history').onclick=()=>void download('history')
+el('export').onclick=()=>void download('export')
+el('observer').onsubmit=async e=>{
+ e.preventDefault()
+ const file=input('report').files?.[0]
+ if(!file)return
+ try{
+  await api('observe',file)
+  await changes()
+  message('Verified the client, lease and DNS observations.')
+ }catch(err){message(String(err))}
+}
+setInterval(render,5000)
+type Work = {
+ State:string, Revision:string,
+ Plan:{ID:string,Requester:string,Reason:string,RetireOn:string,Claim:Assignment,
+ Steps:{Provider:string,Target:string,Before:string,After:string,Recovery:string}[]}
+}
+let requestID=crypto.randomUUID()
+el('request').onsubmit=async e=>{
+ e.preventDefault()
+ try{
+  const form=el('request') as HTMLFormElement
+  const data=Object.fromEntries(new FormData(form))
+  await api('request',JSON.stringify({ID:requestID,Request:data}))
+  requestID=crypto.randomUUID()
+  form.reset()
+  await changes()
+  message('Claim held. A second operator must approve the displayed revision.')
+ }catch(err){message(String(err))}
+}
+async function changes(){
+ const user=await api('identity')
+ el('import').hidden=user.Role!=='operator'
+ el('export').hidden=user.Role!=='operator'
+ el('observer').hidden=user.Role!=='observer'
+ el('request-panel').hidden=user.Role!=='requester'
+ el('validator').hidden=!user.Validation
+ if(user.Validation){
+  const status=await api('validation')
+  el('decision').textContent=(status.Ready?'Validated at '+status.Source.Location:status.Source.Problem)+' · '+status.Source.Observed
+  table('chain',['Parent DS tags','Child DNSKEY tags','Matching tags','Active signatures','Resolver'],[[status.ParentTags,status.PublishedTags,status.MatchedTags,status.SigningTags].map(list=>list?.join(', ')||'None observed').concat(status.ResolverStatus||'Unavailable')])
+ }
+ el('ipv6').hidden=!user.IPv6
+ if(user.IPv6){
+  const info=await api('dhcp6')
+  el('scope6').textContent=info.Scope.Subnet+' · '+info.Scope.Delegation+' · '+info.Source.Location+' · '+(info.Source.Problem||'Observed '+info.Source.Observed+' until '+info.Source.Expires)
+  const leases=info.Leases??[]
+  table('leases6',['Resource','Type','Lease start','Valid until'],leases.map((l:{Resource:string,Type:string,Start:number,End:number,State:number})=>[l.Resource,l.Type,new Date(l.Start*1000).toISOString(),l.State?'State '+l.State:new Date(l.End*1000).toISOString()]))
+ }
+ const list:Work[]=await api('changes')
+ const dest=el('proposals')
+ dest.replaceChildren()
+ for(const {Plan:p,State:state,Revision} of list){
+  const panel=document.createElement('details')
+  const heading=document.createElement('summary')
+  heading.textContent=p.Claim.Name+' · '+p.Claim.Address+' · '+state
+  const info=document.createElement('p')
+  info.textContent=p.Requester+' requested '+p.Claim.Device+' for '+p.Claim.Owner+' until '+p.RetireOn+'. '+p.Reason
+  const revision=document.createElement('code')
+  revision.textContent='Revision '+Revision
+  const steps=document.createElement('div')
+  steps.id='steps-'+p.ID
+  panel.append(heading,info,revision,steps)
+  dest.append(panel)
+  table(steps.id,['Service','Target','Before','After','Recovery'],p.Steps.map(s=>[s.Provider,s.Target,s.Before,s.After,s.Recovery]))
+  const evidence=document.createElement('details')
+  const log=document.createElement('pre')
+  const title=document.createElement('summary')
+  title.textContent='View change history and observations'
+  evidence.append(title,log)
+  panel.append(evidence)
+  evidence.ontoggle=async()=>{
+   if(evidence.open){
+    try{log.textContent=JSON.stringify(await api('evidence?id='+p.ID),null,2)}
+    catch(err){log.textContent=String(err)}
+   }
+  }
+  const action=(label:string,path:string,reason?:HTMLInputElement)=>{
+   const button=document.createElement('button')
+   button.textContent=label
+   button.onclick=async()=>{
+    if(reason&&!reason.reportValidity())return
+    button.disabled=true
+    try{
+     const result=await api(path,JSON.stringify({ID:p.ID,Revision,Reason:reason?.value}))
+     await changes()
+     message(p.Claim.Name+' · '+result.State)
+    }catch(err){message(String(err));button.disabled=false}
+   }
+   panel.append(button)
+  }
+  if(user.Role==='requester'&&user.ID===p.Requester&&state==='verified'){
+   const reason=document.createElement('input')
+   reason.required=true
+   const label=document.createElement('label')
+   label.textContent='Retirement reason '
+   label.append(reason)
+   panel.append(label)
+   action('Request retirement','retire',reason)
+  }
+  if(user.Role==='approver'&&state==='retire-proposed')action('Approve retirement','review')
+  if(user.Role==='operator'&&['retire-approved','withdrawing-A','withdrawing-PTR','unreserving','persisting-retirement','removed'].includes(state))action('Withdraw approved values','withdraw')
+  if(state==='on-hold'){
+   const history=await api('evidence?id='+p.ID)
+   const hold=history.filter((e:{Kind:string})=>e.Kind==='hold').at(-1)?.Body
+   const summary=document.createElement('p')
+   const stamp=(epoch:number)=>epoch?new Date(epoch*1000).toISOString():'No active lease observed'
+   if(hold)summary.textContent='Lease expiry '+stamp(hold.LeaseUntil)+' · Cache deadline '+stamp(hold.CacheUntil)+' · Earliest release '+stamp(hold.HoldUntil)
+   panel.append(summary)
+   if(user.Role==='operator')action('Check for safe release','release')
+  }
+  if(user.Role==='operator'&&['approved','reserving','persisting','publishing-A','publishing-PTR'].includes(state)){
+   const apply=document.createElement('button')
+   apply.textContent=state==='approved'?'Apply approved change':'Check live state and retry'
+   apply.onclick=async()=>{
+    try{
+     await api('apply',JSON.stringify({ID:p.ID,Revision}))
+     message('Published. Waiting for acquisition, renewal and DNS observations.')
+    }catch(err){message(String(err))}
+    await changes()
+   }
+   panel.append(apply)
+  }
+  if(user.Role==='approver'&&state==='proposed'){
+   const button=document.createElement('button')
+   button.textContent='Approve this revision'
+   button.onclick=async()=>{
+    try{
+     await api('approve',JSON.stringify({ID:p.ID,Revision}))
+     await changes()
+     message('Approved. Provider execution is a separate step.')
+    }catch(err){message(String(err))}
+   }
+   panel.append(button)
+  }
+ }
+}

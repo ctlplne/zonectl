@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+observed(){
+ sqlite3 /run/pdns/zone.db .dump | sha256sum
+ for cmd in config-get lease4-get-all; do
+  printf '{"command":"%s"}' "$cmd" | socat - UNIX-CONNECT:/run/kea/dhcp4.sock | jq -eSc '.arguments' | sha256sum
+ done
+}
+observed >/run/before
+: >/run/read-trace
+start=$(date +%s%3N)
+zonectl history >/run/old
+zonectl preview /lab/plan.csv >/run/preview
+zonectl history >/run/new
+cmp /run/old /run/new
+zonectl refresh /lab/plan.csv >/run/report
+zonectl inventory >/run/current
+observed >/run/after
+cmp /run/before /run/after
+test "$(wc -l </run/read-trace)" = 8
+test "$(grep -c '^GET ' /run/read-trace)" = 4
+test "$(grep -cx 'config-get' /run/read-trace)" = 2
+test "$(grep -cx 'lease4-get-all' /run/read-trace)" = 2
+sort /run/read-trace | uniq -c
+jq -e '
+ (.Snapshot.Sources|length)==4 and
+ all(.Snapshot.Sources[]; .Problem=="") and
+ (.Snapshot.Answers|length)==4 and
+ all(.Snapshot.Answers[]; .Source.Problem=="" and .Status=="NOERROR" and
+  ((.Type=="A" and .Values==["192.0.2.46"]) or (.Type=="PTR" and .Values==["unexpected.lab.test."]))) and
+ (.Snapshot.Network.Prefix=="192.0.2.0/24") and
+ ([.Snapshot.Network.Reservations[]|select(.Device=="02:00:00:00:00:45" and .Name=="plotter" and .Address=="192.0.2.46")]|length)==1 and
+ any(.Findings[]; .Problem|contains("Reservation differs")) and
+ any(.Findings[]; .Problem|contains("TXT")) and
+ any(.Findings[]; .Problem|contains("A differs")) and
+ any(.Findings[]; .Problem|contains("PTR differs"))
+' /run/current
+echo "PASS preview, saved inventory, forward/reverse mismatch and reservation conflict. Elapsed $(($(date +%s%3N)-start)) ms"
+echo "PASS unchanged zone database, live subnet configuration and leases"
+if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl refresh /lab/plan.csv >/dev/null 2>&1;then exit 1;fi
+echo "PASS developer denied import"

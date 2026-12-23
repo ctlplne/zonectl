@@ -1,0 +1,18 @@
+:root{font:16px/1.45 system-ui;color:#122c35;background:#f5f7f6}
+body{margin:0}header,.tools,form,header div{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+header{justify-content:space-between;color:white;background:#102f36;padding:1rem 5vw}
+strong{font-size:1.55rem;letter-spacing:-.05em}#scope{color:#b2ddd6}
+main{max-width:1160px;width:90%;margin:2rem auto}h1{margin-right:auto}h1,h2{letter-spacing:-.035em}
+input,button{font:inherit;border:1px solid #829ea3;background:white;padding:.52rem;border-radius:.35rem}
+button{background:#00675d;color:white;border-color:#00675d;cursor:pointer;padding-inline:1rem;font-weight:600}
+header button{background:#b8f1da;color:#123e34}button:hover{filter:brightness(1.2)}
+#message{font-weight:600}#import,details{padding:1.25rem;background:white;border:1px solid #dae4df;border-radius:.45rem}
+#sources{display:flex;gap:.55rem;flex-wrap:wrap;margin-bottom:1.5rem}
+#sources span{background:#d7efe2;color:#175138;padding:.4rem .75rem;border-radius:.25rem;font-size:.9rem}
+#sources .bad{background:#fee9cd;color:#803411}#assignments,#findings{overflow:auto;margin:1rem 0 2rem}
+table{border-collapse:collapse;width:100%;text-align:left;background:white}
+td,th{padding:.8rem;vertical-align:top;border-bottom:1px solid #dae4df;white-space:pre-line}
+th{background:#e4eeeb;font-size:.9rem}pre{overflow:auto}summary{cursor:pointer}
+@media(max-width:650px){main{width:94%}input{max-width:68vw}header,form{gap:.65rem}td{min-width:9rem}}
+[hidden]{display:none!important}#request{margin-top:1.5rem}#request label{display:grid;gap:.25rem}
+#changes details{margin-bottom:.75rem}#changes code{overflow-wrap:anywhere}#proposals details>div{margin:1rem 0;overflow:auto}

@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+s=zonectl-ddi-service
+c=zonectl-ddi-device
+docker cp lab/start6 "$s:/lab/start6"
+docker exec "$s" sh /lab/start6
+docker cp lab/hook6 "$c:/run/hook6"
+docker exec "$c" sh -ec 'test -z "$(ip -6 route show default)"; ip -6 addr show dev ddi0 | grep "scope link"'
+docker exec -d "$c" sh -ec 'echo $$ >/run/client6.pid; exec dhclient -6 -P -N -R -d -v -pf /run/dhcp6.pid -lf /run/client6.leases -sf /run/hook6 ddi0 >/run/client6.log 2>&1'
+docker exec "$c" sh -ec '
+ for i in $(seq 1 45);do
+  if grep -q "^RENEW6" /run/observations6 2>/dev/null; then break;fi
+  sleep 1
+ done
+ cat /run/observations6 || { grep "Status code" /run/client6.log | tail -4;exit 1; }
+ for reason in BOUND6 RENEW6;do
+  grep -Fq "$reason|2001:db8:7::100||2001:db8:7::10|lab.test.|" /run/observations6
+  grep -Fq "$reason||2001:db8:7100::/64|2001:db8:7::10|lab.test.|" /run/observations6
+ done
+ ip -6 addr show dev ddi0 | grep -F "2001:db8:7::100/128"
+ # The point-to-point fixture has no router advertisements.
+ ip -6 route replace 2001:db8:7::10/128 dev ddi0
+ test "$(dig -6 +short +tries=1 +time=3 @2001:db8:7::10 plotter.lab.test A)" = 192.0.2.46
+ test -z "$(ip -6 route show default)"
+ echo "PASS DHCPv6 address and prefix renewal, resolver option and IPv6 DNS query"
+'
+renewed=$(docker exec "$c" sh -ec 'grep "^RENEW6" /run/observations6 | tail -1 | cut -d"|" -f6')
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$s" zonectl dhcp6 >build/ipv6.json
+python3 - "$renewed" <<'PY6'
+import json,sys,time
+result=json.load(open('build/ipv6.json'))
+assert not result['Source']['Problem'],result['Source']['Problem']
+leases=result['Leases']
+assert len(leases)==2
+assert {(l['Type'],l['Resource']) for l in leases}=={('IA_NA','2001:db8:7::100'),('IA_PD','2001:db8:7100::/64')}
+assert all(l['State']==0 and l['Start']>=int(sys.argv[1])-1 and l['End']>time.time() for l in leases)
+print("PASS zonectl live IA_NA and IA_PD readback after renewal")
+PY6

@@ -1,0 +1,111 @@
+#!/bin/sh
+# Run inside the synthetic service namespace. Keep generated keys in PowerDNS.
+set -eu
+umask 077
+base=/run/signing
+parent=signed.test
+child=edge.signed.test
+p(){ pdnsutil --config-dir="$base/parent" "$@"; }
+c(){ pdnsutil --config-dir="$base/child" "$@"; }
+ds(){
+ "$1" show-zone "$2" 2>/dev/null | awk '/ IN DS / { for (i=1;i<=NF;i++) if ($i=="DS" && $(i+3)==2) print $(i+1),$(i+2),$(i+3),$(i+4) }'
+}
+authority(){
+ role=$1
+ ip=$2
+ mkdir "$base/$role"
+ ip addr add "$ip/24" dev ddi0
+ sqlite3 "$base/$role/zones.db" <"$(find /usr/share -name schema.sqlite3.sql | head -1)"
+ cat >"$base/$role/pdns.conf" <<END
+launch=gsqlite3
+gsqlite3-database=$base/$role/zones.db
+gsqlite3-dnssec=yes
+local-address=$ip
+socket-dir=$base/$role
+disable-axfr=yes
+default-ttl=10
+cache-ttl=0
+query-cache-ttl=0
+negquery-cache-ttl=0
+security-poll-suffix=
+END
+}
+serve(){
+ pdns_server --config-dir="$base/$1" --daemon=no --guardian=no >"$base/$1/log" 2>&1 &
+ echo $! >"$base/$1/pid"
+}
+validator(){
+ pdns_recursor --config-dir="$base/validator" --daemon=no >"$base/validator/log" 2>&1 &
+ echo $! >"$base/validator/pid"
+ sleep 2
+ kill -0 "$(cat "$base/validator/pid")"
+}
+restart_validator(){
+ pid=$(cat "$base/validator/pid")
+ test "$(cat /proc/"$pid"/comm)" = pdns_recursor
+ kill -TERM "$pid"
+ sleep 1
+ validator
+}
+set_ds(){
+ p replace-rrset "$parent" edge DS 10 "$@" >/dev/null
+ p rectify-zone "$parent" >/dev/null
+}
+case "$1" in
+ start)
+  mkdir "$base" "$base/validator"
+  authority parent 192.0.2.20
+  authority child 192.0.2.21
+  ip addr add 192.0.2.22/24 dev ddi0
+  p create-zone "$parent" ns.signed.test.
+  p add-record "$parent" ns A 10 192.0.2.20
+  p add-record "$parent" edge NS 10 ns.edge.signed.test.
+  p add-record "$parent" ns.edge A 10 192.0.2.21
+  c create-zone "$child" ns.edge.signed.test.
+  c add-record "$child" ns A 10 192.0.2.21
+  c add-record "$child" printer A 10 192.0.2.50
+  p replace-rrset "$parent" @ SOA 10 "ns.signed.test. hostmaster.signed.test. 1 60 30 3600 10"
+  c replace-rrset "$child" @ SOA 10 "ns.edge.signed.test. hostmaster.edge.signed.test. 1 60 30 3600 10"
+  p secure-zone "$parent" >/dev/null
+  c secure-zone "$child" >/dev/null
+  c rectify-zone "$child" >/dev/null
+  ds p "$parent" >"$base/parent.ds"
+  ds c "$child" >"$base/child.ds"
+  test "$(wc -l <"$base/parent.ds")" = 1
+  test "$(wc -l <"$base/child.ds")" = 1
+  set_ds "$(cat "$base/child.ds")"
+  cat >"$base/validator/recursor.conf" <<END
+local-address=192.0.2.22
+socket-dir=$base/validator
+allow-from=192.0.2.11/32,192.0.2.22/32,192.0.2.10/32
+forward-zones=signed.test=192.0.2.20
+dnssec=validate
+dnssec-log-bogus=yes
+lua-config-file=$base/validator/anchors.lua
+hint-file=no
+dont-query=
+security-poll-suffix=
+END
+  printf 'addTA("signed.test.", "%s")\n' "$(cat "$base/parent.ds")" >"$base/validator/anchors.lua"
+  serve parent
+  serve child
+  validator
+ ;;
+ prepare)
+  test ! -f "$base/next.ds"
+  c show-zone "$child" 2>/dev/null | awk '/^ID = / {print $3}' >"$base/previous.id"
+  test "$(wc -l <"$base/previous.id")" = 1
+  c add-zone-key "$child" ksk active published ecdsa256 >/dev/null
+  ds c "$child" | grep -Fvx -f "$base/child.ds" >"$base/next.ds"
+  test "$(wc -l <"$base/next.ds")" = 1
+ ;;
+ overlap) set_ds "$(cat "$base/child.ds")" "$(cat "$base/next.ds")" ;;
+ promote) set_ds "$(cat "$base/next.ds")" ;;
+ retire)
+  c deactivate-zone-key "$child" "$(cat "$base/previous.id")"
+  c unpublish-zone-key "$child" "$(cat "$base/previous.id")"
+ ;;
+ mismatch) set_ds "$(cat "$base/parent.ds")";restart_validator ;;
+ recover) set_ds "$(cat "$base/child.ds")";restart_validator ;;
+ *) exit 2 ;;
+esac

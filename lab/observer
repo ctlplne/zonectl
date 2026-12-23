@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+docker exec -i zonectl-ddi-service sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+pid=$(cat /run/recursor.pid)
+test "$(cat /proc/"$pid"/comm)" = pdns_recursor
+kill -TERM "$pid"
+start(){
+ pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 &
+ echo $! >/run/recursor.pid
+}
+trap start EXIT
+sleep 2
+zonectl refresh /lab/plan.csv >/run/degraded
+jq -e '([.Snapshot.Answers[]|select(.Source.System=="resolver" and .Source.Problem!="")]|length)==2 and ([.Snapshot.Answers[]|select(.Source.System=="authority" and .Source.Problem=="")]|length)==2 and any(.Findings[]; .Problem=="Answer unavailable or expired")' /run/degraded
+trap - EXIT
+start
+sleep 2
+zonectl refresh /lab/plan.csv >/run/restored
+jq -e '(.Snapshot.Answers|length)==4 and all(.Snapshot.Answers[]; .Source.Problem=="")' /run/restored
+echo 'PASS resolver outage visible independently of authority and recovered on refresh'
+INNER

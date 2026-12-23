@@ -1,0 +1,22 @@
+export GOCACHE := $(CURDIR)/build/cache
+.PHONY: console test check lab-bin lab clean-lab
+console:
+	npm --prefix web run build
+test: console
+	go test ./...
+check: test
+	go vet ./...
+	go test -race ./...
+	go build -trimpath -o build/zonectl ./cmd/zonectl
+lab-bin: console
+	CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/zonectl-linux ./cmd/zonectl
+lab: lab-bin
+	./lab/run
+clean-lab:
+	./lab/run clean
+ifneq ($(wildcard qualification/readiness.py),)
+.PHONY: readiness
+readiness: lab-bin
+	python3 -B -m unittest discover -s qualification
+	python3 -B qualification/readiness.py
+endif

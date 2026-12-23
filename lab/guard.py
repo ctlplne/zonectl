@@ -1,0 +1,129 @@
+"""Instrument the lab read interfaces without recording provider payloads or keys."""
+import http.client
+import http.server
+import json
+import os
+import socket
+import socketserver
+import threading
+from pathlib import Path
+import signal
+
+def trace(value):
+    with open('/run/read-trace','a') as out:
+        print(value,file=out)
+
+class Power(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def do_GET(self):
+        if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ('lab.test.','2.0.192.in-addr.arpa.')]:
+            self.send_error(403)
+            return
+        trace('GET '+self.path)
+        conn=http.client.HTTPConnection('127.0.0.1',8081,timeout=3)
+        conn.request('GET',self.path,headers={'X-API-Key':self.headers['X-API-Key']})
+        response=conn.getresponse()
+        data=response.read()
+        self.send_response(response.status)
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_error(self,*args):
+        trace('DENIED')
+        return super().send_error(*args)
+
+class Kea(socketserver.StreamRequestHandler):
+    version,subnet=4,7
+    def handle(self):
+        self.request.settimeout(4)
+        cmd=json.loads(self.rfile.readline(1024))
+        if cmd not in [{'command':'config-get'},{'command':f'lease{self.version}-get-all','arguments':{'subnets':[self.subnet]}}]:
+            trace('DENIED')
+            return
+        trace(cmd['command'])
+        with socket.socket(socket.AF_UNIX) as upstream:
+            upstream.settimeout(4)
+            upstream.connect(f'/run/kea/dhcp{self.version}.sock')
+            upstream.sendall(json.dumps(cmd).encode())
+            while data:=upstream.recv(65536):
+                self.wfile.write(data)
+
+class Kea6(Kea):
+    version,subnet=6,17
+
+if os.getenv('DUAL')=='yes':
+    sock6='/run/zc/readonly6.sock'
+    server6=socketserver.UnixStreamServer(sock6,Kea6)
+    os.chmod(sock6,0o600)
+    os.chown(sock6,os.stat('/run/zc').st_uid,-1)
+    threading.Thread(target=server6.serve_forever,daemon=True).start()
+
+class Writer(Power):
+    def do_PATCH(self):
+        if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ('lab.test.','2.0.192.in-addr.arpa.')]:
+            self.send_error(403)
+            return
+        data=self.rfile.read(int(self.headers['content-length']))
+        typ=json.loads(data)['rrsets'][0]['type']
+        if typ=='PTR' and Path('/run/fail-ptr').exists():
+            self.send_error(503)
+            return
+        conn=http.client.HTTPConnection('127.0.0.1',8081,timeout=3)
+        conn.request('PATCH',self.path,body=data,headers={'X-API-Key':self.headers['X-API-Key'],'Content-Type':'application/json'})
+        response=conn.getresponse()
+        data=response.read()
+        if 200<=response.status<300:
+            trace('accepted '+typ)
+            fault=Path('/run/interrupt-after-A')
+            if typ=='A' and fault.exists():
+                fault.unlink()
+                parent=int(Path('/run/api.pid').read_text())
+                children=Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
+                for child in children:
+                    if Path(f'/proc/{child}/comm').read_text().strip()=='zonectl':
+                        os.kill(int(child),signal.SIGKILL)
+                return
+        self.send_response(response.status)
+        self.end_headers()
+        self.wfile.write(data)
+
+class KeaWriter(socketserver.StreamRequestHandler):
+    def handle(self):
+        cmd=json.loads(self.rfile.readline(8<<20))
+        if cmd.get('command') not in ['config-get','config-set','config-write','config-test']:
+            return
+        trace(cmd['command'])
+        with socket.socket(socket.AF_UNIX) as upstream:
+            upstream.settimeout(4)
+            upstream.connect('/run/kea/dhcp4.sock')
+            upstream.sendall(json.dumps(cmd).encode())
+            result=b''
+            while data:=upstream.recv(65536):
+                result+=data
+                try:
+                    obj=json.loads(result)
+                    break
+                except ValueError:
+                    continue
+            if obj['result']!=0:
+                print(cmd['command'],obj['result'],flush=True)
+            self.wfile.write(result)
+
+if os.getenv('MANAGED')=='yes':
+    wsock='/run/zc/writer.sock'
+    ws=socketserver.ThreadingUnixStreamServer(wsock,KeaWriter)
+    os.chmod(wsock,0o600)
+    os.chown(wsock,os.stat('/run/zc').st_uid,-1)
+    threading.Thread(target=ws.serve_forever,daemon=True).start()
+    httpd=http.server.ThreadingHTTPServer(('127.0.0.1',8083),Writer)
+    threading.Thread(target=httpd.serve_forever,daemon=True).start()
+
+sock='/run/zc/readonly.sock'
+server=socketserver.UnixStreamServer(sock,Kea)
+os.chmod(sock,0o600)
+os.chown(sock,os.stat('/run/zc').st_uid,-1)
+threading.Thread(target=server.serve_forever,daemon=True).start()
+http.server.ThreadingHTTPServer(('127.0.0.1',8082),Power).serve_forever()

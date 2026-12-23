@@ -1,0 +1,38 @@
+#!/bin/sh
+# Exercise loss of the management process without stopping providers.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+docker cp build/zonectl-linux "$server:/usr/local/bin/replacement"
+docker exec "$server" sh -ec '
+ parent=$(cat /run/api.pid)
+ for pid in $(cat "/proc/$parent/task/$parent/children");do
+  if test "$(cat /proc/$pid/comm)" = zonectl;then kill -TERM "$pid";fi
+ done
+ sleep 1
+ if curl -s http://127.0.0.1:8771/ >/dev/null;then exit 1;fi
+ mv /usr/local/bin/replacement /usr/local/bin/zonectl
+'
+trap 'docker exec "$server" sh /lab/api' EXIT
+docker exec "$device" sh -ec '
+ start=$(date +%s)
+ for i in $(seq 1 30);do
+  renewed=$(grep "^RENEW " /run/observations | tail -1 | cut -d" " -f6)
+  if [ "$renewed" -gt "$start" ];then break;fi
+  sleep 1
+ done
+ test "$renewed" -gt "$start"
+ for port in 53 5300;do
+  test "$(dig +short @192.0.2.10 -p "$port" printer-08.lab.test A)" = 192.0.2.50
+  test "$(dig +short @192.0.2.10 -p "$port" -x 192.0.2.50)" = printer-08.lab.test.
+ done
+ echo "PASS management offline since $start and renewed at $renewed with both DNS paths working"
+'
+docker exec "$server" sh -ec 'if curl -s http://127.0.0.1:8771/ >/dev/null;then exit 1;fi'
+trap - EXIT
+docker exec "$server" sh /lab/api
+sleep 2
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl changes | grep -q '"verified"'
+echo 'PASS recovered management state'

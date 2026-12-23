@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+docker exec -i zonectl-ddi-service sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+pdnsutil --config-dir=/run/pdns add-record lab.test printer-07 A 20 192.0.2.89
+jq '.Reason="Printer replaced"' /run/approve >/run/retire-request
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl retire /run/retire-request >/run/retirement || { cat /run/retirement;exit 1; }
+jq -e '.State=="retire-proposed" and .Plan.Retirement.Forward.After==["192.0.2.89"]' /run/retirement
+jq '{ID:.Plan.ID,Revision}' /run/retirement >/run/removal
+if zonectl withdraw /run/removal >/dev/null 2>&1;then exit 1;fi
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl review /run/removal >/run/review
+jq -e '.State=="retire-approved"' /run/review
+pdnsutil --config-dir=/run/pdns add-record lab.test printer-07 A 20 192.0.2.90
+if zonectl withdraw /run/removal >/dev/null 2>&1;then exit 1;fi
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A | sort | xargs)" = "192.0.2.50 192.0.2.89 192.0.2.90"
+echo 'PASS intervening edit stopped stale withdrawal, all three values intact'
+# The simulated external owner restores exactly the reviewed fixture.
+pdnsutil --config-dir=/run/pdns replace-rrset lab.test printer-07 A 20 192.0.2.50 192.0.2.89
+zonectl withdraw /run/removal >/run/hold || { cat /run/hold;exit 1; }
+jq '.Hold' /run/hold
+jq -e '.State=="on-hold" and .Hold.LeaseUntil>now and .Hold.HoldUntil>.Hold.LeaseUntil and .Hold.HoldUntil>.Hold.CacheUntil' /run/hold
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = "192.0.2.89"
+test -z "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.50)"
+jq -e '.Dhcp4.subnet4[0].reservations|length==1 and .[0]["ip-address"]=="192.0.2.46"' /run/kea/kea.conf
+zonectl release /run/removal >/run/early
+jq -e '.State=="on-hold"' /run/early
+echo 'PASS managed values removed, sibling A and reservation preserved, active lease and cache hold retained'
+INNER

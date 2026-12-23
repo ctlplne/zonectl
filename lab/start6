@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+test -z "$(ip -6 route show default)"
+install -d -m 0700 /var/lib/kea
+ip -6 addr replace 2001:db8:7::10/64 dev ddi0
+hook=$(find /usr/lib -name libdhcp_lease_cmds.so | head -1)
+test -n "$hook"
+cat >/run/kea/dhcp6.conf <<END
+{"Dhcp6":{
+ "interfaces-config":{"interfaces":["ddi0"]},
+ "control-socket":{"socket-type":"unix","socket-name":"/run/kea/dhcp6.sock"},
+ "hooks-libraries":[{"library":"$hook"}],
+ "lease-database":{"type":"memfile","persist":true,"name":"/run/kea/leases6.csv","lfc-interval":0},
+ "valid-lifetime":60,"preferred-lifetime":50,"renew-timer":10,"rebind-timer":30,
+ "subnet6":[{"id":17,"interface":"ddi0","subnet":"2001:db8:7::/64",
+  "pools":[{"pool":"2001:db8:7::100 - 2001:db8:7::1ff"}],
+  "pd-pools":[{"prefix":"2001:db8:7100::","prefix-len":48,"delegated-len":64}],
+  "option-data":[{"name":"dns-servers","data":"2001:db8:7::10"},{"name":"domain-search","data":"lab.test"}]
+ }]
+}}
+END
+sleep 2
+pid=$(cat /run/recursor.pid)
+test "$(cat /proc/"$pid"/comm)" = pdns_recursor
+kill -TERM "$pid"
+sleep 1
+sed -i 's/^local-address=192.0.2.10$/local-address=192.0.2.10,2001:db8:7::10/;s!^allow-from=192.0.2.0/24$!allow-from=192.0.2.0/24,2001:db8:7::/64!' /run/pdns-recursor/recursor.conf
+pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor6.log 2>&1 &
+echo $! >/run/recursor.pid
+kea-dhcp6 -t /run/kea/dhcp6.conf >/run/test6.log 2>&1 || { tail /run/test6.log;exit 1; }
+kea-dhcp6 -c /run/kea/dhcp6.conf >/run/kea6.log 2>&1 &
+echo $! >/run/kea6.pid
+for n in $(seq 1 15);do
+ if test -S /run/kea/dhcp6.sock && printf '{"command":"config-get"}' | socat - UNIX-CONNECT:/run/kea/dhcp6.sock | jq -e '.result==0 and .arguments.Dhcp6.subnet6[0].id==17' >/dev/null;then exit 0;fi
+ sleep 1
+done
+tail /run/kea6.log
+exit 1

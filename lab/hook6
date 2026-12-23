@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+test "$interface" = ddi0
+case "$reason" in
+ BOUND6|RENEW6|REBIND6)
+  if [ -n "${new_ip6_address:-}" ];then
+   ip -6 addr replace "$new_ip6_address/128" dev ddi0
+  fi
+  printf '%s|%s|%s|%s|%s|%s\n' "$reason" "${new_ip6_address:-}" "${new_ip6_prefix:-}" "${new_dhcp6_name_servers:-}" "${new_dhcp6_domain_search:-}" "$(date +%s)" >>/run/observations6
+ ;;
+esac

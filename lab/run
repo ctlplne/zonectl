@@ -1,0 +1,65 @@
+#!/bin/sh
+# Fixed names are never reused automatically. Stop only containers labelled by this lab.
+set -eu
+cd "$(dirname "$0")/.."
+net=zonectl-ddi-v1
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+project=org.zonectl.lab
+owner=isolated-v1
+image=zonectl-lab:bookworm
+if [ "${1:-}" = dual ];then image=zonectl-lab:dual;fi
+if [ "${1:-}" = clean ]; then
+ for c in "$client" "$server"; do
+  id=$(docker inspect --type container --format '{{if eq (index .Config.Labels "org.zonectl.lab") "isolated-v1"}}{{.Id}}{{end}}' "$c" 2>/dev/null || true)
+  if [ -n "$id" ]; then docker rm -f "$id"; fi
+ done
+ id=$(docker network inspect --format '{{if eq (index .Labels "org.zonectl.lab") "isolated-v1"}}{{.Id}}{{end}}' "$net" 2>/dev/null || true)
+ if [ -n "$id" ]; then docker network rm "$id"; fi
+ exit
+fi
+assert_isolated(){
+ expected=${1:-"ddi0 eth0 lo"}
+ test "$(docker network inspect --format '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}} {{len .Containers}} {{.EnableIPv6}} {{index .Labels "org.zonectl.lab"}}' "$net")" = "bridge true isolated 2 false $owner"
+ for c in "$client" "$server";do
+  test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{len .HostConfig.PortBindings}} {{index .Config.Labels "org.zonectl.lab"}}' "$c")" = "$net 1 0 $owner"
+  docker exec "$c" sh -ec 'test -z "$(ip -4 route show default; ip -6 route show default)"; test "$(ip -o link show up | cut -d: -f2 | cut -d@ -f1 | sort | xargs)" = "$1"' sh "$expected"
+ done
+ echo 'Isolated internal bridge, two lab members, no published ports or default routes'
+}
+if [ "${1:-}" = verify ];then assert_isolated; exit;fi
+if [ "${1:-}" = replay ];then
+ assert_isolated
+ docker cp lab/. "$server:/lab/"
+ docker exec "$server" sh /lab/check
+ exit
+fi
+test -x build/zonectl-linux
+if [ "${1:-}" != boot ];then
+docker image inspect "$image" >/dev/null
+docker network create --driver bridge --internal --ipv6=false --subnet 198.51.100.0/24 \
+ --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" "$net"
+docker run -d --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
+docker run -d --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
+ --cap-add NET_ADMIN "$image"
+fi
+assert_isolated "eth0 lo"
+# Only point-to-point encapsulated Ethernet crosses the internal bridge.
+docker exec "$server" ip link add ddi0 type gretap local 198.51.100.10 remote 198.51.100.11 dev eth0
+docker exec "$client" ip link add ddi0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
+docker exec "$server" ip address add 192.0.2.10/24 dev ddi0
+for c in "$server" "$client";do docker exec "$c" ip link set ddi0 up;done
+assert_isolated
+docker cp lab "$server:/lab"
+docker cp internal/store/schema.sql "$server:/lab/schema.sql"
+docker cp build/zonectl-linux "$server:/usr/local/bin/zonectl"
+if [ "${1:-}" = restore ];then
+ shasum -a 256 -c build/exit.sha256
+ docker cp build/exit.json "$server:/run/exit.json"
+fi
+managed=no
+if [ "${1:-}" = managed ];then managed=yes;fi
+dual=no
+if [ "${1:-}" = dual ];then dual=yes;fi
+docker exec -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
+docker exec "$server" sh /lab/check

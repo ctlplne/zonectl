@@ -1,0 +1,189 @@
+package ddi
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+type Removal struct {
+	Before Record
+	Remove string
+	After  []string
+}
+type Retirement struct {
+	Original, ReservationDigest, SettingsDigest string
+	Forward, Reverse                            Removal
+	HoldSeconds                                 int64
+}
+type Hold struct {
+	ID                                string
+	CacheUntil, LeaseUntil, HoldUntil int64
+}
+
+var ErrDrift = errors.New("ownership or provider state changed, reconcile before retirement")
+
+func (m Removal) Updated() Record {
+	r := m.Before
+	r.Values = slices.Clone(m.After)
+	return r
+}
+
+// Match returns true after exactly the approved removal. Mixed values, changed
+// TTLs and disabled records never silently become a different change.
+func (m Removal) Match(records []Record) (bool, error) {
+	for _, r := range records {
+		if r.Name != m.Before.Name || r.Zone != m.Before.Zone {
+			continue
+		}
+		if r.Type == "CNAME" {
+			return false, ErrDrift
+		}
+		if r.Type != m.Before.Type {
+			continue
+		}
+		if Fingerprint(r) == Fingerprint(m.Before) {
+			return false, nil
+		}
+		if len(m.After) > 0 && Fingerprint(r) == Fingerprint(m.Updated()) {
+			return true, nil
+		}
+		return false, ErrDrift
+	}
+	if len(m.After) == 0 {
+		return true, nil
+	}
+	return false, ErrDrift
+}
+func removal(records []Record, name, typ, value string) (Removal, error) {
+	for _, r := range records {
+		if r.Name != name || r.Type != typ {
+			continue
+		}
+		if len(r.Disabled) > 0 || r.HasComments || r.TTL != PublishTTL || !slices.Contains(r.Values, value) {
+			return Removal{}, ErrDrift
+		}
+		after := slices.DeleteFunc(slices.Clone(r.Values), func(v string) bool { return v == value })
+		return Removal{r, value, after}, nil
+	}
+	return Removal{}, ErrDrift
+}
+func ReservationDigest(n DHCP, a Assignment) (string, error) {
+	if len(n.Reservations) != len(n.ReservationDigests) {
+		return "", ErrDrift
+	}
+	digest := ""
+	for i, r := range n.Reservations {
+		if r.Address != a.Address && r.Device != a.Device {
+			continue
+		}
+		if digest != "" || r.Address != a.Address || r.Device != a.Device || strings.TrimSuffix(r.Name, ".")+"." != a.Name {
+			return "", ErrDrift
+		}
+		digest = n.ReservationDigests[i]
+	}
+	return digest, nil
+}
+func (s Snapshot) Complete(now time.Time) bool {
+	if len(s.Sources) != 4 || s.Network.Prefix != s.Scope.Prefix || s.Network.Leases == nil {
+		return false
+	}
+	expected := []string{"PowerDNS " + s.Scope.Zone, "PowerDNS " + s.Scope.Reverse, "Kea subnet", "Kea leases"}
+	for i, src := range s.Sources {
+		if !src.Fresh(now) || src.System != expected[i] || src.Location != s.Scope.Site+"/"+s.Scope.View {
+			return false
+		}
+	}
+	return true
+}
+func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
+	a := p.Claim
+	if s.Scope != p.Scope || !s.Complete(now) || seconds < 1 || strings.TrimSpace(reason) == "" || p.Retirement != nil {
+		return Plan{}, ErrDrift
+	}
+	digest, err := ReservationDigest(verified, a)
+	if err != nil || digest == "" {
+		return Plan{}, ErrDrift
+	}
+	live, err := ReservationDigest(s.Network, a)
+	if err != nil || live != digest {
+		return Plan{}, ErrDrift
+	}
+	rev, _ := dns.ReverseAddr(a.Address)
+	f, e := removal(s.Records, a.Name, "A", a.Address)
+	if e != nil {
+		return Plan{}, e
+	}
+	r, e := removal(s.Records, rev, "PTR", a.Name)
+	if e != nil {
+		return Plan{}, e
+	}
+	p.Retirement = &Retirement{Fingerprint(p), digest, s.Network.SettingsDigest, f, r, seconds}
+	p.Reason = reason
+	p.Steps = nil
+	for _, m := range []Removal{f, r} {
+		p.Steps = append(p.Steps, Step{"PowerDNS", m.Before.Name + " " + m.Before.Type, strings.Join(m.Before.Values, ", "), fmt.Sprintf("%v TTL %d", m.After, m.Before.TTL), "Re-read the set before requesting restoration."})
+	}
+	p.Steps = append(p.Steps, Step{"Kea", a.Device, a.Address, "absent", "Keep the live lease on hold."}, Step{"IPAM", a.Address, a.Owner, fmt.Sprintf("hold %ds after lease and cache expiry", seconds), "Recheck ownership and observers before reuse."})
+	return p, nil
+}
+func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
+	r := p.Retirement
+	if r == nil || !s.Complete(now) || p.Scope != s.Scope || r.SettingsDigest != s.Network.SettingsDigest {
+		return 0, ErrDrift
+	}
+	f, err := r.Forward.Match(s.Records)
+	if err != nil {
+		return 0, err
+	}
+	v, err := r.Reverse.Match(s.Records)
+	if err != nil || v && !f {
+		return 0, ErrDrift
+	}
+	d, err := ReservationDigest(s.Network, p.Claim)
+	if err != nil || d != "" && d != r.ReservationDigest || d == "" && !v {
+		return 0, ErrDrift
+	}
+	switch {
+	case d == "":
+		return 3, nil
+	case v:
+		return 2, nil
+	case f:
+		return 1, nil
+	default:
+		return 0, nil
+	}
+}
+func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
+	if h.ID == "" {
+		h.ID = p.ID
+		h.CacheUntil = now.Unix() + PublishTTL
+	}
+	ready := s.Complete(now) && s.Scope == p.Scope && len(s.Answers) == 4
+	for _, l := range s.Network.Leases {
+		if l.Address != p.Claim.Address {
+			continue
+		}
+		h.LeaseUntil = max(h.LeaseUntil, l.End)
+		if l.State != 2 || l.End > now.Unix() {
+			ready = false
+		}
+	}
+	h.HoldUntil = max(h.LeaseUntil, h.CacheUntil) + p.Retirement.HoldSeconds
+	for _, r := range s.Records {
+		if r.Name == p.Retirement.Reverse.Before.Name || r.Type == "A" && (slices.Contains(r.Values, p.Claim.Address) || slices.Contains(r.Disabled, p.Claim.Address)) {
+			ready = false
+		}
+	}
+	for _, ans := range s.Answers {
+		if !ans.Source.Fresh(now) || ans.Status != "NOERROR" && ans.Status != "NXDOMAIN" || slices.Contains(ans.Values, p.Claim.Address) || ans.Type == "PTR" && len(ans.Values) > 0 {
+			ready = false
+		}
+	}
+	return h, ready && now.Unix() >= h.HoldUntil
+}

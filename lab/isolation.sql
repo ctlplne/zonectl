@@ -1,0 +1,36 @@
+\set ON_ERROR_STOP on
+BEGIN;
+SET LOCAL ROLE zonectl_runtime;
+DO $$
+DECLARE s text;
+BEGIN
+ PERFORM set_config('zonectl.scope','lab',true);
+ FOREACH s IN ARRAY ARRAY['red','blue'] LOOP
+  PERFORM set_config('zonectl.tenant',s,true);
+  INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body)
+  VALUES(s,'lab','operator','refresh','same','{}');
+  INSERT INTO zonectl.claims VALUES(s,'default','lab','192.0.2.42','same.lab.test.','same','change');
+  INSERT INTO zonectl.work VALUES(s,'lab','same','r','proposed','{}');
+  IF (SELECT count(*) FROM zonectl.events)<>1 OR (SELECT count(*) FROM zonectl.claims)<>1
+     OR (SELECT count(*) FROM zonectl.work)<>1 THEN RAISE EXCEPTION 'cross-tenant read'; END IF;
+ END LOOP;
+ BEGIN
+  INSERT INTO zonectl.claims VALUES('red','default','lab','192.0.2.43','other.lab.test.','other','other');
+  RAISE EXCEPTION 'cross-tenant insert accepted';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ BEGIN
+  INSERT INTO zonectl.claims VALUES('blue','default','lab','192.0.2.42','other.lab.test.','other','other');
+  RAISE EXCEPTION 'duplicate address accepted';
+ EXCEPTION WHEN unique_violation THEN NULL;
+ END;
+ BEGIN
+  UPDATE zonectl.events SET actor='changed';
+  RAISE EXCEPTION 'mutation accepted';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ PERFORM set_config('zonectl.scope','other',true);
+ IF EXISTS(SELECT FROM zonectl.events) OR EXISTS(SELECT FROM zonectl.claims) OR EXISTS(SELECT FROM zonectl.work) THEN RAISE EXCEPTION 'scope leak'; END IF;
+END $$;
+ROLLBACK;
+SELECT 'PASS overlapping networks, forced scope, immutable events and claim collision';

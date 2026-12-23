@@ -1,0 +1,2 @@
+FROM zonectl-lab:bookworm
+RUN DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends kea-dhcp6-server=2.2.0-6 && apt-get clean

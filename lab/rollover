@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+s=zonectl-ddi-service
+c=zonectl-ddi-device
+docker cp lab/signing "$s:/lab/signing"
+probe(){
+ docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$s" zonectl validation >"build/keys-$1.json"
+ python3 - "$1" <<'PY'
+from pathlib import Path
+import json,sys
+phase=sys.argv[1]
+read=lambda name:json.loads(Path('build/keys-'+name+'.json').read_text())
+v=read(phase)
+print(phase,v['Source']['Observed'],'parent',v['ParentTags'],'published',v['PublishedTags'],'signatures',v['SigningTags'],'authenticated',v['Authenticated'])
+assert v['Ready'] and v['Authenticated'] and v['ResolverStatus']=='NOERROR' and not v['Source']['Problem']
+assert v['KeyTTL']==v['DSTTL']==10
+old=set(read('baseline')['ParentTags'])
+assert len(old)==1
+current=set(v['PublishedTags'])
+delegated=set(v['ParentTags'])
+assert set(v['MatchedTags'])==delegated
+if phase=='baseline':
+ assert current==delegated
+else:
+ both=set(read('prepare')['PublishedTags'])
+ new=both-old
+ assert len(both)==2 and len(new)==1
+ assert current==(new if phase=='retire' else both)
+ assert delegated==({'prepare':old,'overlap':both,'promote':new,'retire':new}[phase])
+ assert new <= set(v['SigningTags'])
+PY
+ docker exec "$c" sh -ec '
+ dig +time=2 +tries=1 +dnssec @192.0.2.22 printer.edge.signed.test A >/run/validator-roll
+ grep -Eq "flags: .* ad[; ]" /run/validator-roll
+ grep -q "status: NOERROR" /run/validator-roll
+ '
+}
+if [ "${1:-}" != resume-prepare ];then probe baseline;fi
+for phase in prepare overlap promote retire;do
+ if [ "$phase" != prepare ] || [ "${1:-}" != resume-prepare ];then
+  docker exec "$s" sh /lab/signing "$phase"
+ fi
+ # Provider caches can outlive the DNS TTL. Wait for publication first.
+ case "$phase" in
+  prepare|retire)
+   count=2
+   if [ "$phase" = retire ];then count=1;fi
+   docker exec "$s" sh -ec '
+    for n in $(seq 1 60);do
+     keys=$(dig +time=1 +tries=1 +short @192.0.2.21 edge.signed.test DNSKEY | wc -l)
+     sigs=$(dig +time=1 +tries=1 +noall +answer +dnssec @192.0.2.21 printer.edge.signed.test A | grep -c RRSIG || true)
+     if [ "$keys" = "$1" ] && [ "$sigs" = "$1" ];then exit 0;fi
+     sleep 2
+    done
+    echo "Key publication did not converge" >&2
+    exit 1
+   ' sh "$count"
+  ;;
+ esac
+ probe "$phase"
+ sleep 11
+ probe "$phase"
+done
+echo 'PASS signed parent and child, DS overlap, validation after promotion and retirement'

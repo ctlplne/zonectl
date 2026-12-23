@@ -1,0 +1,80 @@
+const {chromium} = require('./playwright-core')
+const {readFileSync} = require('node:fs')
+const assert = require('node:assert/strict')
+async function main() {
+ const browser = await chromium.launch({timeout:90000})
+ try {
+  const page = await browser.newPage()
+  const errors=[]
+  page.on('pageerror',e=>errors.push(e.message))
+  page.setDefaultTimeout(60000)
+  await page.goto('http://127.0.0.1:8771/')
+  await page.getByLabel('Access token').fill(readFileSync('/tmp/token','utf8').trim())
+  await page.getByRole('button',{name:'Connect'}).click()
+  await page.locator('#workspace').waitFor()
+  if(process.argv[2]==='offline')await page.getByText('No plan yet.',{exact:false}).waitFor()
+  await page.locator('#csv').setInputFiles('/tmp/plan.csv')
+  await page.getByRole('button',{name:'Preview'}).click()
+  await page.getByText('Preview only.',{exact:false}).waitFor()
+  assert.match(await page.locator('#assignments').innerText(),/plotter.lab.test/)
+  if(process.argv[2]==='offline'){
+   assert.equal(await page.locator('#sources .bad').count(),4)
+   assert.match(await page.locator('#findings').innerText(),/unavailable/i)
+  }else{
+   assert.equal(await page.locator('#sources .bad').count(),0)
+   assert.match(await page.locator('#assignments').innerText(),/unexpected.lab.test/)
+   assert.match(await page.locator('#findings').innerText(),/Reservation differs/)
+   if(process.argv[2]==='leased'){
+    assert.match(await page.locator('#assignments').innerText(),/192.0.2.46 · 02:00:00:00:00:45/)
+    assert.match(await page.locator('#assignments').innerText(),/Active/)
+    assert.match(await page.locator('#findings').innerText(),/Lease conflict/)
+   }
+  }
+  await page.getByRole('button',{name:'Save observations'}).click()
+  await page.getByText('Read-only comparison.',{exact:false}).waitFor()
+  await page.locator('#search').fill('nonexistent')
+  assert.equal(await page.locator('#assignments tbody tr').count(),0)
+  await page.locator('#search').fill('facilities')
+  assert.equal(await page.locator('#assignments tbody tr').count(),1)
+  const download=page.waitForEvent('download')
+  await page.getByRole('button',{name:'Export history'}).click()
+  const file=await (await download).path()
+  const history=JSON.parse(readFileSync(file,'utf8'))
+  assert.equal(history.at(-1).Kind,'refresh')
+  assert.equal(history.at(-1).Body.Plan[0].Address,'192.0.2.45')
+  if(process.argv[2]==='signed'){
+   await page.getByText('DNSSEC validation').waitFor()
+   assert.match(await page.locator('#decision').innerText(),/Validated at bench\/internal/)
+   assert.match(await page.locator('#chain').innerText(),/NOERROR/)
+   console.log('PASS DNSSEC observation and resolver status')
+  }
+  if(process.argv[2]==='dual'||process.argv[2]==='signed'){
+   await page.getByText('IPv6 addresses and delegated prefixes').waitFor()
+   assert.match(await page.locator('#leases6').innerText(),/2001:db8:7::100/)
+   assert.match(await page.locator('#leases6').innerText(),/2001:db8:7100::\/64/)
+   console.log('PASS scoped IPv6 browser inventory')
+  }
+  if(process.argv[2]==='proposals'){
+   const login=async name=>{
+    await page.getByLabel('Access token').fill(readFileSync('/tmp/'+name,'utf8').trim())
+    await page.getByRole('button',{name:'Connect'}).click()
+   }
+   await login('developer')
+   await page.getByText('Request a device').click()
+   const fields={'Hostname':'printer-09.lab.test','MAC address':'02:00:00:00:00:09','Owner':'Facilities','Reason':'Browser rehearsal','Retire on':'2030-01-01'}
+   for(const [key,value] of Object.entries(fields))await page.getByLabel(key,{exact:true}).fill(value)
+   await page.getByRole('button',{name:'Submit request'}).click()
+   await page.getByText('Claim held.',{exact:false}).waitFor()
+   await login('reviewer')
+   const pending=page.locator('details').filter({has:page.getByRole('button',{name:'Approve this revision',includeHidden:true})}).filter({hasText:'printer-09.lab.test.'})
+   await pending.locator('summary').click()
+   assert.equal(await pending.locator('tbody tr').count(),4)
+   await pending.getByRole('button',{name:'Approve this revision'}).click()
+   await page.getByText('Approved. Provider execution is a separate step.').waitFor()
+   console.log('PASS separate browser identities, four-step plan, approval')
+  }
+  assert.deepEqual(errors,[])
+  console.log('PASS Chromium',browser.version(),process.argv[2], 'login, preview, coverage, refresh, filter, export')
+ }finally{await browser.close()}
+}
+main().catch(e=>{console.error(e);process.exitCode=1})
