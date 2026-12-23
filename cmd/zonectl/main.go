@@ -174,7 +174,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("use serve CONFIG, inventory, preview FILE, refresh FILE or history")
+		return errors.New("use zonectl help for available commands")
+	}
+	switch args[0] {
+	case "init", "schema", "help", "--help", "-h":
+		return setup(args)
 	}
 	if args[0] == "serve" && len(args) == 2 {
 		data, err := os.ReadFile(args[1])
@@ -187,6 +191,9 @@ func run(args []string) error {
 		if err = dec.Decode(&s); err != nil {
 			return err
 		}
+		if dec.Decode(&struct{}{}) != io.EOF {
+			return errors.New("unexpected trailing configuration")
+		}
 		if err = s.Provider.Validate(); err != nil {
 			return err
 		}
@@ -195,7 +202,13 @@ func run(args []string) error {
 		}
 		seen := map[string]bool{}
 		for _, u := range s.Users {
-			if u.ID == "" || seen["id:"+u.ID] || len(u.Digest) != 64 || seen[u.Digest] {
+			switch u.Role {
+			case "operator", "approver", "observer", "requester":
+			default:
+				return errors.New("invalid role")
+			}
+			_, digestErr := hex.DecodeString(u.Digest)
+			if u.ID == "" || seen["id:"+u.ID] || len(u.Digest) != 64 || digestErr != nil || u.Digest != strings.ToLower(u.Digest) || seen[u.Digest] {
 				return errors.New("invalid or duplicate identity")
 			}
 			seen["id:"+u.ID] = true
@@ -223,6 +236,9 @@ func run(args []string) error {
 		}
 		args[0] += "?id=" + args[1]
 	case "history", "validation", "dhcp6", "inventory", "changes", "export", "identity":
+		if len(args) != 1 {
+			return errors.New("unexpected command arguments")
+		}
 	case "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
 		if len(args) != 2 {
 			return errors.New("provide an input file path")

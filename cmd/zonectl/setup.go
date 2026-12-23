@@ -1,0 +1,105 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"zonectl/internal/provider"
+	"zonectl/internal/store"
+)
+
+const help = `zonectl local DDI console
+
+Installation
+  zonectl schema                  Print SQL for a new, dedicated database
+  zonectl init PROFILE DIRECTORY  Create a read-only site with private role tokens
+  zonectl serve CONFIG            Run the API on 127.0.0.1 port 8771
+
+Operator commands use ZONECTL_TOKEN_FILE
+  identity | inventory | history | changes | export | dhcp6 | validation
+  evidence CHANGE_ID
+  preview PLAN.csv | refresh PLAN.csv
+  request FILE.json | approve FILE.json | apply FILE.json | observe FILE.json
+  retire FILE.json | review FILE.json | withdraw FILE.json | release FILE.json
+
+See README.md and api/openapi.yaml for profile limits, fields and permissions.
+`
+
+func setup(args []string) error {
+	switch args[0] {
+	case "help", "--help", "-h":
+		_, err := io.WriteString(os.Stdout, help)
+		return err
+	case "schema":
+		if len(args) != 1 {
+			return errors.New("usage: zonectl schema")
+		}
+		_, err := io.WriteString(os.Stdout, store.Schema)
+		return err
+	}
+	if len(args) != 3 {
+		return errors.New("usage: zonectl init PROFILE DIRECTORY")
+	}
+	data, e := os.ReadFile(args[1])
+	if e != nil {
+		return e
+	}
+	var profile provider.Config
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&profile) != nil || dec.Decode(&struct{}{}) != io.EOF {
+		return errors.New("invalid read-only profile")
+	}
+	if err := profile.Validate(); err != nil {
+		return err
+	}
+	return initialize(profile, args[2])
+}
+func initialize(profile provider.Config, dir string) error {
+	// Never reuse a directory, even if it appears to be empty. Write the server
+	// configuration last so interrupted setup cannot accidentally start a site.
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	config := Server{Provider: profile}
+	for _, role := range []string{"operator", "requester", "approver", "observer"} {
+		raw := make([]byte, 32)
+		if _, err := rand.Read(raw); err != nil {
+			return err
+		}
+		token := hex.EncodeToString(raw)
+		digest := sha256.Sum256([]byte(token))
+		config.Users = append(config.Users, User{ID: role, Role: role, Digest: hex.EncodeToString(digest[:])})
+		if err := createPrivate(filepath.Join(dir, role+".token"), []byte(token+"\n")); err != nil {
+			return err
+		}
+	}
+	body, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err = createPrivate(filepath.Join(dir, "server.json"), body); err != nil {
+		return err
+	}
+	fmt.Println("Created a local read-only site. Keep the role token files private.")
+	return nil
+}
+func createPrivate(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
+}

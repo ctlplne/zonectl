@@ -12,6 +12,29 @@ The API listens on 127.0.0.1 port 8771 in the service namespace. Use a protected
 
 This early adapter requires a dedicated Kea DHCPv4 instance, one /24 and its matching reverse zone. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
 
+## Start with a blank database
+
+Run `./lab/browser offline` after building to rehearse setup without external networking. This creates a fresh PostgreSQL database, runs the commands below, checks the empty console and tries a synthetic CSV. All four observers should report missing data. The two temporary containers are removed on exit.
+
+For manual evaluation use a disposable, isolated Linux environment with a dedicated PostgreSQL 16 cluster and a local Unix socket. Install the Linux binary as `zonectl`. As the database administrator, create an empty database and run the embedded schema once. It creates the cluster role `zonectl_runtime` and tables with forced row-level security. An existing role or schema will cause installation to stop.
+
+```sh
+createdb zonectl
+zonectl schema | psql -X -v ON_ERROR_STOP=1 -d zonectl
+```
+
+Use local peer authentication with a matching unprivileged OS account named `zonectl_runtime`. Switch to that account in a private working directory. Copy [the example profile](examples/site.json) to `site.json`. Keep the example's loopback endpoints for an offline evaluation. The profile identifies one scope and references the local read-only adapter socket and PowerDNS key file. It contains no credentials. Run the following commands.
+
+```sh
+zonectl init site.json private
+export ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable'
+zonectl serve private/server.json
+```
+
+The new directory is owner-only. Setup refuses to reuse it and grants no address range or provider write access. Keep each of the four role token files private. The server configuration stores only their digests. From another terminal in the same directory use `export ZONECTL_TOKEN_FILE="$PWD/private/operator.token"` then `zonectl identity` and `zonectl inventory`. Expect an empty plan and a warning against allocation. The embedded console at `http://127.0.0.1:8771/` requires the token contents and a browser in the same isolated network namespace. Do not publish its port.
+
+Stop the management process with Ctrl-C. Restart with the same database and configuration. Keep those files to retain access and history. Removing the binary leaves the database, profile, roles and any independent serving engines untouched.
+
 ## Replay a discrepancy
 
 After a successful `./lab/run`, use `./lab/client discrepancy` and then `./lab/browser leased`. The first runs ISC dhclient on the disposable client's ddi0 interface and observes BOUND and RENEW. The second uses a clean Chromium profile inside the server namespace to compare the Facilities plan, live lease and DNS answers. Use `./lab/observer` to stop and restore the local recursor, then `make clean-lab`. Run the import digest check before starting the client, since legitimate renewals change the lease store.

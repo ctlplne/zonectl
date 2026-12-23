@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 mode=${1:-online}
 server=zonectl-ddi-service
+operator=/run/zc/netops
 if [ "$mode" = offline ];then
  server=$(docker run --rm -d --name zonectl-blank-$$ --network none --tmpfs /var/lib/postgresql/data -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139 -c listen_addresses=)
  trap 'docker stop "$server" >/dev/null' EXIT
@@ -10,19 +11,17 @@ if [ "$mode" = offline ];then
  until docker exec "$server" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q';do
   i=$((i+1));[ "$i" -lt 60 ];sleep 1
  done
- docker exec -i "$server" psql -qX -v ON_ERROR_STOP=1 -U postgres <internal/store/schema.sql
  docker cp build/zonectl-linux "$server:/usr/local/bin/zonectl"
- docker exec -i "$server" sh -es <<'SETUP'
-umask 077
-mkdir /run/zc
-head -c 32 /dev/urandom | sha256sum | cut -d' ' -f1 | tr -d '\n' >/run/zc/netops
-digest=$(sha256sum /run/zc/netops | cut -d' ' -f1)
-cat >/run/zc/config <<END
-{"Users":[{"ID":"local","Role":"operator","Digest":"$digest"}],"Provider":{"Scope":{"Tenant":"red","Site":"lab","View":"local","Domain":"isolated","Prefix":"192.0.2.0/24","Zone":"lab.test.","Reverse":"2.0.192.in-addr.arpa.","SubnetID":7},"API":"127.0.0.1:8081","KeyFile":"/no/key","Socket":"/no/socket","Authority":"127.0.0.1:5300","Resolver":"127.0.0.1:5301"}}
-END
-SETUP
- docker exec -d -e 'ZONECTL_DB=host=/var/run/postgresql user=zonectl_runtime dbname=postgres sslmode=disable' "$server" sh -c 'zonectl serve /run/zc/config 2>/run/api.log'
- docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -ec 'sleep 2; zonectl inventory || { cat /run/api.log; exit 1; }'
+ docker cp examples/site.json "$server:/tmp/site.json"
+ docker exec "$server" sh -ec '
+  zonectl schema >/tmp/schema.sql
+  psql -qX -v ON_ERROR_STOP=1 -U postgres -f /tmp/schema.sql
+  zonectl init /tmp/site.json /run/zc
+  if zonectl init /tmp/site.json /run/zc 2>/dev/null; then exit 1; fi
+ '
+ operator=/run/zc/operator.token
+ docker exec -d -e 'ZONECTL_DB=host=/var/run/postgresql user=zonectl_runtime dbname=postgres sslmode=disable' "$server" sh -c 'zonectl serve /run/zc/server.json 2>/run/api.log'
+ docker exec -e ZONECTL_TOKEN_FILE=$operator "$server" sh -ec 'sleep 2; zonectl inventory || { cat /run/api.log; exit 1; }'
 else
  ./lab/run verify
 fi
@@ -31,7 +30,7 @@ trap 'docker stop "$browser" >/dev/null; if [ "$mode" = offline ];then docker st
 docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
 docker cp lab/browser.cjs "$browser:/tmp/browser.cjs"
 docker cp lab/plan.csv "$browser:/tmp/plan.csv"
-docker exec "$server" cat /run/zc/netops | docker exec -i "$browser" sh -c 'umask 077; cat >/tmp/token'
+docker exec "$server" cat "$operator" | docker exec -i "$browser" sh -c 'umask 077; cat >/tmp/token'
 if [ "$mode" = proposals ] || [ "$mode" = journey ];then
  for who in developer reviewer client; do
   docker exec "$server" cat "/run/zc/$who" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$who"

@@ -20,4 +20,4 @@ STATUS.md
 *.token
 *.key
 *.pem
-/server.json
+server.json
