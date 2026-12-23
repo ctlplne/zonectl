@@ -44,3 +44,16 @@ func TestLeaseAndExpiry(t *testing.T) {
 		t.Fatal(f)
 	}
 }
+
+func TestTaggedPlan(t *testing.T) {
+	const prefix = "address,name,device,owner,tags\n192.0.2.45,plotter.lab.test,02:00:00:00:00:45,Facilities,"
+	plan, e := scope.CSV(strings.NewReader(prefix + "Printers lobby printers"))
+	if e != nil || plan[0].Tags != "lobby printers" {
+		t.Fatal(plan, e)
+	}
+	for _, bad := range []string{"#unsafe", "a,b", "bad/label", strings.Repeat("a", 64), strings.Repeat("tag ", 33)} {
+		if _, err := scope.CSV(strings.NewReader(prefix + bad)); err == nil {
+			t.Fatal(bad)
+		}
+	}
+}

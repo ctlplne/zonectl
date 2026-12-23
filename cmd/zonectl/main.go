@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -156,6 +157,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "GET /v1/history":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.History(); return e })
+	case "GET /v1/search":
+		values, e := url.ParseQuery(r.URL.RawQuery)
+		q := strings.TrimSpace(values.Get("q"))
+		if e != nil || len(values) != 1 || len(values["q"]) != 1 || !validSearch(q) {
+			send(w, 400, "Supply one inventory search term of 1 to 256 bytes.")
+			return
+		}
+		result, err = s.search(ctx, q)
 	case "GET /v1/inventory":
 		snap := ddi.Snapshot{Scope: s.Provider.Scope}
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error {
@@ -279,6 +288,11 @@ func run(args []string) error {
 	method := "GET"
 	var body io.Reader
 	switch args[0] {
+	case "search":
+		if len(args) != 2 || !validSearch(strings.TrimSpace(args[1])) {
+			return errors.New("provide one search term")
+		}
+		args[0] += "?q=" + url.QueryEscape(args[1])
 	case "evidence":
 		if len(args) != 2 || !validID.MatchString(args[1]) {
 			return errors.New("provide a change ID")

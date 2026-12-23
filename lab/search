@@ -1,0 +1,33 @@
+#!/bin/sh
+# Run after the managed browser journey. Exercises scoped search of a tagged
+# spreadsheet row, a device outside the plan and a historical owner.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+cat >/run/tagged.csv <<'CSV'
+address,name,device,owner,tags
+192.0.2.45,plotter.lab.test,02:00:00:00:00:45,Facilities,Lobby printers
+CSV
+zonectl history >/run/before-search
+sed 's/Lobby printers/unsaved printers/' /run/tagged.csv >/run/preview-tags.csv
+{ awk 'NR==1{print;exit}' /run/zc/netops; cat /run/preview-tags.csv; } | zonectl --token-stdin preview - | jq -e '.Snapshot.Plan[0].Tags=="printers unsaved"'
+zonectl search '#unsaved' | jq -e '.Matches==0'
+zonectl history | cmp /run/before-search -
+zonectl refresh /run/tagged.csv >/dev/null
+zonectl history >/run/before-search
+zonectl search '#lobby' | jq -e '.Current and .Matches==1 and any(.Entries[]; .Matched and .Owner=="Facilities") and any(.Entries[]; (.Matched|not) and .Kind=="Kea reservation" and .Address=="192.0.2.46")'
+zonectl search 192.0.2.48/30 | jq -e 'any(.Entries[]; .Name=="printer-08.lab.test." and .ChangeID and .Matched) and any(.Entries[]; .Kind=="Kea lease" and .Address=="192.0.2.50")'
+zonectl search '02-00-00-00-00-08' | jq -e 'any(.Entries[]; .Matched and .ChangeID and .Name=="printer-08.lab.test.")'
+zonectl search 192.0.2.5 | jq -e '.Matches==0 and .Entries==[]'
+zonectl history | cmp /run/before-search -
+echo 'PASS tagged preview stayed private, refresh saved tags, exact IP, prefix, device and linked observations with unchanged history'
+INNER
+browser=$(docker run -d --pull never --rm --name zonectl-search-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker stop "$browser" >/dev/null' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/search.cjs "$browser:/tmp/search.cjs"
+docker exec "$server" cat /run/zc/netops | docker exec -i "$browser" sh -c 'umask 077; cat >/tmp/token'
+docker exec "$browser" node /tmp/search.cjs

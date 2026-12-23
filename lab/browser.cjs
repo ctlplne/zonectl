@@ -10,7 +10,7 @@ async function main() {
   page.setDefaultTimeout(60000)
   await page.goto('http://127.0.0.1:8771/')
   await page.getByLabel('Access token').fill(readFileSync('/tmp/token','utf8').trim())
-  await page.getByRole('button',{name:'Connect'}).click()
+  await page.getByRole('button',{name:'Connect',exact:true}).click()
   await page.locator('#workspace').waitFor()
   if(process.argv[2]==='offline')await page.getByText('No plan yet.',{exact:false}).waitFor()
   await page.locator('#csv').setInputFiles('/tmp/plan.csv')
@@ -72,7 +72,7 @@ async function main() {
   if(process.argv[2]==='proposals'){
    const login=async name=>{
     await page.getByLabel('Access token').fill(readFileSync('/tmp/'+name,'utf8').trim())
-    await page.getByRole('button',{name:'Connect'}).click()
+    await page.getByRole('button',{name:'Connect',exact:true}).click()
    }
    await login('developer')
    await page.getByText('Request a device').click()
@@ -82,7 +82,7 @@ async function main() {
    await page.getByText('Claim held.',{exact:false}).waitFor()
    await login('reviewer')
    const pending=page.locator('details').filter({has:page.getByRole('button',{name:'Approve this revision',includeHidden:true})}).filter({hasText:'printer-09.lab.test.'})
-   await pending.locator('summary').click()
+   await pending.locator(':scope > summary').click()
    assert.equal(await pending.locator('tbody tr').count(),4)
    await pending.getByRole('button',{name:'Approve this revision'}).click()
    await page.getByText('Approved. Provider execution is a separate step.').waitFor()

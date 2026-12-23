@@ -2,15 +2,26 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inventory · zonectl</title><link rel="stylesheet" href="/style.css"><script defer src="/dist/app.js"></script></head>
 <body><header><div><strong>zonectl</strong><span id="scope">Local workspace</span></div>
-<form id="login"><label>Access token <input type="password" id="token" required autocomplete="off"></label><button>Connect</button></form></header>
+<form id="login"><label>Access token <input type="password" id="token" required autocomplete="off"></label><button>Connect</button><button id="disconnect" type="button" hidden>Disconnect</button></form></header>
 <main><p role="status" id="message">Connect with a local operator token to view inventory.</p>
 <section id="workspace" hidden>
 <div class="tools"><h1>Address inventory</h1><button id="reload">Reload</button><button id="history">Export history</button><button id="export" hidden>Export configuration</button></div>
+<section id="lookup" aria-labelledby="lookup-title">
+<h2 id="lookup-title">Search saved inventory</h2>
+<form id="lookup-form">
+<label for="term">Name, IP, prefix, MAC, owner, change ID or #tag</label>
+<input type="search" id="term" required maxlength="256" placeholder="192.0.2.0/24" autocomplete="off">
+<button>Search inventory</button>
+</form>
+<p id="lookup-status" role="status">Search the last saved observations and device changes for this site.</p>
+<div id="results"></div>
+</section>
+<h2>Compare an address plan</h2>
 <form id="import"><label>Address plan <input required id="csv" type="file" accept=".csv"></label>
 <button value="preview">Preview</button><button value="refresh">Save observations</button></form>
 <p id="mode"></p>
 <div id="sources"></div>
-<label>Find an assignment <input type="search" id="search" placeholder="Name, address, owner or device"></label>
+<label>Filter CSV rows <input type="search" id="search" placeholder="Name, address, owner or device"></label>
 <div id="assignments"></div>
 <section id="views" hidden>
 <h2>DNS views</h2>

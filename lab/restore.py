@@ -28,9 +28,10 @@ settings['Dhcp4'].update({
 conf.write_text(json.dumps(settings))
 with open('/lab/plan.csv','w') as output:
  writer=csv.writer(output)
- writer.writerow(['address','name','device','owner'])
+ tagged=any(a.get('Tags') for a in inv['Plan'])
+ writer.writerow(['address','name','device','owner']+(['tags'] if tagged else []))
  for a in inv['Plan']:
-  writer.writerow([a[x] for x in ('Address','Name','Device','Owner')])
+  writer.writerow([a[x] for x in ('Address','Name','Device','Owner')]+([a.get('Tags','')] if tagged else []))
 key=Path('/run/zc/key').read_text()
 for zone in [scope['Zone'],scope['Reverse']]:
  records=[]

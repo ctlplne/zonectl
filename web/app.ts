@@ -1,4 +1,4 @@
-type Assignment = {Address:string, Name:string, Device:string, Owner:string}
+type Assignment = {Address:string, Name:string, Device:string, Owner:string, Tags?:string}
 type Source = {System:string, Observed:string, Expires:string, Problem:string}
 type Answer = {TTL:number,NegativeTTL?:number,Server:string, Name:string, Type:string, Source:Source, Values:string[], Status:string}
 type Lease = {Device:string, Address:string, End:number, State:number}
@@ -8,11 +8,14 @@ type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,s
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
+let session=0
 let current:InventoryReport|undefined
 const message = (s:string)=>el('message').textContent=s
 async function api(path:string,body?:BodyInit):Promise<any>{
+ const started=session
  const res=await fetch('/v1/'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token},body})
  const data=await res.json()
+ if(started!==session)throw Error("The previous session closed.")
  if(!res.ok)throw Error(String(data))
  return data
 }
@@ -55,16 +58,18 @@ function render(){
   el('replicaStatus').textContent=!timely?'Refresh both authorities before making changes.':failure?.Problem??'Both serials and the selected answers match.'
   table('serials',['Zone','Primary '+secondary.Primary,'Secondary '+secondary.Secondary],secondary.Serials.map(v=>[v.Zone,String(v.Primary??'Unavailable'),String(v.Secondary??'Unavailable')]))
  }
+ updateSearchStatus()
  const query=input('search').value.toLowerCase()
  const plan=(s.Plan??[]).filter(a=>Object.values(a).join(' ').toLowerCase().includes(query))
  table('assignments',['CSV assignment','Owner and device','Kea lease','Forward lookup','Reverse lookup'],plan.map(a=>{
   const leases=(s.Network.Leases??[]).filter(l=>l.Device===a.Device||l.Address===a.Address)
   const answers=(typ:string)=>[...(s.Answers??[]),...(secondary?.Answers??[])].filter(r=>r.Type===typ&&r.Name===(typ==='A'?a.Name:a.Address.split('.').reverse().join('.')+'.in-addr.arpa.')).map(r=>r.Server+'\n'+(fresh(r.Source)?'':'Unconfirmed · ')+(r.Values?.join(', ')||r.Status||'Unavailable')).join('\n')
-  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device,leases.map(l=>l.Address+' · '+l.Device+'\n'+(l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired')).join('\n')||'No lease observed',answers('A'),answers('PTR')]
+  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+(l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired')).join('\n')||'No lease observed',answers('A'),answers('PTR')]
  }))
  table('findings',['Name or IP','Source','Observation','Next action'],issues.map(x=>[x.Name||x.Address,x.Source,x.Problem,x.Action]))
 }
 async function loadInventoryReport(path='inventory',body?:BodyInit){
+ resetSearch()
  try{
   message('Loading observations…')
   current=await api(path,body) as InventoryReport
@@ -77,6 +82,17 @@ async function loadInventoryReport(path='inventory',body?:BodyInit){
 }
 el('login').onsubmit=e=>{
  e.preventDefault()
+ session++
+ resetSearch()
+ input('search').value=''
+ input('csv').value=''
+ input('report').value=''
+ ;(el('request') as HTMLFormElement).reset()
+ requestID=crypto.randomUUID()
+ views=[]
+ el('proposals').replaceChildren()
+ el('scope').textContent='Local workspace'
+ el('disconnect').hidden=false
  token=input('token').value
  input('token').value=''
  current=undefined
@@ -132,6 +148,7 @@ el('request').onsubmit=async e=>{
  }catch(err){message(String(err))}
 }
 async function changes(){
+ resetSearch()
  const user=await api('identity')
  el('import').hidden=user.Role!=='operator'
  el('export').hidden=user.Role!=='operator'
@@ -158,6 +175,7 @@ async function changes(){
  dest.replaceChildren()
  for(const {Plan:p,State:state,Revision} of list){
   const panel=document.createElement('details')
+  panel.id='change-'+p.ID
   const heading=document.createElement('summary')
   heading.textContent=p.Claim.Name+' · '+p.Claim.Address+' · '+state
   const info=document.createElement('p')
@@ -249,4 +267,70 @@ async function changes(){
    panel.append(button)
   }
  }
+}
+
+type InventoryEntry=Assignment & {Kind:string,Detail:string,Matched:boolean,ChangeID?:string}
+type Matches={Current:boolean,Checked:string,Sources:Source[],Matches:number,Entries:InventoryEntry[]}
+let searchResults:Matches|undefined
+let searchSequence=0
+function resetSearch(){
+ searchSequence++
+ input('term').value=''
+ el('results').replaceChildren()
+ searchResults=undefined
+ el('lookup-status').textContent='Search the last saved observations and device changes for this site.'
+}
+function updateSearchStatus(){
+ if(!searchResults)return
+ const {Current,Checked,Sources,Matches,Entries}=searchResults
+ const recent=Current&&(Sources??[]).every(fresh)
+ const counts=Matches?Matches+' direct · '+(Entries.length-Matches)+' related.':'No match in the saved inventory.'
+ const warning=recent?'Provider data was current when checked.':'Provider data is missing or expired. Save fresh observations.'
+ el('lookup-status').textContent=counts+' Checked '+new Date(Checked).toLocaleTimeString()+'. '+warning+' A match or absence cannot prove availability.'
+}
+el('disconnect').onclick=()=>{
+ session++
+ token=''
+ current=undefined
+ resetSearch()
+ el('workspace').hidden=true
+ window.location.replace('/')
+}
+el('lookup-form').onsubmit=async event=>{
+ event.preventDefault()
+ const term=input('term').value.trim()
+ const sequence=++searchSequence
+ searchResults=undefined
+ el('results').replaceChildren()
+ if(!term){el('lookup-status').textContent='Enter a search term.';return}
+ el('lookup-status').textContent='Searching saved observations…'
+ try{
+  const result=await api('search?q='+encodeURIComponent(term)) as Matches
+  if(sequence!==searchSequence)return
+  searchResults=result
+  updateSearchStatus()
+  if(!result.Entries.length)return
+  table('results',['Relationship','Source','Address and name','Owner and device','Observation or next action'],
+   result.Entries.map(e=>[e.Matched?'Direct':'Related',e.Kind,[e.Address,e.Name].filter(Boolean).join('\n'),
+   [e.Owner,e.Device,e.Tags].filter(Boolean).join('\n'),e.Detail]))
+  const rows=el('results').querySelectorAll<HTMLTableRowElement>('tbody tr')
+  result.Entries.forEach((e,i)=>{
+   if(!e.ChangeID)return
+   const link=document.createElement('a')
+   link.href='#change-'+e.ChangeID
+   link.textContent='Review change '+e.ChangeID
+   link.onclick=event=>{
+    event.preventDefault()
+    const panel=el('change-'+e.ChangeID) as HTMLDetailsElement|null
+    if(!panel){
+     el('lookup-status').textContent='This change arrived after the page loaded. Reload inventory to inspect it.'
+     return
+    }
+    panel.open=true
+    panel.querySelector('summary')?.focus()
+    panel.scrollIntoView({block:'start'})
+   }
+   rows[i].cells[4].append(document.createElement('br'),link)
+  })
+ }catch(error){if(sequence===searchSequence)el('lookup-status').textContent=String(error)}
 }

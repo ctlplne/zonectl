@@ -131,7 +131,11 @@ func TestOverlappingSites(t *testing.T) {
 	call(a, "operator", "apply", approval(jobs[0].Revision), 403)
 	for i, x := range []site{a, b} {
 		other := []site{b, a}[i]
-		for _, path := range []string{"inventory", "changes", "history", "evidence?id=" + id, "export"} {
+		var result inventoryResults
+		if json.Unmarshal([]byte(call(x, "operator", "search?q="+other.owner, "", 200)), &result) != nil || len(result.Entries) != 0 || result.Matches != 0 {
+			t.Fatal("foreign tenant owner appeared in search")
+		}
+		for _, path := range []string{"inventory", "changes", "history", "evidence?id=" + id, "export", "search?q=192.0.2.0%2F24"} {
 			body := call(x, "operator", path, "", 200)
 			if !strings.Contains(body, x.owner) || strings.Contains(body, other.owner) || strings.Contains(body, other.s.Provider.Scope.Tenant) {
 				t.Fatalf("%s leaked or dropped data", path)
@@ -162,6 +166,9 @@ func TestOverlappingSites(t *testing.T) {
 			if strings.TrimSpace(call(another, "operator", path, "", 200)) != "[]" {
 				t.Fatalf("%s change exposed previous %s", field, path)
 			}
+		}
+		if !strings.Contains(call(another, "operator", "search?q=printer", "", 200), `"Entries":[]`) {
+			t.Fatalf("search crossed %s", field)
 		}
 		call(another, "operator", "evidence?id="+id, "", 404)
 		call(another, "operator", "export", "", 409)

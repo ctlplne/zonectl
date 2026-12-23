@@ -18,3 +18,8 @@ th{background:#e4eeeb;font-size:.9rem}pre{overflow:auto}summary{cursor:pointer}
 #changes details{margin-bottom:.75rem}#changes code{overflow-wrap:anywhere}#proposals details>div{margin:1rem 0;overflow:auto}
 
 #viewResults,#serials{overflow:auto}
+#lookup{margin:0 0 2rem;padding:1rem 1.25rem;background:white;border:1px solid #dae4df;border-radius:.45rem}
+#lookup h2{margin:0 0 .9rem;font-size:1.18rem}#term{flex:1;min-width:12rem}
+#lookup-status{margin:.8rem 0 0;color:#3a565b}#results{overflow:auto}#results:not(:empty){margin-top:1rem}
+#results td{overflow-wrap:anywhere}#results a{color:#005850;font-weight:600}
+:focus-visible{outline:3px solid #c06014;outline-offset:3px}

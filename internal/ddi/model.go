@@ -20,7 +20,10 @@ type Scope struct {
 	Tenant, Site, Domain, View, Prefix, Zone, Reverse string
 	SubnetID                                          int
 }
-type Assignment struct{ Address, Name, Device, Owner string }
+type Assignment struct {
+	Address, Name, Device, Owner string
+	Tags                         string `json:",omitempty" db:"-"`
+}
 type Source struct {
 	System, Location  string
 	Observed, Expires time.Time
@@ -108,8 +111,10 @@ func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {
 	}
 	src := csv.NewReader(reader)
 	header, err := src.Read()
-	if err != nil || !slices.Equal(header, []string{"address", "name", "device", "owner"}) {
-		return nil, errors.New("expected header address,name,device,owner")
+	fields := []string{"address", "name", "device", "owner"}
+	tagged := slices.Equal(header, append(fields, "tags"))
+	if err != nil || (!tagged && !slices.Equal(header, fields)) {
+		return nil, errors.New("expected header address,name,device,owner with optional final tags column")
 	}
 	p := netip.MustParsePrefix(s.Prefix)
 	var out []Assignment
@@ -127,7 +132,18 @@ func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {
 		if ie != nil || !p.Contains(ip) || p.Addr() == ip || !p.Contains(ip.Next()) || ne != nil || !s.InZone(name) || me != nil || strings.TrimSpace(f[3]) == "" {
 			return nil, fmt.Errorf("invalid or out-of-scope CSV record %d", line)
 		}
-		out = append(out, Assignment{ip.String(), name, mac, strings.TrimSpace(f[3])})
+		a := Assignment{Address: ip.String(), Name: name, Device: mac, Owner: strings.TrimSpace(f[3])}
+		if tagged {
+			tags := strings.Fields(strings.ToLower(f[4]))
+			for _, tag := range tags {
+				if len(tags) > 32 || !label.MatchString(tag) {
+					return nil, fmt.Errorf("invalid tags at CSV record %d", line)
+				}
+			}
+			slices.Sort(tags)
+			a.Tags = strings.Join(slices.Compact(tags), " ")
+		}
+		out = append(out, a)
 	}
 	if len(out) == 0 {
 		return nil, errors.New("empty plan is not availability evidence")

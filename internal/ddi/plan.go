@@ -142,7 +142,7 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		if used[addr] || owners[rev] {
 			continue
 		}
-		claim := Assignment{addr, name, mac, req.Owner}
+		claim := Assignment{Address: addr, Name: name, Device: mac, Owner: req.Owner}
 		return Plan{Secondary: s.replicaTarget(), ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
 			Prerequisites: Fingerprint([]any{s.Scope, delegated, s.Plan, s.Records, s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests}),
 			Steps: []Step{

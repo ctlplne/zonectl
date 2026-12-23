@@ -107,6 +107,46 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Inventory'}
         default: {$ref: '#/components/responses/Error'}
+  /search:
+    get:
+      operationId: search
+      summary: Match saved observations and changes within the configured scope
+      parameters:
+        - name: q
+          in: query
+          description: 'Name, IP, prefix, MAC, change ID, owner or #tag. Up to 256 UTF-8 bytes.'
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+      responses:
+        '200':
+          description: Direct matches and related facts. Current evaluates saved provider coverage at Checked only.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Scope, Sources, Checked, Current, Matches, Entries]
+                properties:
+                  Scope: {type: object}
+                  Sources: {type: [array, 'null'], items: {type: object}}
+                  Checked: {type: string, format: date-time}
+                  Current: {type: boolean}
+                  Matches: {type: integer, minimum: 0}
+                  Entries:
+                    type: array
+                    items:
+                      type: object
+                      required: [Kind, Detail, Address, Name, Device, Owner, Matched]
+                      properties:
+                        Kind: {type: string}
+                        Detail: {type: string}
+                        Name: {type: string}
+                        Address: {type: string}
+                        Device: {type: string}
+                        Owner: {type: string}
+                        Tags: {type: string}
+                        Matched: {type: boolean}
+                        ChangeID: {type: string}
+        default: {$ref: '#/components/responses/Error'}
   /preview:
     post:
       operationId: preview
@@ -294,7 +334,7 @@ components:
       required: true
       content:
         text/csv:
-          schema: {type: string, description: 'CSV with header address,name,device,owner'}
+          schema: {type: string, description: 'CSV with header address,name,device,owner and optional final tags column of space-separated labels'}
     Revision:
       required: true
       content:

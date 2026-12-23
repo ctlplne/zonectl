@@ -7,7 +7,7 @@ import (
 
 func TestVerificationEvidence(t *testing.T) {
 	now := time.Unix(1000, 0)
-	a := Assignment{"192.0.2.50", "printer.lab.test.", "02:00:00:00:00:07", "Facilities"}
+	a := Assignment{Address: "192.0.2.50", Name: "printer.lab.test.", Device: "02:00:00:00:00:07", Owner: "Facilities"}
 	p := Plan{ID: "printer-1", Claim: a, Scope: scope}
 	c := ClientReport{ID: p.ID, Revision: Fingerprint(p), Device: a.Device, Address: a.Address, DNS: "192.0.2.10", Domain: "lab.test", Forward: a.Address, Reverse: a.Name, Location: "lab/internal", Bound: 990, Renewed: 998, Queried: 999, Lifetime: 30}
 	s := Snapshot{Scope: scope, Network: DHCP{Prefix: scope.Prefix, Reservations: []Assignment{a}, ReservationDigests: []string{"reservation"}, Options: map[string]string{"domain-name": "lab.test", "domain-name-servers": "192.0.2.10"}}}

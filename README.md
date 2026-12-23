@@ -55,6 +55,16 @@ After a successful `./lab/run`, use `./lab/client discrepancy` and then `./lab/b
 
 The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. Only the two labelled containers attach. A point-to-point GRETAP link carries 192.0.2.0/24 Ethernet frames between their private namespaces. NET_ADMIN is scoped to these containers, with no host network, published ports or default routes. No host resolver files are mounted. The client hook configures only ddi0. Stop if the isolation assertions fail. PowerDNS Authoritative listens on 5300, the recursor on 53 and Kea on ddi0. A lab-only read filter logs request verbs and scoped zone paths. The lab is disposable, includes generated tokens and uses a development database. It is not an installation for shared use.
 
+## Find related records
+
+Use **Search saved inventory** to look up a hostname, complete IP, prefix, owner, MAC, change ID or tag. Press Enter. **Direct** rows match the query. **Related** rows share an exact name, address or device identifier with a direct row. A previous owner of a reused address can appear here. Review the state and timestamps before drawing conclusions. Select a change link to open the proposal and its evidence. Use **Disconnect** to clear the local session.
+
+The CLI supports `zonectl search 192.0.2.48/30`, `zonectl search Facilities` and `zonectl search '#lobby'`. Use GET /v1/search with one URL-encoded q parameter, for example `/v1/search?q=%23lobby`. Searches include saved IPv4 plan, reservation, lease, DNS, finding and change data in the current scope. They never contact providers. Check source coverage and expiry. Missing matches cannot establish availability. Use the separate IPv6 inventory for delegated prefixes.
+
+To add tags, append a fifth column called `tags` to the CSV. Use up to 32 space-separated labels per row with letters, digits and internal hyphens. Labels are stored in lowercase, deduplicated and sorted. Tags belong to the plan. Preview leaves the saved search unchanged. **Save observations** replaces the saved plan and records the comparison. The browser's CSV filter applies only to the displayed plan, including a preview.
+
+Run `./lab/search` after `./lab/browser journey` to check direct and related results, preview isolation, keyboard navigation and disconnect. Follow with `./lab/export`, `./lab/proof`, `./lab/run clean` and `./lab/restore` to compare the tagged plan after a clean reconstruction.
+
 ## Request and review
 
 In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixture delegates .50–.59 outside the .100–.149 dynamic pool. A developer submits the hostname, device MAC, owner, reason and retirement date. In **Device changes**, expand the proposal to see previous and proposed values, recovery actions and revision. Sign in as the separate reviewer and select **Approve this revision**. Approval records a decision and leaves provider execution pending.
