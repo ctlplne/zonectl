@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"strconv"
 	"strings"
 	"time"
 	"zonectl/internal/ddi"
@@ -43,7 +44,8 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 	var ok bool
 	err = tx.QueryRow(ctx, `SELECT current_user='zonectl_runtime' AND NOT rolsuper AND NOT rolbypassrls
  AND (SELECT count(*)=3 AND bool_and(relforcerowsecurity AND relrowsecurity AND relowner<>r.oid) FROM pg_class
- WHERE relnamespace='zonectl'::regnamespace AND relname IN ('events','claims','work'))
+ WHERE EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=pg_class.oid AND attname='subnet_id' AND attnotnull AND NOT attisdropped)
+ AND relnamespace='zonectl'::regnamespace AND relname IN ('events','claims','work'))
  FROM pg_roles r WHERE rolname=current_user`).Scan(&ok)
 	if err != nil {
 		return err
@@ -51,7 +53,7 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 	if !ok {
 		return errors.New("unsafe runtime role or RLS")
 	}
-	if _, err = tx.Exec(ctx, "SELECT set_config('zonectl.tenant',$1,true),set_config('zonectl.scope',$2,true)", s.Tenant, key); err != nil {
+	if _, err = tx.Exec(ctx, "SELECT set_config('zonectl.tenant',$1,true),set_config('zonectl.scope',$2,true),set_config('zonectl.subnet_id',$3,true)", s.Tenant, key, strconv.Itoa(s.SubnetID)); err != nil {
 		return err
 	}
 	if write {

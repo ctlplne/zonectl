@@ -51,7 +51,6 @@ docker exec "$server" ip address add 192.0.2.10/24 dev ddi0
 for c in "$server" "$client";do docker exec "$c" ip link set ddi0 up;done
 assert_isolated
 docker cp lab "$server:/lab"
-docker cp internal/store/schema.sql "$server:/lab/schema.sql"
 docker cp build/zonectl-linux "$server:/usr/local/bin/zonectl"
 if [ "${1:-}" = restore ];then
  shasum -a 256 -c build/exit.sha256

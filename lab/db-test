@@ -8,5 +8,24 @@ i=0
 until docker exec "$id" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q'; do
  i=$((i+1)); [ "$i" -lt 60 ]; sleep 1
 done
-cat internal/store/schema.sql lab/isolation.sql | docker exec -i "$id" psql -Xq -U postgres -v ON_ERROR_STOP=1
+psql_lab(){
+ docker exec -i "$id" psql -Xq -U postgres -v ON_ERROR_STOP=1
+}
+cat internal/store/schema.sql lab/pre-upgrade.sql | psql_lab
+if failure=$(psql_lab <internal/store/subnet.sql 2>&1);then
+ echo 'Ambiguous subnet mapping accepted' >&2
+ exit 1
+fi
+echo "$failure" | grep -q 'scope_bindings_pkey' || { echo "$failure" >&2; exit 1; }
+echo 'PASS refused ambiguous subnet migration'
+# Only the disposable SQL fixture has a deliberately conflicting row.
+psql_lab <<'SQL'
+DO $$
+BEGIN
+ IF (SELECT count(*) FROM zonectl.events)<>3 OR EXISTS (SELECT FROM information_schema.columns WHERE table_schema='zonectl' AND column_name='subnet_id')
+ THEN RAISE EXCEPTION 'failure did not roll back'; END IF;
+END $$;
+DELETE FROM zonectl.events WHERE tenant='existing' AND request='ambiguous';
+SQL
+cat internal/store/subnet.sql lab/post-upgrade.sql lab/isolation.sql | psql_lab
 docker exec "$id" postgres --version

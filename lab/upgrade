@@ -1,0 +1,42 @@
+#!/bin/sh
+# For a running, isolated, read-only lab with the initial preview schema.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+docker cp build/zonectl-linux "$server:/usr/local/bin/upgrade-preview"
+docker exec -i "$server" sh -es <<'INNER'
+set -eu
+umask 077
+test ! -e /run/before-subnet.dump
+test ! -e /usr/local/bin/legacy-preview
+jq -e '.Execution.Exclusive!=true' /run/zc/config >/dev/null
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl history >/run/previous-history
+test -s /run/previous-history
+runuser -u postgres -- pg_dump -Fc zonectl >/run/before-subnet.dump
+runuser -u postgres -- createdb zonectl_rehearsal
+runuser -u postgres -- pg_restore --exit-on-error -d zonectl_rehearsal </run/before-subnet.dump
+upgrade-preview upgrade-sql >/run/subnet.sql
+migrate(){
+ runuser -u postgres -- psql -Xq -v ON_ERROR_STOP=1 -d "$1" </run/subnet.sql
+}
+migrate zonectl_rehearsal
+echo 'PASS restored a separate backup and upgraded the copy'
+parent=$(cat /run/api.pid)
+for pid in $(cat "/proc/$parent/task/$parent/children");do
+ if test "$(cat /proc/$pid/comm)" = zonectl;then kill -TERM "$pid";fi
+done
+sleep 1
+if curl -s http://127.0.0.1:8771/ >/dev/null;then exit 1;fi
+trap 'sh /lab/api' EXIT
+migrate zonectl
+ln /usr/local/bin/zonectl /usr/local/bin/legacy-preview
+mv /usr/local/bin/upgrade-preview /usr/local/bin/zonectl
+trap - EXIT
+sh /lab/api
+sleep 2
+zonectl history >/run/upgraded-history
+cmp /run/previous-history /run/upgraded-history
+echo 'PASS old and upgraded API histories are byte-identical'
+INNER

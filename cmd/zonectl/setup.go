@@ -20,6 +20,7 @@ const help = `zonectl local DDI console
 
 Installation
   zonectl schema                  Print SQL for a new, dedicated database
+  zonectl upgrade-sql             Print the preview subnet isolation migration
   zonectl init PROFILE DIRECTORY  Create a read-only site with private role tokens
   zonectl serve CONFIG            Run the API on 127.0.0.1 port 8771
 
@@ -38,11 +39,15 @@ func setup(args []string) error {
 	case "help", "--help", "-h":
 		_, err := io.WriteString(os.Stdout, help)
 		return err
-	case "schema":
+	case "schema", "upgrade-sql":
 		if len(args) != 1 {
-			return errors.New("usage: zonectl schema")
+			return errors.New("SQL commands take no arguments")
 		}
-		_, err := io.WriteString(os.Stdout, store.Schema)
+		sql := store.Schema
+		if args[0] == "upgrade-sql" {
+			sql = store.SubnetUpgrade
+		}
+		_, err := io.WriteString(os.Stdout, sql)
 		return err
 	}
 	if len(args) != 3 {

@@ -35,6 +35,14 @@ The new directory is owner-only. Setup refuses to reuse it and grants no address
 
 Stop the management process with Ctrl-C. Restart with the same database and configuration. Keep those files to retain access and history. Removing the binary leaves the database, profile, roles and any independent serving engines untouched.
 
+### Upgrade the original preview database
+
+Fresh installations already have subnet isolation. For the original preview schema without `subnet_id`, stop management writers and preserve the previous binary and configuration. Take a full database backup and rehearse the upgrade on a separate restore first. Run `zonectl upgrade-sql` from the new binary, inspect the SQL and apply it once as the bootstrap administrator with `psql -X -v ON_ERROR_STOP=1 -d zonectl`. A missing or conflicting subnet binding stops the transaction. Retain the backup and investigate the original history before proceeding. Never assign an ID by guessing.
+
+The migration adds the Kea subnet ID to row-level security on observations, jobs and claims. Address and device uniqueness still applies across the routing domain. Start the new API and compare the scoped history and work with the pre-upgrade copy. Keep provider writes disabled until inventory and lease state are reconciled. A return to the original schema requires restoring the pre-upgrade database together with its matching binary and configuration. Keep any newer state separately for reconciliation.
+
+Run `./lab/db-test` for migration and refusal cases. On an existing read-only lab running the original schema, `./lab/upgrade` exercises backup, upgrade rehearsal, cutover and history comparison. After an upgrade or on a fresh lab, run `make tenant-test-bin && ./lab/tenants` before any managed device request. The lab-only test uses the Go HTTP handler and a shared pool limited to one database connection. It sends two tenants' identical device requests to separate scopes, checks each export and verifies that a change of subnet, site, view or routing domain cannot reveal earlier work.
+
 ## Replay a discrepancy
 
 After a successful `./lab/run`, use `./lab/client discrepancy` and then `./lab/browser leased`. The first runs ISC dhclient on the disposable client's ddi0 interface and observes BOUND and RENEW. The second uses a clean Chromium profile inside the server namespace to compare the Facilities plan, live lease and DNS answers. Use `./lab/observer` to stop and restore the local recursor, then `make clean-lab`. Run the import digest check before starting the client, since legitimate renewals change the lease store.

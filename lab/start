@@ -9,7 +9,8 @@ chown zonectl_runtime /run/zc
 echo "listen_addresses = ''" >>/etc/postgresql/15/main/postgresql.conf
 pg_ctlcluster 15 main start
 runuser -u postgres -- createdb zonectl
-runuser -u postgres -- psql -qX -v ON_ERROR_STOP=1 -d zonectl -f /lab/schema.sql -f /lab/isolation.sql
+zonectl schema | runuser -u postgres -- psql -qX -v ON_ERROR_STOP=1 -d zonectl
+runuser -u postgres -- psql -qX -v ON_ERROR_STOP=1 -d zonectl -f /lab/isolation.sql
 python3 - <<'PY'
 import os,json,secrets,hashlib
 s={"Tenant":"demo","Site":"bench","Domain":"office","View":"internal","Prefix":"192.0.2.0/24","Zone":"lab.test.","Reverse":"2.0.192.in-addr.arpa.","SubnetID":7}

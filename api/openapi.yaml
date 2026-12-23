@@ -97,6 +97,11 @@ paths:
         - {name: id, in: query, required: true, schema: {$ref: '#/components/schemas/ID'}}
       responses:
         '200': {$ref: '#/components/responses/History'}
+        '404':
+          description: No matching change in this scope
+          content:
+            application/json:
+              schema: {type: string}
         default: {$ref: '#/components/responses/Error'}
   /changes:
     get:

@@ -121,6 +121,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result, err = s.evidence(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			send(w, 404, "No matching change in this scope.")
+			return
+		}
 	case "GET /v1/export":
 		if u.Role != "operator" {
 			send(w, 403, "Network operator required.")
@@ -177,7 +181,7 @@ func run(args []string) error {
 		return errors.New("use zonectl help for available commands")
 	}
 	switch args[0] {
-	case "init", "schema", "help", "--help", "-h":
+	case "init", "schema", "upgrade-sql", "help", "--help", "-h":
 		return setup(args)
 	}
 	if args[0] == "serve" && len(args) == 2 {

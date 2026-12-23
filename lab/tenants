@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+docker cp build/tenants.test "$server:/usr/local/bin/tenants.test"
+docker exec -u zonectl_runtime -e ZONECTL_ISOLATED=yes "$server" tenants.test -test.v -test.run '^TestOverlappingSites$' -test.timeout 120s

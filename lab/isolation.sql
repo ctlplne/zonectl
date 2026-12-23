@@ -5,6 +5,7 @@ DO $$
 DECLARE s text;
 BEGIN
  PERFORM set_config('zonectl.scope','lab',true);
+ PERFORM set_config('zonectl.subnet_id','7',true);
  FOREACH s IN ARRAY ARRAY['red','blue'] LOOP
   PERFORM set_config('zonectl.tenant',s,true);
   INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body)
@@ -29,6 +30,14 @@ BEGIN
   RAISE EXCEPTION 'mutation accepted';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
+ PERFORM set_config('zonectl.subnet_id','8',true);
+ IF EXISTS(SELECT FROM zonectl.events) OR EXISTS(SELECT FROM zonectl.claims) OR EXISTS(SELECT FROM zonectl.work) THEN RAISE EXCEPTION 'subnet leak'; END IF;
+ BEGIN
+  INSERT INTO zonectl.work VALUES('blue','lab','fake','r','proposed','{}',7);
+  RAISE EXCEPTION 'cross-subnet insert accepted';
+ EXCEPTION WHEN insufficient_privilege THEN NULL;
+ END;
+ PERFORM set_config('zonectl.subnet_id','7',true);
  PERFORM set_config('zonectl.scope','other',true);
  IF EXISTS(SELECT FROM zonectl.events) OR EXISTS(SELECT FROM zonectl.claims) OR EXISTS(SELECT FROM zonectl.work) THEN RAISE EXCEPTION 'scope leak'; END IF;
 END $$;
