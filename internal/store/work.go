@@ -23,6 +23,23 @@ func (t *Tx) List() ([]Work, error) {
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[Work])
 }
+
+// RequireClaim checks the protection row in the same scope and locked
+// transaction as the workflow change. A work item alone cannot prove ownership.
+func (t *Tx) RequireClaim(p ddi.Plan) error {
+	a := p.Claim
+	var ok bool
+	err := t.QueryRow(t.ctx, `SELECT count(*)=1 AND bool_and(domain=$2 AND address=$3 AND name=$4 AND device=$5)
+	 FROM zonectl.claims WHERE change_id=$1`, p.ID, p.Scope.Domain, a.Address, a.Name, a.Device).Scan(&ok)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("missing or inconsistent address protection")
+	}
+	return nil
+}
+
 func (t *Tx) Claims(except string) ([]ddi.Assignment, error) {
 	rows, e := t.Query(t.ctx, "SELECT host(address),name,device,'' FROM zonectl.claims WHERE change_id<>$1", except)
 	if e != nil {

@@ -7,7 +7,8 @@ case "${1:-}" in
  discrepancy) mac=02:00:00:00:00:45; address=192.0.2.46; name=plotter.lab.test ;;
  printer) mac=02:00:00:00:00:07; address=192.0.2.50; name=printer-07.lab.test ;;
  reuse) mac=02:00:00:00:00:08; address=192.0.2.50; name=printer-08.lab.test ;;
- *) echo 'use discrepancy, printer or reuse'; exit 1 ;;
+ pinned) mac=02:00:00:00:00:08; address=192.0.2.51; name=printer-08.lab.test ;;
+ *) echo 'use discrepancy, printer, pinned or reuse'; exit 1 ;;
 esac
 docker cp lab/lease-hook "$client:/run/lease-hook"
 docker exec "$client" sh -ec '

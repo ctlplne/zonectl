@@ -62,8 +62,7 @@ func Progress(p Plan, s Snapshot, delegated Range, other []Assignment, now time.
 	if s.Network.Leases == nil {
 		return 0, changed
 	}
-	before, e := Propose(base, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now)
-	if e != nil || Fingerprint(before) != Fingerprint(p) {
+	if p.Revalidate(base, delegated, other, now) != nil {
 		return 0, changed
 	}
 	switch {

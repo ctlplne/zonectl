@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -98,6 +99,29 @@ func TestOverlappingSites(t *testing.T) {
 		}
 		jobs = append(jobs, w)
 	}
+	rollback := errors.New("undo isolated claim fixture")
+	err := b.s.DB.Do(ctx, true, func(tx *store.Tx) error {
+		plan := jobs[1].Plan
+		if err := tx.RequireClaim(plan); err != nil {
+			return err
+		}
+		different := plan
+		different.Claim.Address = "192.0.2.51"
+		if tx.RequireClaim(different) == nil {
+			return errors.New("accepted a claim for another address")
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM zonectl.claims WHERE change_id=$1", id); err != nil {
+			return err
+		}
+		if tx.RequireClaim(plan) == nil {
+			return errors.New("accepted a work item without allocation protection")
+		}
+		return rollback
+	})
+	if err != rollback {
+		t.Fatal(err)
+	}
+	t.Log("PASS missing and mismatched claim protection rejected inside a rolled-back transaction")
 	approval := func(rev string) string {
 		body, _ := json.Marshal(Submission{ID: id, Revision: rev})
 		return string(body)

@@ -59,6 +59,8 @@ In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixtur
 
 The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. These operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
 
+Each proposal holds its chosen address. Approval and retries recheck that exact address and the original prerequisites. A free lower address is available to future requests. If the claim is missing or disagrees with the plan, reconcile it before attempting the change.
+
 ## Managed failure rehearsal
 
 Read [the lab trust boundaries](lab/BOUNDARIES.md). On a clean build use the following separate runs. Both runs start with an empty database and generate fresh lab identities.
@@ -73,6 +75,8 @@ make clean-lab
 ./lab/execute conflict
 make clean-lab
 ```
+
+For a second-client test, insert `./lab/retire interrupt` followed by `./lab/pinned` after the first `./lab/attest` and before cleanup. This requests .51 while .50 is still on hold. The lab powers off the first client, waits for safe release, then approves and applies the waiting request. Check the new client's acquisition and renewal at .51.
 
 The first run kills the local API process while its single-site worker is awaiting an accepted A response. Restart re-reads the live record. A separate PTR failure leaves an incomplete job. The script replays the approved revision and checks the on-disk reservation and exact write counts. The second run inserts a foreign PTR after the failure and requires a safe stop. The client uses no host resolver.
 

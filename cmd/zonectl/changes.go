@@ -21,17 +21,16 @@ type Submission struct {
 
 var validID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,80}$`)
 
-func (s *Server) plan(ctx context.Context, t *store.Tx, id string, request ddi.Request, actor string) (ddi.Plan, error) {
+func (s *Server) planInputs(ctx context.Context, t *store.Tx, except string) (ddi.Snapshot, []ddi.Assignment, error) {
 	var prior ddi.Snapshot
 	if err := t.Latest("refresh", &prior); err != nil {
-		return ddi.Plan{}, errors.New("import a plan before requesting an address")
+		return ddi.Snapshot{}, nil, errors.New("import a plan before requesting an address")
 	}
-	existing, err := t.Claims(id)
+	existing, err := t.Claims(except)
 	if err != nil {
-		return ddi.Plan{}, errors.New("cannot read protected claims")
+		return ddi.Snapshot{}, nil, errors.New("cannot read protected claims")
 	}
-	snap := s.Provider.Collect(ctx, prior.Plan)
-	return ddi.Propose(snap, s.Delegated, existing, request, actor, id, time.Now())
+	return s.Provider.Collect(ctx, prior.Plan), existing, nil
 }
 func original(p ddi.Plan) ddi.Request {
 	return ddi.Request{Name: p.Claim.Name, Device: p.Claim.Device, Owner: p.Claim.Owner, Reason: p.Reason, RetireOn: p.RetireOn}
@@ -54,7 +53,12 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	err := s.DB.Do(ctx, true, func(t *store.Tx) error {
 		current, e := t.Work(body.ID)
 		if errors.Is(e, pgx.ErrNoRows) && !approve {
-			plan, e := s.plan(ctx, t, body.ID, body.Request, u.ID)
+			snap, claims, e := s.planInputs(ctx, t, "")
+			if e != nil {
+				problem = e.Error()
+				return nil
+			}
+			plan, e := ddi.Propose(snap, s.Delegated, claims, body.Request, u.ID, body.ID, time.Now())
 			if e != nil {
 				problem = e.Error()
 				return nil
@@ -83,6 +87,9 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			problem = "Requires a second user and the exact plan revision."
 			return nil
 		}
+		if err := t.RequireClaim(current.Plan); err != nil {
+			return err
+		}
 		if current.State == "approved" {
 			return nil
 		}
@@ -90,8 +97,8 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			problem = "Plan is no longer pending approval."
 			return nil
 		}
-		fresh, e := s.plan(ctx, t, body.ID, original(current.Plan), current.Plan.Requester)
-		if e != nil || ddi.Fingerprint(fresh) != current.Revision {
+		snap, other, e := s.planInputs(ctx, t, body.ID)
+		if e != nil || current.Plan.Revalidate(snap, s.Delegated, other, time.Now()) != nil {
 			problem = "Prerequisites changed or became unavailable. Reconcile before approving."
 			return nil
 		}

@@ -51,21 +51,20 @@ func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Reque
 			if job.Revision != body.Revision || ddi.Fingerprint(job.Plan) != body.Revision {
 				return errors.New("revision changed")
 			}
+			if err := t.RequireClaim(job.Plan); err != nil {
+				return err
+			}
 			if job.State == "awaiting-observation" || job.State == "verified" {
 				return nil
 			}
 			if job.State == "proposed" {
 				return errors.New("not approved")
 			}
-			var last ddi.Snapshot
-			if err = t.Latest("refresh", &last); err != nil {
-				return err
-			}
-			other, err := t.Claims(job.Plan.ID)
+			var other []ddi.Assignment
+			snap, other, err = s.planInputs(ctx, t, job.Plan.ID)
 			if err != nil {
 				return err
 			}
-			snap = s.Provider.Collect(ctx, last.Plan)
 			n, err := ddi.Progress(job.Plan, snap, s.Delegated, other, time.Now())
 			if err != nil {
 				issue = err.Error()

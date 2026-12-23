@@ -1,0 +1,40 @@
+#!/bin/sh
+# Run after lab/retire with printer-07 still on hold. A waiting request for
+# a different client must keep its address when a lower address becomes free.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+if [ "${1:-}" != retry ];then
+ docker exec -i zonectl-ddi-service sh -es <<'INNER'
+ export ZONECTL_TOKEN_FILE=/run/zc/developer
+ jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+ zonectl request /run/next >/run/waiting
+ jq -e '.State=="proposed" and .Plan.Claim.Address=="192.0.2.51"' /run/waiting
+ jq '{ID:.Plan.ID,Revision}' /run/waiting >/run/pinned
+INNER
+ ./lab/poweroff
+ docker exec -i zonectl-ddi-service sh -es <<'INNER'
+ export ZONECTL_TOKEN_FILE=/run/zc/netops
+ for i in $(seq 1 30);do
+  zonectl release /run/removal >/run/checkhold
+  if jq -e '.State=="retired"' /run/checkhold >/dev/null;then break;fi
+  sleep 2
+ done
+ jq -e '.State=="retired" and .Hold.HoldUntil<=now' /run/checkhold
+INNER
+fi
+docker exec -i zonectl-ddi-service sh -es <<'INNER'
+ export ZONECTL_TOKEN_FILE=/run/zc/netops
+ ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/pinned >/run/approved || { cat /run/approved; exit 1; }
+ jq -e '.State=="approved" and .Plan.Claim.Address=="192.0.2.51"' /run/approved
+ zonectl apply /run/pinned >/run/applied || { cat /run/applied; exit 1; }
+ jq -e '.State=="awaiting-observation" and .Plan.Claim.Address=="192.0.2.51"' /run/applied
+ zonectl apply /run/pinned | cmp /run/applied -
+ test "$(dig +short @192.0.2.10 -p 5300 printer-08.lab.test A)" = 192.0.2.51
+ test "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.51)" = printer-08.lab.test.
+ jq -e '.Dhcp4.subnet4[0].reservations|any(.[]; .["ip-address"]=="192.0.2.51" and .["hw-address"]=="02:00:00:00:00:08")' /run/kea/kea.conf
+ echo 'PASS approved and applied the protected address after a lower claim cleared'
+INNER
+docker exec zonectl-ddi-service cp /run/pinned /run/approve
+./lab/client pinned
+./lab/attest

@@ -40,3 +40,33 @@ func TestPropose(t *testing.T) {
 		t.Fatal("accepted stale inventory")
 	}
 }
+
+func TestHeldAddressSurvivesUnrelatedRelease(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	s := Snapshot{Scope: scope, Plan: []Assignment{{Address: "192.0.2.45", Device: "other"}},
+		Network: DHCP{Prefix: scope.Prefix, Pools: []string{"192.0.2.100 - 192.0.2.149"}, Leases: []Lease{{Address: "192.0.2.50", Device: "other"}}},
+		Records: []Record{{Type: "SOA", Name: scope.Zone, Zone: scope.Zone, Values: []string{"serial"}}, {Type: "SOA", Name: scope.Reverse, Zone: scope.Reverse, Values: []string{"serial"}}}}
+	for _, src := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
+		s.Sources = append(s.Sources, Source{src, "lab/internal", now, now.Add(time.Minute), ""})
+	}
+	area := Range{"192.0.2.50", "192.0.2.59"}
+	req := Request{"printer-08.lab.test", "02:00:00:00:00:08", "facilities", "print", "2030-01-01"}
+	p, err := Propose(s, area, []Assignment{{Address: "192.0.2.51", Device: "waiting"}}, req, "dev", "request-2", now)
+	if err != nil || p.Claim.Address != "192.0.2.52" {
+		t.Fatal(p, err)
+	}
+	s.Network.Leases = []Lease{}
+	if n, err := Progress(p, s, area, nil, now); n != 0 || err != nil {
+		t.Errorf("lower addresses cleared: progress %d: %v", n, err)
+	}
+	if _, err = Progress(p, s, Range{area.First, "192.0.2.51"}, nil, now); err == nil {
+		t.Error("accepted a claim outside the grant")
+	}
+	if _, err = Progress(p, s, area, []Assignment{{Address: p.Claim.Address, Device: "other"}}, now); err == nil {
+		t.Error("accepted a competing claim")
+	}
+	s.Network.Leases = []Lease{{Address: p.Claim.Address, Device: "other"}}
+	if _, err = Progress(p, s, area, nil, now); err == nil {
+		t.Error("accepted a lease on the held address")
+	}
+}

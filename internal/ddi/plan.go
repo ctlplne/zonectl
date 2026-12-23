@@ -55,6 +55,21 @@ func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error
 
 // Propose requires a separately delegated range. Missing data is never an allocation policy.
 func Propose(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time) (Plan, error) {
+	return buildPlan(s, delegated, existing, req, actor, id, now, "")
+}
+
+// Revalidate keeps the address assigned at proposal time. A newly available
+// lower address must never redirect an approved change or strand its work.
+func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now time.Time) error {
+	a := p.Claim
+	fresh, err := buildPlan(s, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now, a.Address)
+	if err != nil || Fingerprint(fresh) != Fingerprint(p) {
+		return errors.New("the held claim or its prerequisites changed")
+	}
+	return nil
+}
+
+func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string) (Plan, error) {
 	var plan Plan
 	if err := s.Scope.Validate(); err != nil {
 		return plan, err
@@ -72,6 +87,13 @@ func Propose(s Snapshot, delegated Range, existing []Assignment, req Request, ac
 	lo, hi, err := delegated.Addresses(s.Scope, s.Network.Pools)
 	if err != nil {
 		return plan, err
+	}
+	if held != "" {
+		ip, err := netip.ParseAddr(held)
+		if err != nil || ip.Less(lo) || hi.Less(ip) {
+			return plan, errors.New("held address is outside the reservation range")
+		}
+		lo, hi = ip, ip
 	}
 	used := map[string]bool{}
 	collision := errors.New("device identifier or name already in use")

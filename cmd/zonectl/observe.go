@@ -29,8 +29,11 @@ func (s *Server) observe(ctx context.Context, w http.ResponseWriter, r *http.Req
 	err := s.DB.Do(ctx, true, func(t *store.Tx) error {
 		var e error
 		job, e = t.Work(report.ID)
-		if e != nil || job.Revision != report.Revision {
+		if e != nil || job.Revision != report.Revision || ddi.Fingerprint(job.Plan) != job.Revision {
 			return errors.New("unknown revision")
+		}
+		if e = t.RequireClaim(job.Plan); e != nil {
+			return e
 		}
 		if job.State == "verified" {
 			return nil

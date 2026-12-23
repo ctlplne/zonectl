@@ -54,6 +54,9 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				return ddi.ErrDrift
 			}
 			p := job.Plan
+			if err := t.RequireClaim(p); err != nil {
+				return err
+			}
 			snap = s.Provider.Collect(ctx, []ddi.Assignment{p.Claim})
 			now := time.Now()
 			switch action {
