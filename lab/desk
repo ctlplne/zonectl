@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
@@ -98,8 +99,16 @@ def read(proc):
     return reply.get('file')
 
 def session(site, browser, folder):
-    for path in ('web/node_modules/playwright-core','lab/plan.csv','lab/desk.cjs'):
-        docker('cp', path, browser+':/tmp/'+Path(path).name)
+    # The unprivileged browser cannot read private files owned by a different
+    # uid. Extract its tools as the guest user, without restoring host owners.
+    with subprocess.Popen(['docker','exec','-i',browser,'tar','--no-same-owner','-xf','-','-C','/tmp'],
+                          stdin=subprocess.PIPE) as proc:
+        with tarfile.open(fileobj=proc.stdin, mode='w|') as archive:
+            for path in ('web/node_modules/playwright-core','lab/plan.csv','lab/desk.cjs'):
+                archive.add(path, arcname=Path(path).name)
+        proc.stdin.close()
+        if proc.wait():
+            raise SystemExit('Failed to prepare guest browser files.')
     for role in ('netops','developer','reviewer','client'):
         transfer(site, browser, '/run/zc/'+role, role)
     with subprocess.Popen(['docker','exec','-i',browser,'node','/tmp/desk.cjs'],

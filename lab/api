@@ -1,4 +1,6 @@
 #!/bin/sh
 set -eu
+# A private host umask can make the copied program executable by root alone.
+chmod 755 /usr/local/bin/zonectl
 runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable' zonectl serve /run/zc/config >/run/api.log 2>&1 &
 echo $! >/run/api.pid
