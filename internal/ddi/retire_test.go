@@ -52,6 +52,11 @@ func TestHoldFailsClosed(t *testing.T) {
 	if _, ready = p.UpdateHold(h, s, time.Unix(1035, 0)); !ready {
 		t.Fatal("valid release blocked")
 	}
+	s.Network.DDNS = true
+	if _, ready = p.UpdateHold(h, s, time.Unix(1035, 0)); ready {
+		t.Fatal("released during dynamic DNS ownership change")
+	}
+	s.Network.DDNS = false
 	first := s.Answers[0]
 	s.Answers[0] = s.Answers[2]
 	if _, ready = p.UpdateHold(h, s, time.Unix(1036, 0)); ready {

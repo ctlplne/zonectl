@@ -16,6 +16,18 @@ async function main() {
   await page.locator('#csv').setInputFiles('/tmp/plan.csv')
   await page.getByRole('button',{name:'Preview'}).click()
   await page.getByText('Preview only.',{exact:false}).waitFor()
+  if(process.argv[2]==='ddns-cache'){
+   const table=await page.locator('#assignments').innerText()
+   assert.match(table,/station-77[.]lab[.]test/)
+   assert.match(table,/NXDOMAIN · Negative TTL/)
+   assert.match(table,/192[.]0[.]2[.]1[0-4][0-9] · TTL [1-9]/)
+   const deadlines=page.locator('#findings tbody tr').filter({hasText:'Repeat both lookups after'})
+   assert.equal(await deadlines.count(),2)
+   assert.match((await deadlines.allTextContents()).join(' '),/A differs from the authority.*PTR differs from the authority/s)
+   assert.deepEqual(errors,[])
+   console.log('PASS Chromium',browser.version(),'shows cache deadlines for A and PTR after D2 removal')
+   return
+  }
   assert.match(await page.locator('#assignments').innerText(),/plotter.lab.test/)
   if(process.argv[2]==='offline'){
    assert.equal(await page.locator('#sources .bad').count(),4)
@@ -42,6 +54,23 @@ async function main() {
   const history=JSON.parse(readFileSync(file,'utf8'))
   assert.equal(history.at(-1).Kind,'refresh')
   assert.equal(history.at(-1).Body.Plan[0].Address,'192.0.2.45')
+  if(process.argv[2]==='ddns'){
+   await page.getByRole('heading',{name:'Who updates DNS?'}).waitFor()
+   assert.match(await page.locator('#dynamic-status').innerText(),/Static device changes are blocked/)
+   assert.match(await page.locator('#findings').innerText(),/Kea DDNS/)
+   for(const role of ['developer','reviewer','client']){
+    await page.goto('http://127.0.0.1:8771/')
+    await page.getByLabel('Access token').fill(readFileSync('/tmp/'+role,'utf8').trim())
+    await page.getByRole('button',{name:'Connect',exact:true}).click()
+    await page.locator('#message').filter({hasText:'findings at last check'}).waitFor()
+    await page.locator('#proposals > details > summary').filter({hasText:'proposed'}).click()
+    assert.equal(await page.locator('#request-panel').isVisible(),false)
+    assert.equal(await page.locator('#observer').isVisible(),false)
+    assert.equal(await page.locator('#proposals button').count(),0)
+    assert.equal(await page.locator('#proposals tbody tr').count(),4)
+   }
+   console.log('PASS dynamic ownership warning, visible history and no competing role controls')
+  }
   if(process.argv[2]==='decline'){
    const issue=page.locator('#findings tbody tr').filter({hasText:'Client declined this address'})
    assert.equal(await issue.count(),1)

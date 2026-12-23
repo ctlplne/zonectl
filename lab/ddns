@@ -1,0 +1,127 @@
+#!/bin/sh
+# Use only the two-guest disposable lab. No host sockets or forwarding.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+p=zonectl-ddi-service
+c=zonectl-ddi-device
+test "$(docker inspect --format '{{.Config.Image}}' "$p")" = zonectl-lab:ddns-2.2.0-6
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' zonectl-ddi-v1)" = pair
+docker exec "$p" sh /lab/start-ddns
+# Remove only the guest updater. Acquisition must still work and absent
+# publication must remain visible until a renewal after D2 recovery.
+resume(){
+ docker exec "$p" sh -ec '
+  test -z "$(ss -Hlun "sport = :53001")"
+  kea-dhcp-ddns -c /run/kea/d2.json >>/run/d2.log 2>&1 &
+  echo $! >/run/d2.pid
+  for n in $(seq 1 15);do
+   if ss -Hlun "sport = :53001"|grep -Fq 127.0.0.1:53001;then date +%s >/run/d2-back;exit 0;fi
+   sleep 1
+  done
+  exit 1
+ '
+}
+docker exec "$p" sh -ec '
+ pid=$(cat /run/d2.pid)
+ test "$(cat /proc/$pid/comm)" = kea-dhcp-ddns
+ ss -Hlun "sport = :53001"|grep -Fq 127.0.0.1:53001
+ kill -TERM "$pid"
+ for n in $(seq 1 15);do
+  if [ -z "$(ss -Hlun "sport = :53001")" ];then date +%s;exit 0;fi
+  sleep 1
+ done
+ exit 1
+'
+trap resume EXIT
+docker cp lab/lease-hook "$c:/run/lease-hook"
+docker exec "$c" sh -ec '
+ test ! -e /run/client.pid
+ test -z "$(ip -4 -o addr show dev ddi0)"
+ ip link set ddi0 down
+ ip link set ddi0 address 02:00:00:00:00:77
+ ip link set ddi0 up
+ : >/run/observations
+ : >/run/client.leases
+ echo "send host-name \"station-77\";" >/run/station.conf
+'
+docker exec -d "$c" sh -ec 'echo $$ >/run/client.pid;exec dhclient -4 -d -v -pf /run/dhcp.pid -cf /run/station.conf -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/ddns-client.log 2>&1'
+docker exec -i "$c" sh -es <<'INNER'
+for n in $(seq 1 42);do
+ if grep -q '^RENEW ' /run/observations;then break;fi
+ sleep 1
+done
+cat /run/observations
+ip=$(awk '/^BOUND /{print $2;exit}' /run/observations)
+echo "$ip"|grep -Eq '^192[.]0[.]2[.]1[0-4][0-9]$'
+grep -Fq "RENEW $ip 192.0.2.10 lab.test 30 " /run/observations
+ip -4 addr show dev ddi0|grep -F "$ip/24"
+for port in 5300 53;do
+ dig +tries=1 +time=2 @192.0.2.10 -p "$port" station-77.lab.test A | grep -q "status: NXDOMAIN"
+ dig +tries=1 +time=2 @192.0.2.10 -p "$port" -x "$ip" | grep -q "status: NXDOMAIN"
+done
+INNER
+ip=$(docker exec "$c" awk '/^BOUND /{print $2;exit}' /run/observations)
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es -- "$ip" <<'INNER'
+printf 'address,name,device,owner\n%s,station-77.lab.test,02:00:00:00:00:77,Facilities\n' "$1" >/run/absent.csv
+zonectl preview /run/absent.csv >/run/absent
+jq -e '.Snapshot.Network.DDNS and any(.Snapshot.Network.Leases[];.Device=="02:00:00:00:00:77" and .End>now and .State==0)
+ and (.Snapshot.Answers|length)==4 and all(.Snapshot.Answers[];.Status=="NXDOMAIN" and .Source.Problem=="")
+ and any(.Findings[];.Problem=="No A observed") and any(.Findings[];.Problem=="No PTR observed")' /run/absent
+INNER
+echo "PASS real bind and renewal while D2 is down, reported missing forward and reverse data"
+trap - EXIT
+resume
+back=$(docker exec "$p" cat /run/d2-back)
+echo "D2 recovered at $back"
+docker exec -i "$c" sh -es -- "$ip" "$back" <<'INNER'
+ip=$1
+for n in $(seq 1 35);do
+ if awk -v after="$2" '$1=="RENEW" && $6>after {ok=1} END{exit !ok}' /run/observations;then break;fi
+ sleep 1
+done
+awk -v after="$2" '$1=="RENEW" && $6>after {print;ok=1} END{exit !ok}' /run/observations
+for port in 5300 53;do
+ for n in $(seq 1 18);do
+  if [ "$(dig +time=1 +tries=1 +short @192.0.2.10 -p "$port" station-77.lab.test A)" = "$ip" ] &&
+   [ "$(dig +time=1 +tries=1 +short @192.0.2.10 -p "$port" -x "$ip")" = station-77.lab.test. ];then break;fi
+  sleep 1
+ done
+ test "$(dig +time=1 +tries=1 +short @192.0.2.10 -p "$port" station-77.lab.test A)" = "$ip"
+ test "$(dig +time=1 +tries=1 +short @192.0.2.10 -p "$port" -x "$ip")" = station-77.lab.test.
+ echo "PASS bound and renewed client observes both automatic updates at port $port"
+done
+test -n "$(dig +short +time=2 +tries=1 @192.0.2.10 -p 5300 station-77.lab.test DHCID)"
+INNER
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es <<'INNER'
+zonectl refresh /lab/plan.csv >/run/dynamic-observed
+zonectl export >/run/dynamic-out
+jq -e '.Inventory.Network.DDNS and any(.Exceptions[];contains("dynamic DNS"))' /run/dynamic-out
+jq -e '
+ .Snapshot as $s |
+ [$s.Network.Leases[]|select(.Device=="02:00:00:00:00:77" and .End>now and .State==0)] as $match |
+ ($match|length)==1 and
+ any($s.Records[];.Name=="station-77.lab.test." and .Type=="A" and .Values==[$match[0].Address]) and
+ any($s.Records[];.Type=="PTR" and .Values==["station-77.lab.test."]) and
+ any($s.Records[];.Name=="station-77.lab.test." and .Type=="DHCID" and (.ManagedType|not)) and
+ any($s.Records[];.Name=="owner.lab.test." and .Type=="TXT")' /run/dynamic-observed
+INNER
+./lab/browser ddns
+./lab/poweroff
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es <<'INNER'
+ip=$(jq -er '.Snapshot.Network.Leases[]|select(.Device=="02:00:00:00:00:77")|.Address' /run/dynamic-observed)
+echo "$ip" | grep -Eq '^192[.]0[.]2[.]1[0-4][0-9]$'
+printf 'address,name,device,owner\n%s,station-77.lab.test,02:00:00:00:00:77,Facilities\n' "$ip" >/run/expired.csv
+for n in $(seq 1 75);do
+ if dig +time=1 +tries=1 @192.0.2.10 -p 5300 station-77.lab.test A | grep -q 'status: NXDOMAIN' &&
+    dig +time=1 +tries=1 @192.0.2.10 -p 5300 -x "$ip" | grep -q 'status: NXDOMAIN';then break;fi
+ sleep 1
+done
+zonectl preview /run/expired.csv >/run/cache-advice
+jq -e '[.Findings[]|select(.Action|contains("Repeat both lookups after"))]|length==2' /run/cache-advice
+INNER
+docker exec "$p" cat /run/dynamic-out | ruby api/response.rb export
+docker exec "$p" cat /run/cache-advice | ruby api/response.rb inventory
+./lab/ddns-cache
+./lab/browser ddns-cache
+./lab/ddns-expiry

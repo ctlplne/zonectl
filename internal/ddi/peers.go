@@ -58,7 +58,7 @@ func (s Snapshot) PeerProblem(now time.Time) string {
 			return "The Kea pair is outside normal hot standby."
 		}
 	}
-	if a.Prefix != s.Scope.Prefix || a.Prefix != b.Prefix || a.Lifetime != b.Lifetime || a.Renew != b.Renew || a.Rebind != b.Rebind || !slices.Equal(a.Pools, b.Pools) || !slices.Equal(a.Relays, b.Relays) || !slices.Equal(a.Reservations, b.Reservations) || !slices.Equal(a.ReservationDigests, b.ReservationDigests) || Fingerprint(a.Classes) != Fingerprint(b.Classes) || Fingerprint(a.Options) != Fingerprint(b.Options) {
+	if a.DDNS != b.DDNS || a.Prefix != s.Scope.Prefix || a.Prefix != b.Prefix || a.Lifetime != b.Lifetime || a.Renew != b.Renew || a.Rebind != b.Rebind || !slices.Equal(a.Pools, b.Pools) || !slices.Equal(a.Relays, b.Relays) || !slices.Equal(a.Reservations, b.Reservations) || !slices.Equal(a.ReservationDigests, b.ReservationDigests) || Fingerprint(a.Classes) != Fingerprint(b.Classes) || Fingerprint(a.Options) != Fingerprint(b.Options) {
 		return "The supported subnet settings or reservations differ between Kea peers."
 	}
 	if !compareLeases(a.Leases, b.Leases) {

@@ -46,6 +46,7 @@ type ClientClass struct {
 	Options map[string]string
 }
 type DHCP struct {
+	DDNS                         bool          `json:",omitempty"`
 	HA                           *KeaStatus    `json:",omitempty"`
 	Relays                       []string      `json:",omitempty"`
 	Classes                      []ClientClass `json:",omitempty"`
@@ -185,6 +186,9 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 			add(Assignment{Name: r.Name}, "PowerDNS", r.Type+" is outside adapter coverage", "Retain this record at the provider.")
 		}
 	}
+	if s.Network.DDNS {
+		add(Assignment{}, "Kea DDNS", "Kea has dynamic DNS enabled. Static device changes are blocked.", "Check the lease, forward record, reverse record and update service. Establish one writer before changing DNS.")
+	}
 	if len(s.Network.Relays) > 0 || len(s.Network.Classes) > 0 {
 		add(Assignment{}, "Kea subnet", "Relay or client class policy is read-only.", "Confirm the relay path and actual options on a client before changing Kea.")
 	}
@@ -221,6 +225,8 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 				}
 				if !ans.Source.Fresh(now) {
 					add(a, ans.Server, "Answer unavailable or expired", "Repeat the lookup from "+ans.Source.Location+".")
+				} else if problem, action := s.cacheAdvice(ans, now); problem != "" {
+					add(a, ans.Server, problem, action)
 				} else if ans.Status != "NOERROR" || len(ans.Values) != 1 || ans.Values[0] != pair.want {
 					add(a, ans.Server, pair.typ+" "+ans.Status+" "+strings.Join(ans.Values, ", "), "Check publication and cache lifetime for "+pair.want+".")
 				}

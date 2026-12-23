@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run during the resolver cache window after D2 removed the authority records.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+test "$(docker inspect --format '{{.Config.Image}}' "$server")" = zonectl-lab:ddns-2.2.0-6
+ip=$(docker exec "$server" jq -er '.Snapshot.Network.Leases[]|select(.Device=="02:00:00:00:00:77")|.Address' /run/dynamic-observed)
+docker cp build/tenants.test "$server:/usr/local/bin/cache.test"
+docker exec "$server" chmod 755 /usr/local/bin/cache.test
+docker exec -u zonectl_runtime -e ZONECTL_ISOLATED=yes -e STATION_IP="$ip" "$server" cache.test -test.v -test.run '^TestLeaseCache$' -test.timeout 45s

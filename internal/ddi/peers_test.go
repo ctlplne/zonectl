@@ -22,6 +22,7 @@ func TestPeerProtection(t *testing.T) {
 		t.Fatal(problem)
 	}
 	for name, change := range map[string]func(*KeaPeer){
+		"update owner": func(p *KeaPeer) { p.Network.DDNS = true },
 		"observer":     func(p *KeaPeer) { p.Source.Problem = "offline" },
 		"stale":        func(p *KeaPeer) { p.Source.Expires = now },
 		"same role":    func(p *KeaPeer) { p.Network.HA.Role = "primary" },

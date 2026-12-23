@@ -84,6 +84,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if len(s.Plan) == 0 || !s.Complete(now) {
 		return plan, missing
 	}
+	if s.Network.DDNS {
+		return plan, errors.New("Kea has dynamic DNS enabled. Reconcile DNS ownership before requesting a static device")
+	}
 	if s.Network.HA != nil || s.Peer != nil {
 		return plan, errors.New("redundant DHCP is read-only")
 	}

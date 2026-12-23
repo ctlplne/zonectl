@@ -7,7 +7,7 @@ type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer
 type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
 type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean}
-type KeaNetwork={HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[]}
+type KeaNetwork={DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[]}
 type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
@@ -54,6 +54,11 @@ function render(){
   if(!fresh(x))node.className='bad'
   return node
  }))
+ el('dynamic').hidden=!s.Network.DDNS
+ if(s.Network.DDNS){
+  const active=s.Sources.some(x=>x.System==='Kea subnet'&&fresh(x))
+  el('dynamic-status').textContent=active?'Kea has dynamic DNS enabled. Static device changes are blocked.':'The last check found dynamic DNS enabled. Refresh the subnet before acting.'
+ }
  const pair=s.Peer
  el('kea-pair').hidden=!pair&&!s.Network.HA
  if(pair||s.Network.HA){
@@ -91,8 +96,19 @@ function render(){
  const plan=(s.Plan??[]).filter(a=>Object.values(a).join(' ').toLowerCase().includes(query))
  table('assignments',['CSV assignment','Owner and device','Kea lease','Forward lookup','Reverse lookup'],plan.map(a=>{
   const leases=(s.Network.Leases??[]).filter(l=>l.Device===a.Device||l.Address===a.Address)
-  const answers=(typ:string)=>[...(s.Answers??[]),...(secondary?.Answers??[])].filter(r=>r.Type===typ&&r.Name===(typ==='A'?a.Name:a.Address.split('.').reverse().join('.')+'.in-addr.arpa.')).map(r=>r.Server+'\n'+(fresh(r.Source)?'':'Unconfirmed · ')+(r.Values?.join(', ')||r.Status||'Unavailable')).join('\n')
-  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+(l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired')).join('\n')||'No lease observed',answers('A'),answers('PTR')]
+  const answers=(typ:string)=>{
+   const name=typ==='A'?a.Name:a.Address.split('.').reverse().join('.')+'.in-addr.arpa.'
+   return [...(s.Answers??[]),...(secondary?.Answers??[])]
+    .filter(r=>r.Type===typ&&r.Name===name)
+    .map(r=>{
+     const value=r.Values?.join(', ')||r.Status||'Unavailable'
+     if(!fresh(r.Source))return r.Server+'\nUnconfirmed · '+value
+     const ttl=r.NegativeTTL===undefined?'TTL '+r.TTL:'Negative TTL '+r.NegativeTTL
+     return r.Server+'\n'+value+' · '+ttl+'s at lookup'
+    }).join('\n')
+  }
+  const leaseState=(l:Lease)=>l.State===1?'Declined':l.State===2?'Reclaimed':l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired'
+  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+leaseState(l)).join('\n')||'No lease observed',answers('A'),answers('PTR')]
  }))
  table('findings',['Name or IP','Source','Observation','Next action'],issues.map(x=>[x.Name||x.Address,x.Source,x.Problem,x.Action]))
 }
@@ -181,8 +197,11 @@ async function changes(){
  const user=await api('identity')
  el('import').hidden=user.Role!=='operator'
  el('export').hidden=user.Role!=='operator'
- el('observer').hidden=user.Role!=='observer'
- el('request-panel').hidden=user.Role!=='requester'
+ const network=current?.Snapshot.Network
+ const readOnly=network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Relays?.length||network?.Classes?.length
+ const actionRole=readOnly?undefined:user.Role
+ el('observer').hidden=actionRole!=='observer'
+ el('request-panel').hidden=actionRole!=='requester'
  el('views').hidden=!user.Views
  views=user.Views?await api('views'):[]
  if(user.Views)drawViews()
@@ -238,7 +257,7 @@ async function changes(){
    }
    panel.append(button)
   }
-  if(user.Role==='requester'&&user.ID===p.Requester&&state==='verified'){
+  if(actionRole==='requester'&&user.ID===p.Requester&&state==='verified'){
    const reason=document.createElement('input')
    reason.required=true
    const label=document.createElement('label')
@@ -247,8 +266,8 @@ async function changes(){
    panel.append(label)
    action('Request retirement','retire',reason)
   }
-  if(user.Role==='approver'&&state==='retire-proposed')action('Approve retirement','review')
-  if(user.Role==='operator'&&['retire-approved','withdrawing-A','withdrawing-PTR','unreserving','persisting-retirement','removed'].includes(state))action('Withdraw approved values','withdraw')
+  if(actionRole==='approver'&&state==='retire-proposed')action('Approve retirement','review')
+  if(actionRole==='operator'&&['retire-approved','withdrawing-A','withdrawing-PTR','unreserving','persisting-retirement','removed'].includes(state))action('Withdraw approved values','withdraw')
   if(state==='on-hold'){
    const history=await api('evidence?id='+p.ID)
    const hold=history.filter((e:{Kind:string})=>e.Kind==='hold').at(-1)?.Body
@@ -265,9 +284,9 @@ async function changes(){
     }
     panel.append(list)
    }
-   if(user.Role==='operator')action('Check for safe release','release')
+   if(actionRole==='operator')action('Check for safe release','release')
   }
-  if(user.Role==='operator'&&['approved','reserving','persisting','publishing-A','publishing-PTR'].includes(state)){
+  if(actionRole==='operator'&&['approved','reserving','persisting','publishing-A','publishing-PTR'].includes(state)){
    const apply=document.createElement('button')
    apply.textContent=state==='approved'?'Apply approved change':'Check live state and retry'
    apply.onclick=async()=>{
@@ -279,7 +298,7 @@ async function changes(){
    }
    panel.append(apply)
   }
-  if(user.Role==='approver'&&state==='proposed'){
+  if(actionRole==='approver'&&state==='proposed'){
    const button=document.createElement('button')
    button.textContent='Approve this revision'
    button.onclick=async()=>{

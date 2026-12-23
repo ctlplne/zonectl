@@ -103,7 +103,7 @@ func (s Snapshot) Complete(now time.Time) bool {
 }
 func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
 	a := p.Claim
-	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || seconds < 1 || strings.TrimSpace(reason) == "" || p.Retirement != nil {
+	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || s.Network.DDNS || verified.DDNS || seconds < 1 || strings.TrimSpace(reason) == "" || p.Retirement != nil {
 		return Plan{}, ErrDrift
 	}
 	digest, err := ReservationDigest(verified, a)
@@ -134,7 +134,7 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 }
 func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 	r := p.Retirement
-	if r == nil || s.replicaTarget() != p.Secondary || !s.Complete(now) || p.Scope != s.Scope || r.SettingsDigest != s.Network.SettingsDigest {
+	if r == nil || s.Network.DDNS || s.replicaTarget() != p.Secondary || !s.Complete(now) || p.Scope != s.Scope || r.SettingsDigest != s.Network.SettingsDigest {
 		return 0, ErrDrift
 	}
 	f, err := r.Forward.Match(s.Records)
@@ -184,6 +184,9 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 	}
 	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) {
 		block("Refresh provider data for the original site and network.")
+	}
+	if s.Network.DDNS {
+		block("Kea has dynamic DNS enabled. Reconcile DNS ownership before release.")
 	}
 	if !s.dnsPaths(p.Claim, now) {
 		block("Repeat both lookups at the authority and resolver for this view.")

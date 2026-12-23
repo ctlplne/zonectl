@@ -1,0 +1,78 @@
+#!/bin/sh
+# Run inside the disposable service after the static comparison. No update
+# keys or control-agent secrets pass through the site's read-only API.
+set -eu
+umask 077
+test ! -e /run/kea/d2.json
+test -x "$(command -v kea-dhcp-ddns)"
+test -z "$(ip route show default)"
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl identity | jq -e '.Role=="operator"'
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/static-plan
+jq -e '.State=="proposed"' /run/static-plan
+jq '{ID:.Plan.ID,Revision}' /run/static-plan >/run/static-revision
+for name in authority kea;do
+ pid=$(cat "/run/$name.pid")
+ case "$name/$(cat /proc/$pid/comm)" in
+  authority/pdns_server|kea/kea-dhcp4) kill -TERM "$pid" ;;
+  *) exit 1 ;;
+ esac
+done
+for n in $(seq 1 30);do
+ if [ ! -S /run/kea/dhcp4.sock ] && ! dig +short +tries=1 +time=1 @192.0.2.10 -p 5300 lab.test SOA >/dev/null 2>&1;then break;fi
+ sleep 1
+done
+test ! -S /run/kea/dhcp4.sock
+cat >>/run/pdns/pdns.conf <<'END'
+dnsupdate=yes
+allow-dnsupdate-from=
+security-poll-suffix=
+END
+pdnsutil --config-dir=/run/pdns generate-tsig-key zc-d2.lab.test hmac-sha256 >/dev/null 2>&1
+for zone in lab.test 2.0.192.in-addr.arpa;do
+ pdnsutil --config-dir=/run/pdns set-meta "$zone" ALLOW-DNSUPDATE-FROM 192.0.2.10/32
+ pdnsutil --config-dir=/run/pdns set-meta "$zone" TSIG-ALLOW-DNSUPDATE zc-d2.lab.test
+done
+python3 - <<'PY'
+import json, sqlite3
+from pathlib import Path
+# The engine generated a disposable update key. Copy only into the D2
+# daemon's private in-guest configuration, never into stdout or argv.
+db=sqlite3.connect('file:/run/pdns/zone.db?mode=ro',uri=True)
+name,secret=db.execute('SELECT name,secret FROM tsigkeys').fetchone()
+assert name.rstrip('.')=='zc-d2.lab.test' and secret
+db.close()
+def catalog(zone):
+ return {'ddns-domains':[{'name':zone,'key-name':name,'dns-servers':[{'ip-address':'192.0.2.10','port':5300}]}]}
+d2={'ip-address':'127.0.0.1','port':53001,'tsig-keys':[{'name':name,'algorithm':'HMAC-SHA256','secret':secret}],
+    'forward-ddns':catalog('lab.test.'),'reverse-ddns':catalog('2.0.192.in-addr.arpa.')}
+Path('/run/kea/d2.json').write_text(json.dumps({'DhcpDdns':d2}))
+PY
+jq '.Dhcp4 |= (
+ .["dhcp-ddns"]={"enable-updates":true,"server-ip":"127.0.0.1","server-port":53001} |
+ .["ddns-send-updates"]=true | .["ddns-override-client-update"]=true |
+ .["ddns-override-no-update"]=true | .["ddns-qualifying-suffix"]="lab.test." |
+ .["ddns-use-conflict-resolution"]=true | .["ddns-update-on-renew"]=true
+)' /run/kea/kea.conf >/run/kea/dynamic.conf
+kea-dhcp-ddns -t /run/kea/d2.json >/run/test-d2 2>&1
+kea-dhcp4 -t /run/kea/dynamic.conf >/run/test-dynamic 2>&1
+pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >>/run/pdns.log 2>&1 &
+echo $! >/run/authority.pid
+kea-dhcp-ddns -c /run/kea/d2.json >/run/d2.log 2>&1 &
+echo $! >/run/d2.pid
+kea-dhcp4 -c /run/kea/dynamic.conf >/run/dynamic.log 2>&1 &
+echo $! >/run/kea.pid
+for n in $(seq 1 20);do
+ if [ -S /run/kea/dhcp4.sock ] && dig +tries=1 +time=1 +short @192.0.2.10 -p 5300 plotter.lab.test A | grep -qx 192.0.2.46;then break;fi
+ sleep 1
+done
+test -S /run/kea/dhcp4.sock
+test "$(cat /proc/$(cat /run/d2.pid)/comm)" = kea-dhcp-ddns
+zonectl refresh /lab/plan.csv >/run/ddns-before
+jq -e '.Snapshot.Network.DDNS and any(.Findings[]; .Source=="Kea DDNS")' /run/ddns-before
+if ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/static-revision >/dev/null 2>&1;then exit 1;fi
+jq '.ID="new-printer-09"|.Request.Name="printer-09.lab.test"|.Request.Device="02:00:00:00:00:09"' /lab/request.json >/run/new-request
+if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/new-request >/run/refusal 2>/dev/null;then exit 1;fi
+grep -q 'dynamic DNS' /run/refusal
+zonectl changes | jq -e 'length==1 and .[0].State=="proposed"'
+echo 'PASS static plan stopped after Kea enabled dynamic DNS'

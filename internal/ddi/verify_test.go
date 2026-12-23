@@ -32,6 +32,7 @@ func TestVerificationEvidence(t *testing.T) {
 		name  string
 		alter func()
 	}{
+		{"new dynamic writer", func() { s.Network.DDNS = true }},
 		{"missing lease source", func() { s.Sources[3] = s.Sources[2] }},
 		{"wrong site", func() { s.Sources[3].Location = "other/internal" }},
 		{"reservation conflict", func() {

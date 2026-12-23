@@ -25,6 +25,11 @@ func TestPropose(t *testing.T) {
 			t.Fatal(bad)
 		}
 	}
+	s.Network.DDNS = true
+	if _, err := try(); err == nil || plan.Revalidate(s, r, existing, now) == nil {
+		t.Fatal("dynamic DNS authority allowed a static change")
+	}
+	s.Network.DDNS = false
 	s.Network.Relays = []string{"192.0.2.1"}
 	if _, err := try(); err == nil {
 		t.Fatal("managed grant ignored relay policy")

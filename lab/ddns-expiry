@@ -1,0 +1,55 @@
+#!/bin/sh
+# May be resumed after ./lab/ddns powered the test device off.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+p=zonectl-ddi-service
+test "$(docker inspect --format '{{.Config.Image}}' "$p")" = zonectl-lab:ddns-2.2.0-6
+docker exec zonectl-ddi-device sh -ec 'test -z "$(ip -4 -o addr show dev ddi0)"'
+docker exec -i "$p" sh -es <<'INNER'
+ip=$(jq -r '.Snapshot.Network.Leases[]|select(.Device=="02:00:00:00:00:77")|.Address' /run/dynamic-observed)
+echo "$ip" | grep -Eq '^192[.]0[.]2[.]1[0-4][0-9]$'
+reverse=$(echo "$ip" | awk -F. '{print $4".2.0.192.in-addr.arpa."}')
+for n in $(seq 1 70);do
+ # Require a successful negative answer, never just empty output.
+ if dig +time=1 +tries=1 @192.0.2.10 -p 5300 station-77.lab.test A | grep -q 'status: NXDOMAIN' &&
+    dig +time=1 +tries=1 @192.0.2.10 -p 5300 "$reverse" PTR | grep -q 'status: NXDOMAIN';then break;fi
+ sleep 1
+done
+# The resolver can legitimately retain a positive answer for much longer
+# than the DHCP lease. Record the TTL and check the real negative answer
+# after the latest observed expiry, without flushing or restarting it.
+deadline=0
+for type in A PTR;do
+ if [ "$type" = A ];then name=station-77.lab.test.;want=$ip
+ else name=$reverse;want=station-77.lab.test.;fi
+ dig +time=1 +tries=1 @192.0.2.10 -p 5300 "$name" "$type" | grep -q 'status: NXDOMAIN'
+ dig +time=1 +tries=1 @192.0.2.10 -p 53 "$name" "$type" +noall +comments +answer >/run/d2-answer
+ if grep -q 'status: NXDOMAIN' /run/d2-answer;then continue;fi
+ grep -q 'status: NOERROR' /run/d2-answer
+ ttl=$(awk -v n="$name" -v t="$type" -v v="$want" '$1==n && $3=="IN" && $4==t && $5==v {print $2}' /run/d2-answer)
+ case "$ttl" in ""|*[!0-9]*) exit 1;;esac
+ test "$ttl" -le 3600
+ now=$(date +%s)
+ expiry=$((now+ttl))
+ if [ "$expiry" -gt "$deadline" ];then deadline=$expiry;fi
+ echo "Authority negative, resolver retains $type for $ttl seconds at $now. Recheck at $expiry."
+done
+delay=$((deadline-$(date +%s)+2))
+if [ "$delay" -gt 0 ];then sleep "$delay";fi
+for port in 5300 53;do
+ for q in 'station-77.lab.test A' "$reverse PTR";do
+  dig +time=2 +tries=1 @192.0.2.10 -p "$port" $q | grep -q 'status: NXDOMAIN'
+ done
+ echo "PASS negative forward and reverse answers at port $port at $(date +%s)"
+ test "$(dig +time=1 +tries=1 +short @192.0.2.10 -p "$port" plotter.lab.test A)" = 192.0.2.46
+ test "$(dig +time=1 +tries=1 +short @192.0.2.10 -p "$port" owner.lab.test TXT)" = '"preserve"'
+done
+ZONECTL_TOKEN_FILE=/run/zc/netops zonectl refresh /lab/plan.csv >/run/ddns-after
+jq -e --arg reverse "$reverse" '
+ .Snapshot.Network.DDNS and all(.Snapshot.Sources[];.Problem=="") and
+ all(.Snapshot.Network.Leases[];.Device!="02:00:00:00:00:77" or (.End<=now and .State==2)) and
+ all(.Snapshot.Records[];.Name!="station-77.lab.test." and .Name!=$reverse)' /run/ddns-after
+INNER
+./lab/run verify
+echo 'PASS signed lease-driven forward and PTR publication, reclamation and preservation of static records'

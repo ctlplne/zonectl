@@ -43,6 +43,9 @@ type Zone struct {
 type option4 struct{ Name, Data string }
 type Config4 struct {
 	Dhcp4 struct {
+		DDNS struct {
+			Enabled *bool `json:"enable-updates"`
+		} `json:"dhcp-ddns"`
 		Hooks   []hook4 `json:"hooks-libraries"`
 		Classes []struct {
 			Name    string
@@ -234,6 +237,9 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	if sub.ID != c.Scope.SubnetID || sub.Subnet != c.Scope.Prefix {
 		return d, errors.New("Kea scope mismatch")
 	}
+	if err := conf.updatePolicy(&d); err != nil {
+		return ddi.DHCP{}, err
+	}
 	d.Prefix = sub.Subnet
 	d.Lifetime, d.Renew, d.Rebind = sub.Lifetime, sub.Renew, sub.Rebind
 	status, err := c.haStatus(ctx, conf.Dhcp4.Hooks)
@@ -251,6 +257,16 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 		d.Reservations = append(d.Reservations, ddi.Assignment{Address: r.IP, Device: r.MAC, Name: r.Hostname})
 	}
 	return d, nil
+}
+
+// The sender switch and per-subnet sending preferences are independent.
+// Even a single enabled subnet can share these zones with the static writer.
+func (conf Config4) updatePolicy(d *ddi.DHCP) error {
+	if conf.Dhcp4.DDNS.Enabled == nil {
+		return errors.New("Kea did not report its dynamic DNS update policy")
+	}
+	d.DDNS = *conf.Dhcp4.DDNS.Enabled
+	return nil
 }
 
 // Surface only the documented option subset. Classification expressions

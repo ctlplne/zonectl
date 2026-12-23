@@ -23,6 +23,11 @@
 <div id="sources"></div>
 <label>Filter CSV rows <input type="search" id="search" placeholder="Name, address, owner or device"></label>
 <div id="assignments"></div>
+<section id="dynamic" hidden aria-labelledby="dynamic-title">
+<h2 id="dynamic-title">Who updates DNS?</h2>
+<p id="dynamic-status"></p>
+<p>Check the lease and the update service, then look up the name and address at the authority and resolver. A configured updater cannot confirm publication.</p>
+</section>
 <section id="kea-pair" hidden>
 <h2>DHCP peer coverage</h2>
 <p id="pair-status"></p><div id="pair-members"></div>

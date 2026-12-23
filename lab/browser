@@ -29,9 +29,13 @@ browser=$(docker run -d --rm --name zonectl-browser-$$ --network "container:$ser
 trap 'docker stop "$browser" >/dev/null; if [ "$mode" = offline ];then docker stop "$server" >/dev/null;fi' EXIT
 docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
 docker cp lab/browser.cjs "$browser:/tmp/browser.cjs"
-docker cp lab/plan.csv "$browser:/tmp/plan.csv"
+if [ "$mode" = ddns-cache ];then
+ docker exec "$server" cat /run/expired.csv | docker exec -i "$browser" sh -ec 'cat >/tmp/plan.csv'
+else
+ docker cp lab/plan.csv "$browser:/tmp/plan.csv"
+fi
 docker exec "$server" cat "$operator" | docker exec -i "$browser" sh -c 'umask 077; cat >/tmp/token'
-if [ "$mode" = proposals ] || [ "$mode" = journey ];then
+if [ "$mode" = proposals ] || [ "$mode" = journey ] || [ "$mode" = ddns ];then
  for who in developer reviewer client; do
   docker exec "$server" cat "/run/zc/$who" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$who"
  done

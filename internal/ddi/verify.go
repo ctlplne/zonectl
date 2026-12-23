@@ -25,6 +25,9 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 		client.Queried > now.Unix() || client.Renewed <= now.Unix()-30 || client.Lifetime <= 0 {
 		return errors.New("client acquisition, renewal, options and DNS must be current and match this revision")
 	}
+	if s.Network.DDNS {
+		return errors.New("Kea has dynamic DNS enabled. Check ownership of the published records")
+	}
 	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || !s.dnsPaths(a, now) {
 		return errors.New("incomplete observation coverage")
 	}

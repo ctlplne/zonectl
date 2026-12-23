@@ -137,6 +137,28 @@ Immediately after the second verified client is running, use `./lab/restart` to 
 
 Only the lab profile can be restored. It covers two zones, A, PTR, TXT, SOA, NS, one IPv4 subnet and MAC reservations with its timers and resolver options. Disabled records and record comments stop the restore. Other provider-specific settings, signing state, hooks, credentials, active lease migration and approval history import require separate work. No launch, recovery or human qualification is claimed beyond the recorded tests.
 
+## When DHCP updates DNS
+
+[ISC Kea D2](https://kea.readthedocs.io/en/kea-2.2.0/arm/ddns.html) handles DNS changes requested by Kea when a lease changes. Check **Who updates DNS?** and the Kea subnet source. This adapter treats an enabled `dhcp-ddns.enable-updates` switch as a competing writer across the site, even if individual clients or scopes suppress updates. Missing policy stops the subnet read. A fresh read is required at each managed change. Do not give a static writer authority over these zones while D2 can write them.
+
+Review the active lease, the name and reverse answers at the authority and resolver, and the DHCID ownership record. A configured sender alone says nothing about delivery. For lease-driven records the signed update and its key belong to the serving engines. Exports flag the separate work needed for D2, its policy and active clients. The simple static restore refuses these exports.
+
+In the disposable fixture, [PowerDNS update permissions](https://doc.powerdns.com/authoritative/dnsupdate.html) require the service guest's address and its per-zone TSIG authorization. The guest generates a temporary key inside the lab. D2 receives lease events only over guest loopback. No host key or control socket is required. After the base lab image has been built and the previous lab removed, run the following on a machine with Ruby and the browser dependencies.
+
+```sh
+docker build --pull=false -t zonectl-lab:ddns-2.2.0-6 - < lab/Dockerfile.ddns
+make lab-bin tenant-test-bin
+./lab/run ddns
+./lab/ddns
+make clean-lab
+```
+
+After enabling D2, the exercise checks an earlier static proposal and a new request. It stops D2 and checks that a client can acquire and renew a lease while both lookups report missing names. The lab configures [Kea updates on renewal](https://kea.readthedocs.io/en/kea-2.2.0/arm/dhcp4-srv.html) so that a later renewal can trigger publication after recovery. Check the actual answers on both paths. The test checks DHCID, client shutdown, lease reclamation and deletion of both automatic records. It compares the resolver with the authority and preserves unrelated A and TXT values. The 30-second lease can leave an answer cached for about ten minutes. Look at the TTL observed at lookup. If the resolver disagrees with the authority, keep the address on hold and repeat both lookups at the suggested time. If the discrepancy persists, check the resolver's forwarding, view and cache policy. After a terminal interruption during the final cache wait, use `./lab/ddns-expiry` on the same site. Do not restart or flush the resolver to shorten the test.
+
+## Check site API responses
+
+Use [the OpenAPI document](api/openapi.yaml) for field names and types. Each JSON action requires one complete object with the exact fields for that action. A revision contains 64 lowercase hexadecimal characters. The retirement reason belongs only to the initial retirement request. Use `ruby api/check.rb` to check route declarations and the action input shapes. On a new managed or exercise lab, `./lab/contract` checks malformed CLI requests and unchanged history. Test a local export with `ruby api/response.rb export < build/exit.json`, or pipe an inventory response to `ruby api/response.rb inventory`. These checks cover known fields and basic types. Check signatures separately with zoneproof.
+
 ## Check both Kea servers
 
 Use a separate read-only control socket for each peer. Set `Socket` and `PeerSocket` to distinct absolute paths in the site profile. The dedicated Kea instances must serve the same authorized subnet. Permit only config-get, status-get and lease4-get-all for the selected subnet. Keep the control agents and their privileged commands off the client link. The local HA fixture uses the [Kea 2.2 hot-standby and maintenance workflows](https://kea.readthedocs.io/en/kea-2.2.0/arm/hooks.html) in synthetic namespaces.
