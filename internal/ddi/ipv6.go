@@ -2,8 +2,10 @@ package ddi
 
 import (
 	"errors"
+	"math/big"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // V6Scope is a narrow, separately authorized address and delegation profile.
@@ -20,10 +22,11 @@ type V6Lease struct {
 	State                      int
 }
 type IPv6 struct {
-	Scope  V6Scope
-	Source Source
-	Pools  []string
-	Leases []V6Lease
+	Scope       V6Scope
+	Source      Source
+	Pools       []string
+	Leases      []V6Lease
+	Delegations *DelegationUse `json:",omitempty"`
 }
 
 func v6Prefix(raw string) (netip.Prefix, error) {
@@ -76,4 +79,74 @@ func (s V6Scope) ContainsPool(pool string) bool {
 	lo, le := netip.ParseAddr(strings.TrimSpace(x))
 	hi, he := netip.ParseAddr(strings.TrimSpace(y))
 	return ok && le == nil && he == nil && subnet.Contains(lo) && subnet.Contains(hi) && !hi.Less(lo)
+}
+
+// Total is a decimal string because even a single pool can exceed 64 bits.
+// An unobserved prefix is not evidence of availability.
+type DelegationUse struct {
+	Total         string
+	Active, Other int
+}
+
+func (v IPv6) Usage(now time.Time) (DelegationUse, error) {
+	var use DelegationUse
+	if err := v.Scope.Validate(); err != nil {
+		return use, err
+	}
+	if !v.Source.Fresh(now) || v.Leases == nil {
+		return use, errors.New("current IPv6 coverage required")
+	}
+	pool := netip.MustParsePrefix(v.Scope.Delegation)
+	use.Total = new(big.Int).Lsh(big.NewInt(1), uint(v.Scope.DelegatedBits-pool.Bits())).String()
+	seen := map[string]bool{}
+	for _, l := range v.Leases {
+		if seen[l.Resource] || l.Start > now.Unix() || l.Start <= 0 || l.End <= l.Start || l.PreferredUntil < l.Start || l.PreferredUntil > l.End {
+			return DelegationUse{}, errors.New("duplicate or inconsistent IPv6 lease")
+		}
+		seen[l.Resource] = true
+		resource, err := V6Query(l.Resource)
+		if err != nil {
+			return DelegationUse{}, err
+		}
+		expected, err := v.Scope.Resource(resource.Addr().String(), l.Type, resource.Bits())
+		if err != nil || expected != l.Resource {
+			return DelegationUse{}, errors.New("lease is outside the delegated scope")
+		}
+		if l.Type == "IA_PD" {
+			if l.State == 0 && now.Unix() < l.End {
+				use.Active++
+			} else {
+				use.Other++
+			}
+		}
+	}
+	return use, nil
+}
+
+// An address inside a delegated prefix identifies the delegation as a whole.
+// This does not establish that a downstream host obtained or used the address.
+func V6Query(q string) (netip.Prefix, error) {
+	if a, err := netip.ParseAddr(q); err == nil && a.Is6() && !a.Is4In6() && a.Zone() == "" {
+		return netip.PrefixFrom(a, 128), nil
+	}
+	p, err := netip.ParsePrefix(q)
+	if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p != p.Masked() {
+		return netip.Prefix{}, errors.New("expected an IPv6 address or canonical IPv6 prefix")
+	}
+	return p, nil
+}
+
+func (v IPv6) Filter(query netip.Prefix) IPv6 {
+	if v.Leases == nil {
+		return v
+	}
+	out := []V6Lease{}
+	for _, l := range v.Leases {
+		resource, err := V6Query(l.Resource)
+		if err == nil && resource.Overlaps(query) {
+			out = append(out, l)
+		}
+	}
+	v.Leases = out
+	return v
 }

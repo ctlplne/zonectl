@@ -1,5 +1,5 @@
 type Assignment = {Address:string, Name:string, Device:string, Owner:string, Tags?:string}
-type Source = {System:string, Observed:string, Expires:string, Problem:string}
+type Source = {System:string,Location:string, Observed:string, Expires:string, Problem:string}
 type Answer = {TTL:number,NegativeTTL?:number,Server:string, Name:string, Type:string, Source:Source, Values:string[], Status:string}
 type Lease = {Device:string, Address:string, End:number, State:number}
 type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:string}
@@ -59,6 +59,7 @@ function render(){
   table('serials',['Zone','Primary '+secondary.Primary,'Secondary '+secondary.Secondary],secondary.Serials.map(v=>[v.Zone,String(v.Primary??'Unavailable'),String(v.Secondary??'Unavailable')]))
  }
  updateSearchStatus()
+ updateV6Status()
  const query=input('search').value.toLowerCase()
  const plan=(s.Plan??[]).filter(a=>Object.values(a).join(' ').toLowerCase().includes(query))
  table('assignments',['CSV assignment','Owner and device','Kea lease','Forward lookup','Reverse lookup'],plan.map(a=>{
@@ -84,6 +85,7 @@ el('login').onsubmit=e=>{
  e.preventDefault()
  session++
  resetSearch()
+ resetV6()
  input('search').value=''
  input('csv').value=''
  input('report').value=''
@@ -164,12 +166,8 @@ async function changes(){
   table('chain',['Parent DS tags','Child DNSKEY tags','Matching tags','Active signatures','Resolver'],[[status.ParentTags,status.PublishedTags,status.MatchedTags,status.SigningTags].map(list=>list?.join(', ')||'None observed').concat(status.ResolverStatus||'Unavailable')])
  }
  el('ipv6').hidden=!user.IPv6
- if(user.IPv6){
-  const info=await api('dhcp6')
-  el('scope6').textContent=info.Scope.Subnet+' · '+info.Scope.Delegation+' · '+info.Source.Location+' · '+(info.Source.Problem||'Observed '+info.Source.Observed+' until '+info.Source.Expires)
-  const leases=info.Leases??[]
-  table('leases6',['Resource','Type','Lease start','Valid until'],leases.map((l:{Resource:string,Type:string,Start:number,End:number,State:number})=>[l.Resource,l.Type,new Date(l.Start*1000).toISOString(),l.State?'State '+l.State:new Date(l.End*1000).toISOString()]))
- }
+ resetV6()
+ if(user.IPv6)await loadV6()
  const list:Work[]=await api('changes')
  const dest=el('proposals')
  dest.replaceChildren()
@@ -334,3 +332,50 @@ el('lookup-form').onsubmit=async event=>{
   })
  }catch(error){if(sequence===searchSequence)el('lookup-status').textContent=String(error)}
 }
+
+type Lease6={Resource:string,Type:string,Start:number,End:number,State:number}
+type Report6={
+ Scope:{Subnet:string,Delegation:string,DelegatedBits:number},Source:Source,Leases:Lease6[]|null,
+ Delegations?:{Total:string,Active:number,Other:number}
+}
+let v6:Report6|undefined
+let v6Sequence=0
+function resetV6(){
+ v6Sequence++
+ v6=undefined
+ input('term6').value=''
+ for(const id of ['scope6','coverage6','leases6'])el(id).replaceChildren()
+}
+function updateV6Status(){
+ if(!v6)return
+ const {Source:s,Scope:scope,Delegations:use}=v6
+ const coverage=fresh(s)&&use
+ const stamp=coverage?'Observed '+s.Observed+' until '+s.Expires:s.Problem||'Expired. Check DHCPv6 again.'
+ el('scope6').textContent=[scope.Subnet,scope.Delegation,s.Location,stamp].join(' · ')
+ el('coverage6').textContent=coverage?
+  'Entire pool at observation · '+coverage.Active+' active /'+scope.DelegatedBits+' delegations out of '+coverage.Total+' · '+coverage.Other+' other lease records. A matching prefix does not identify an individual host.':
+  'Current usage unavailable. Never infer availability from a missing or expired observation.'
+}
+async function loadV6(){
+ const term=input('term6').value.trim()
+ const sequence=++v6Sequence
+ v6=undefined
+ el('coverage6').replaceChildren()
+ el('leases6').replaceChildren()
+ el('scope6').textContent='Reading DHCPv6 leases…'
+ try{
+  const result:Report6=await api('dhcp6'+(term?'?q='+encodeURIComponent(term):''))
+  if(sequence!==v6Sequence)return
+  v6=result
+  updateV6Status()
+  if(!result.Leases)return
+  if(!result.Leases.length){
+   el('leases6').textContent='No matching lease observed. This cannot prove availability.'
+   return
+  }
+  const date=(epoch:number)=>new Date(epoch*1000).toISOString()
+  table('leases6',['Resource','Type','Lease start','Valid until','Kea state'],
+   result.Leases.map(l=>[l.Resource,l.Type,date(l.Start),date(l.End),String(l.State)]))
+ }catch(error){if(sequence===v6Sequence)el('scope6').textContent=String(error)}
+}
+el('lookup6').onsubmit=e=>{e.preventDefault();void loadV6()}

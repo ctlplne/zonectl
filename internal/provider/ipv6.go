@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"time"
 
 	"zonectl/internal/ddi"
 )
@@ -85,6 +86,11 @@ func (c Config) Collect6(ctx context.Context, profile Profile6) ddi.IPv6 {
 		return fail(err.Error())
 	}
 	out.Leases = leases
+	use, err := out.Usage(time.Now())
+	if err != nil {
+		return fail(err.Error())
+	}
+	out.Delegations = &use
 	return out
 }
 func (list leases6) validate(s ddi.V6Scope) ([]ddi.V6Lease, error) {

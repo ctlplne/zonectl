@@ -53,7 +53,7 @@ Run `./lab/db-test` for migration and refusal cases. On an existing read-only la
 
 After a successful `./lab/run`, use `./lab/client discrepancy` and then `./lab/browser leased`. The first runs ISC dhclient on the disposable client's ddi0 interface and observes BOUND and RENEW. The second uses a clean Chromium profile inside the server namespace to compare the Facilities plan, live lease and DNS answers. Use `./lab/observer` to stop and restore the local recursor, then `make clean-lab`. Run the import digest check before starting the client, since legitimate renewals change the lease store.
 
-The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. Only the two labelled containers attach. A point-to-point GRETAP link carries 192.0.2.0/24 Ethernet frames between their private namespaces. NET_ADMIN is scoped to these containers, with no host network, published ports or default routes. No host resolver files are mounted. The client hook configures only ddi0. Stop if the isolation assertions fail. PowerDNS Authoritative listens on 5300, the recursor on 53 and Kea on ddi0. A lab-only read filter logs request verbs and scoped zone paths. The lab is disposable, includes generated tokens and uses a development database. It is not an installation for shared use.
+The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. The standard fixture admits only two labelled containers. The routed fixture below adds a third isolated client. A point-to-point GRETAP link carries 192.0.2.0/24 Ethernet frames between their private namespaces. NET_ADMIN is scoped to these containers, with no host network, published ports or default routes. No host resolver files are mounted. The client hook configures only ddi0. Stop if the isolation assertions fail. PowerDNS Authoritative listens on 5300, the recursor on 53 and Kea on ddi0. A lab-only read filter logs request verbs and scoped zone paths. The lab is disposable, includes generated tokens and uses a development database. It is not an installation for shared use.
 
 ## Find related records
 
@@ -139,7 +139,24 @@ Only the lab profile can be restored. It covers two zones, A, PTR, TXT, SOA, NS,
 
 Build the IPv4 image first. Then run `docker build --pull=false -f lab/Dockerfile.dual -t zonectl-lab:dual lab`. From a clean lab use `make lab-bin`, `./lab/run dual`, `./lab/dual`, `./lab/browser dual` and `make clean-lab`. The second image adds Kea DHCPv6 2.2.0-6. Only the private ddi0 tunnel carries DHCPv6. No router advertisement daemon runs. The harness adds an on-link route for the IPv6 resolver inside the client container.
 
-Use `zonectl dhcp6` or GET /v1/dhcp6 on the explicitly configured site. The browser shows the same leases after connecting or reloading. Check Source.Problem and Source.Expires. Lease entries distinguish addresses (IA_NA) from delegated networks (IA_PD). No raw DUIDs are included. This adapter is read-only. It requires a dedicated subnet and a separately scoped prefix delegation pool. No redundant authority, relay, v6 management or prefix-use proof is included yet. The IPv4 configuration export does not reproduce the DHCPv6 service.
+Use `zonectl dhcp6` or GET /v1/dhcp6 on the explicitly configured site. The browser shows the same leases after connecting or reloading. Check Source.Problem and Source.Expires. Lease entries distinguish addresses (IA_NA) from delegated networks (IA_PD). No raw DUIDs are included. This adapter is read-only. It requires a dedicated subnet and a separately scoped prefix delegation pool. No redundant authority, relay or v6 management is included yet. The IPv4 configuration export does not reproduce the DHCPv6 service.
+
+Use `zonectl dhcp6 2001:db8:7100::42` or `/v1/dhcp6?q=2001%3Adb8%3A7100%3A%3A42` to find the enclosing delegation. An aligned prefix finds overlapping addresses and networks. In the browser, enter an IPv6 address or prefix and choose **Check DHCPv6**. A matching network identifies the route to investigate. It cannot establish whether a downstream device is present. Delegations.Total is a decimal string for the configured pool size. Active and Other count valid active delegations and remaining IA_PD records for that entire pool at observation, independent of filtering. The counts are withheld when coverage is unreliable. Do not allocate from an apparent gap.
+
+### Exercise a host behind the requesting router
+
+Start with an empty lab and the dual image. Run these commands in order.
+
+```sh
+./lab/run routed
+./lab/dual
+./lab/prefix
+./lab/browser dual
+./lab/observer6
+make clean-lab
+```
+
+The routed fixture enables IPv6 forwarding inside the DHCP client container and adds a second point-to-point GRETAP link to a third private namespace. All three guests must have no published ports or default route. After fresh readback of the renewed delegation, the lab assigns a static address inside that /64 on the downstream segment and only the routes needed for a resolver query. It checks denial, temporarily permits the exact prefix at the isolated recursor, checks through another renewal, then revokes access. The observer test suspends the read-only control socket and confirms serving continues while management reports missing data. This is a static routing exercise. Router advertisements and automatic route distribution are outside this test.
 
 ## DNSSEC validation and key publication
 

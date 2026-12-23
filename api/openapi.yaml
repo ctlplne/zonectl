@@ -86,6 +86,11 @@ paths:
     get:
       operationId: dhcp6
       summary: Read live leases and delegated prefixes within the configured DHCPv6 subnet
+      parameters:
+        - name: q
+          in: query
+          description: Optional IPv6 address or aligned prefix. Returns overlapping resources.
+          schema: {type: string}
       responses:
         '200':
           description: Check Source.Problem and Source.Expires before interpreting leases.
@@ -99,6 +104,14 @@ paths:
                   Source: {type: object}
                   Pools: {type: [array, 'null'], items: {type: string}}
                   Leases: {type: [array, 'null'], items: {type: object}}
+                  Delegations:
+                    type: object
+                    description: Counts for the entire configured pool before filtering. Omitted on incomplete readback.
+                    required: [Total, Active, Other]
+                    properties:
+                      Total: {type: string, pattern: '^[1-9][0-9]*$'}
+                      Active: {type: integer, minimum: 0}
+                      Other: {type: integer, minimum: 0}
         default: {$ref: '#/components/responses/Error'}
   /inventory:
     get:

@@ -27,8 +27,8 @@ Installation
 
 Operator commands use ZONECTL_TOKEN_FILE or --token-stdin before the command.
 Use - for an input file to read the body from stdin after any token line.
-  identity | inventory | history | changes | export | dhcp6 | validation | views
-  search TERM | evidence CHANGE_ID
+  identity | inventory | history | changes | export | validation | views
+  search TERM | evidence CHANGE_ID | dhcp6 [ADDRESS_OR_PREFIX]
   preview PLAN.csv | refresh PLAN.csv
   request FILE.json | approve FILE.json | apply FILE.json | observe FILE.json
   retire FILE.json | review FILE.json | withdraw FILE.json | release FILE.json

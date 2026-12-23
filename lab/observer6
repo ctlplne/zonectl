@@ -1,0 +1,40 @@
+#!/bin/sh
+# Disconnect the read-only observer without touching serving sockets.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+router=zonectl-ddi-device
+docker exec "$server" sh -ec '
+ test -S /run/zc/readonly6.sock
+ test ! -e /run/zc/paused6.sock
+ mv /run/zc/readonly6.sock /run/zc/paused6.sock
+'
+resume(){
+ docker exec "$server" mv /run/zc/paused6.sock /run/zc/readonly6.sock
+}
+trap resume EXIT
+missing(){
+ docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl dhcp6 2001:db8:7100::42 |
+ docker exec -i "$server" jq -e '.Source.Problem!="" and .Leases==null and (has("Delegations")|not)'
+}
+missing
+when=$(docker exec "$router" date +%s)
+docker exec "$router" sh -ec '
+ for n in $(seq 1 35);do
+  renewed=$(grep "^RENEW6||2001:db8:7100::/64|" /run/observations6 | tail -1 | cut -d"|" -f6)
+  if [ "$renewed" -gt "$1" ];then break;fi
+  sleep 1
+ done
+ test "$renewed" -gt "$1"
+ test "$(dig -6 +short +time=2 +tries=1 @2001:db8:7::10 plotter.lab.test A)" = 192.0.2.46
+ echo "PASS DHCPv6 prefix renewed at $renewed after observer loss at $1, IPv6 resolver answered"
+' sh "$when"
+missing
+resume
+trap - EXIT
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl dhcp6 2001:db8:7100::42 |
+docker exec -i "$server" jq -e --argjson when "$when" '
+ .Source.Problem=="" and .Delegations.Active==1 and (.Leases|length)==1 and
+ .Leases[0].Resource=="2001:db8:7100::/64" and .Leases[0].Start>=$when and .Leases[0].End>now'
+echo 'PASS no empty-pool claim during loss, fresh readback on reconnect'

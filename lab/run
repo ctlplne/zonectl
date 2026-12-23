@@ -5,12 +5,17 @@ cd "$(dirname "$0")/.."
 net=zonectl-ddi-v1
 server=zonectl-ddi-service
 client=zonectl-ddi-device
+leaf=zonectl-ddi-downstream
 project=org.zonectl.lab
 owner=isolated-v1
 image=zonectl-lab:bookworm
-if [ "${1:-}" = dual ];then image=zonectl-lab:dual;fi
+topology=pair
+case "${1:-}" in
+ dual) image=zonectl-lab:dual ;;
+ routed) image=zonectl-lab:dual;topology=routed ;;
+esac
 if [ "${1:-}" = clean ]; then
- for c in "$client" "$server"; do
+ for c in "$leaf" "$client" "$server"; do
   id=$(docker inspect --type container --format '{{if eq (index .Config.Labels "org.zonectl.lab") "isolated-v1"}}{{.Id}}{{end}}' "$c" 2>/dev/null || true)
   if [ -n "$id" ]; then docker rm -f "$id"; fi
  done
@@ -20,12 +25,25 @@ if [ "${1:-}" = clean ]; then
 fi
 assert_isolated(){
  expected=${1:-"ddi0 eth0 lo"}
- test "$(docker network inspect --format '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}} {{len .Containers}} {{.EnableIPv6}} {{index .Labels "org.zonectl.lab"}}' "$net")" = "bridge true isolated 2 false $owner"
- for c in "$client" "$server";do
+ members="$client $server"
+ count=2
+ if [ "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' "$net")" = routed ];then
+  count=3
+  members="$members $leaf"
+ fi
+ test "$(docker network inspect --format '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}} {{len .Containers}} {{.EnableIPv6}} {{index .Labels "org.zonectl.lab"}}' "$net")" = "bridge true isolated $count false $owner"
+ for c in $members;do
+  interfaces="$expected"
+  if [ "$count" = 3 ] && [ "$expected" = "ddi0 eth0 lo" ];then
+   case "$c" in
+    "$client") interfaces="ddi0 down0 eth0 lo" ;;
+    "$leaf") interfaces="eth0 lan0 lo" ;;
+   esac
+  fi
   test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{len .HostConfig.PortBindings}} {{index .Config.Labels "org.zonectl.lab"}}' "$c")" = "$net 1 0 $owner"
-  docker exec "$c" sh -ec 'test -z "$(ip -4 route show default; ip -6 route show default)"; test "$(ip -o link show up | cut -d: -f2 | cut -d@ -f1 | sort | xargs)" = "$1"' sh "$expected"
+  docker exec "$c" sh -ec 'test -z "$(ip -4 route show default; ip -6 route show default)"; test "$(ip -o link show up | cut -d: -f2 | cut -d@ -f1 | sort | xargs)" = "$1"' sh "$interfaces"
  done
- echo 'Isolated internal bridge, two lab members, no published ports or default routes'
+ echo "Isolated internal bridge, $count lab members, no published ports or default routes"
 }
 if [ "${1:-}" = verify ];then assert_isolated; exit;fi
 if [ "${1:-}" = replay ];then
@@ -38,10 +56,17 @@ test -x build/zonectl-linux
 if [ "${1:-}" != boot ];then
 docker image inspect "$image" >/dev/null
 docker network create --driver bridge --internal --ipv6=false --subnet 198.51.100.0/24 \
- --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" "$net"
-docker run -d --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
-docker run -d --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
- --cap-add NET_ADMIN "$image"
+ --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" --label "org.zonectl.topology=$topology" "$net"
+docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
+if [ "$topology" = routed ];then
+ docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
+  --sysctl net.ipv6.conf.all.forwarding=1 --cap-add NET_ADMIN "$image"
+ docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 \
+  --cap-add NET_ADMIN "$image"
+else
+ docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
+  --cap-add NET_ADMIN "$image"
+fi
 fi
 assert_isolated "eth0 lo"
 # Only point-to-point encapsulated Ethernet crosses the internal bridge.
@@ -49,6 +74,12 @@ docker exec "$server" ip link add ddi0 type gretap local 198.51.100.10 remote 19
 docker exec "$client" ip link add ddi0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
 docker exec "$server" ip address add 192.0.2.10/24 dev ddi0
 for c in "$server" "$client";do docker exec "$c" ip link set ddi0 up;done
+if [ "$topology" = routed ];then
+ docker exec "$client" ip link add down0 type gretap local 198.51.100.11 remote 198.51.100.12 dev eth0
+ docker exec "$leaf" ip link add lan0 type gretap local 198.51.100.12 remote 198.51.100.11 dev eth0
+ docker exec "$client" ip link set down0 up
+ docker exec "$leaf" ip link set lan0 up
+fi
 assert_isolated
 docker cp lab "$server:/lab"
 docker cp build/zonectl-linux "$server:/usr/local/bin/zonectl"
@@ -59,7 +90,7 @@ fi
 managed=no
 if [ "${1:-}" = managed ];then managed=yes;fi
 dual=no
-if [ "${1:-}" = dual ];then dual=yes;fi
+if [ "$image" = zonectl-lab:dual ];then dual=yes;fi
 replicas=no
 if [ "${1:-}" = replicas ];then replicas=yes;fi
 views=no

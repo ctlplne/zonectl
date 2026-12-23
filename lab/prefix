@@ -1,0 +1,91 @@
+#!/bin/sh
+# Static routing in the disposable lab only. Require both the stock router's
+# renewed delegation and fresh Kea readback before placing it on the LAN.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+net=zonectl-ddi-v1
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' "$net")" = routed
+server=zonectl-ddi-service
+router=zonectl-ddi-device
+leaf=zonectl-ddi-downstream
+
+confirm(){
+ docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl dhcp6 |
+  docker exec -i "$server" jq -e '
+   .Delegations=={"Active":1,"Other":0,"Total":"65536"} and
+   .Source.Problem=="" and (.Source.Expires|sub("\\.[0-9]+Z$";"Z")|fromdateiso8601)>now and
+   any(.Leases[]; .Type=="IA_PD" and .Resource=="2001:db8:7100::/64" and .State==0 and .PreferredUntil>now and .End>now)
+   and any(.Leases[]; .Type=="IA_NA" and .Resource=="2001:db8:7::100" and .State==0 and .End>now)
+  '
+}
+renewal(){
+ docker exec "$router" sh -ec '
+  test "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 1
+  grep -F "RENEW6||2001:db8:7100::/64|2001:db8:7::10|lab.test.|" /run/observations6 | tail -1 | cut -d"|" -f6
+ '
+}
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -ec '
+ zonectl dhcp6 2001:db8:7100::42 | jq -e ".Leases|length==1 and .[0].Resource==\"2001:db8:7100::/64\""
+ zonectl dhcp6 2001:db8:7100:1::/64 | jq -e ".Leases==[] and .Delegations.Active==1"
+ if zonectl dhcp6 2001:db8:7::1/64 >/dev/null 2>&1;then exit 1;fi
+'
+first=$(renewal)
+test "$first" -gt 0
+confirm
+docker exec "$server" ip -6 route replace 2001:db8:7100::/64 via 2001:db8:7::100 dev ddi0
+docker exec "$router" ip -6 addr replace 2001:db8:7100::1/64 dev down0
+docker exec "$leaf" sh -ec '
+ ip -6 addr replace 2001:db8:7100::42/64 dev lan0
+ ip -6 route replace 2001:db8:7::10/128 via 2001:db8:7100::1 dev lan0
+ sleep 2
+ ip -6 route get 2001:db8:7::10 | grep -F "via 2001:db8:7100::1 dev lan0"
+ test -z "$(ip -6 route show default)"
+'
+# Keep link-local traffic on its own segment. Only the renewed prefix may
+# reach the recursor through the delegated router.
+acl(){
+ docker exec "$server" sh -ec '
+  test "$1" = grant || test "$1" = revoke
+  allowed=192.0.2.0/24,2001:db8:7::/64
+  if [ "$1" = grant ];then allowed=$allowed,2001:db8:7100::/64;fi
+  sed -i "s!^allow-from=.*!allow-from=$allowed!" /run/pdns-recursor/recursor.conf
+  rec_control --config-dir=/run/pdns-recursor reload-acls
+ ' sh "$1"
+}
+lookup(){
+ docker exec "$leaf" dig -6 -b 2001:db8:7100::42 +short +tries=1 +time=2 @2001:db8:7::10 plotter.lab.test A
+}
+refused(){
+ if lookup >/dev/null;then
+  echo "Unexpected recursive response from the restricted prefix" >&2
+  exit 1
+ else
+  rc=$?
+  test "$rc" = 9 || { echo "dig failed unexpectedly ($rc)" >&2;exit 1; }
+ fi
+}
+refused
+trap 'acl revoke' EXIT
+acl grant
+test "$(lookup)" = 192.0.2.46
+started=$(docker exec "$router" date +%s)
+for n in $(seq 1 35);do
+ next=$(renewal)
+ if [ "$next" -gt "$started" ];then break;fi
+ sleep 1
+done
+test "$next" -gt "$started"
+confirm
+test "$(lookup)" = 192.0.2.46
+echo "PASS delegated host queried through the router before and after renewal $next"
+acl revoke
+trap - EXIT
+refused
+docker exec "$router" sh -ec 'test "$(dig -6 +short +tries=1 +time=2 @2001:db8:7::10 plotter.lab.test A)" = 192.0.2.46'
+docker exec "$leaf" ip -6 route del 2001:db8:7::10/128
+docker exec "$leaf" ip -6 addr del 2001:db8:7100::42/64 dev lan0
+docker exec "$router" ip -6 addr del 2001:db8:7100::1/64 dev down0
+docker exec "$server" ip -6 route del 2001:db8:7100::/64
+./lab/run verify
+echo "PASS revocation blocked the delegated host and preserved the upstream client"

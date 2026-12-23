@@ -129,7 +129,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(w, 404, "No IPv6 scope authorized.")
 			return
 		}
-		result = s.Provider.Collect6(ctx, *s.IPv6)
+		if r.URL.RawQuery == "" {
+			result = s.Provider.Collect6(ctx, *s.IPv6)
+			break
+		}
+		values, e := url.ParseQuery(r.URL.RawQuery)
+		prefix, parseErr := ddi.V6Query(values.Get("q"))
+		if e != nil || len(values) != 1 || len(values["q"]) != 1 || parseErr != nil {
+			send(w, 400, "Use one IPv6 address or canonical network prefix.")
+			return
+		}
+		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
 		result = map[string]any{"ID": u.ID, "Role": u.Role, "Views": len(s.Provider.Views) > 0, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
@@ -288,6 +298,15 @@ func run(args []string) error {
 	method := "GET"
 	var body io.Reader
 	switch args[0] {
+	case "dhcp6":
+		if len(args) == 2 {
+			if _, err := ddi.V6Query(args[1]); err != nil {
+				return err
+			}
+			args[0] += "?q=" + url.QueryEscape(args[1])
+		} else if len(args) != 1 {
+			return errors.New("use dhcp6 with an optional IPv6 address or prefix")
+		}
 	case "search":
 		if len(args) != 2 || !validSearch(strings.TrimSpace(args[1])) {
 			return errors.New("provide one search term")
@@ -298,7 +317,7 @@ func run(args []string) error {
 			return errors.New("provide a change ID")
 		}
 		args[0] += "?id=" + args[1]
-	case "ready", "history", "views", "validation", "dhcp6", "inventory", "changes", "export", "identity":
+	case "ready", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}

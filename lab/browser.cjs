@@ -67,7 +67,24 @@ async function main() {
    await page.getByText('IPv6 addresses and delegated prefixes').waitFor()
    assert.match(await page.locator('#leases6').innerText(),/2001:db8:7::100/)
    assert.match(await page.locator('#leases6').innerText(),/2001:db8:7100::\/64/)
-   console.log('PASS scoped IPv6 browser inventory')
+   const field=page.getByLabel('IPv6 address or prefix')
+   const lookup=async query=>{
+    await field.fill(query)
+    await page.getByRole('button',{name:'Check DHCPv6'}).click()
+   }
+   await lookup('2001:db8:7100::42')
+   await page.locator('#coverage6').filter({hasText:'1 active /64 delegations out of 65536'}).waitFor()
+   assert.equal(await page.locator('#leases6 tbody tr').count(),1)
+   assert.match(await page.locator('#leases6').innerText(),/IA_PD/)
+   await lookup('2001:db8:7100:1::/64')
+   await page.locator('#leases6').filter({hasText:'No matching lease observed'}).waitFor()
+   await lookup('2001:db8:7100::1/64')
+   await page.locator('#scope6').filter({hasText:'canonical network prefix'}).waitFor()
+   assert.equal(await page.locator('#leases6 tbody tr').count(),0)
+   await lookup('2001:db8:7::100')
+   await page.locator('#leases6').filter({hasText:'IA_NA'}).waitFor()
+   assert.equal(await page.locator('#leases6 tbody tr').count(),1)
+   console.log('PASS scoped IPv6 browser inventory, host inside prefix, pool counts, no match and invalid network')
   }
   if(process.argv[2]==='proposals'){
    const login=async name=>{
