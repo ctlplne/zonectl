@@ -72,13 +72,28 @@ make clean-lab
 
 The first run kills the local API process while its single-site worker is awaiting an accepted A response. Restart re-reads the live record. A separate PTR failure leaves an incomplete job. The script replays the approved revision and checks the on-disk reservation and exact write counts. The second run inserts a foreign PTR after the failure and requires a safe stop. The client uses no host resolver.
 
+For a longer failure rehearsal use a new managed lab and run these commands in order.
+
+```sh
+./lab/run managed
+./lab/execute interrupt
+./lab/db-outage new
+./lab/observer verify
+./lab/db-outage renew
+./lab/retire interrupt
+./lab/reuse
+make clean-lab
+```
+
+The database interruption is limited to PostgreSQL in the labelled service container. During each outage the API can identify the local user. Inventory and refresh must return 503. The first outage covers a new lease on the approved reservation and renewal. The second covers an existing client's renewal. Both require the client to check forward and reverse DNS at the authority and resolver, and the API to recover unchanged history and read the lease back. The observer test captures a valid client report, stops recursion, requires verification to remain pending, and repeats it with a fresh report after recovery. The retirement test interrupts the API immediately after PowerDNS accepts a removal, then refuses a PTR write. It checks exact acceptance counts after replay.
+
 Only the explicit managed fixture grants the worker execution privileges. A network operator invokes `zonectl apply approval.json` with the ID and approved revision. Repeat this command to reconcile an interrupted attempt. Use `zonectl changes` to inspect the current step and `zonectl history` for provider evidence. Awaiting observation means the provider steps finished, with no assertion about the device. The observer uses `zonectl observe report.json` after collecting real client evidence. See lab/attest for the schema. These correspond to POST /v1/apply and /v1/observe. The observer is trusted to report client events honestly. The server checks the matching live lease and performs independent forward and reverse lookups.
 
 ## Retire and reuse
 
 Immediately after `./lab/attest` on the printer, run `./lab/retire` then `./lab/reuse`. These deliberately exercise shared A values, an out-of-band edit, early release refusal and a second client. The original client stops without releasing its lease. The next device waits for fresh checks, lease expiration and hold-down.
 
-The requester uses `zonectl retire FILE` with the verified ID, Revision and Reason. The reviewer posts the new retirement revision with `zonectl review FILE`. The operator uses `zonectl withdraw FILE`, then `zonectl release FILE` with the reviewed retirement ID and Revision. The matching four POST endpoints use the same JSON. An on-hold response retains the claim. Inspect CacheUntil, LeaseUntil and HoldUntil in UTC epoch seconds. If a foreign edit appears, stop and contact the owner. The fixture's restoration of synthetic data is part of the test.
+The requester uses `zonectl retire FILE` with the verified ID, Revision and Reason. The reviewer posts the new retirement revision with `zonectl review FILE`. The operator uses `zonectl withdraw FILE`, then `zonectl release FILE` with the reviewed retirement ID and Revision. The matching four POST endpoints use the same JSON. An on-hold response retains the claim. Inspect the reasons and the CacheUntil, LeaseUntil and HoldUntil times in UTC epoch seconds. A late lease or cached answer can extend the deadline. Release still requires fresh A and PTR observations at both the authority and the resolver for the original site and view. If a foreign edit appears, stop and contact the owner. The fixture's restoration of synthetic data is part of the test.
 
 ## Operator console rehearsal
 

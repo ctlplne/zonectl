@@ -191,6 +191,15 @@ async function changes(){
    const stamp=(epoch:number)=>epoch?new Date(epoch*1000).toISOString():'No active lease observed'
    if(hold)summary.textContent='Lease expiry '+stamp(hold.LeaseUntil)+' · Cache deadline '+stamp(hold.CacheUntil)+' · Earliest release '+stamp(hold.HoldUntil)
    panel.append(summary)
+   if(hold?.Reasons?.length){
+    const list=document.createElement('ul')
+    for(const reason of hold.Reasons){
+     const item=document.createElement('li')
+     item.textContent=reason
+     list.append(item)
+    }
+    panel.append(list)
+   }
    if(user.Role==='operator')action('Check for safe release','release')
   }
   if(user.Role==='operator'&&['approved','reserving','persisting','publishing-A','publishing-PTR'].includes(state)){

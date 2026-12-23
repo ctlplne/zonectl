@@ -1,0 +1,66 @@
+#!/bin/sh
+# Stop only the management database in this disposable lab. Exercise a
+# previously approved reservation before or after the first client bind.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+mode=${1:-renew}
+case "$mode" in
+ new|renew) ;;
+ *) echo 'use new or renew' >&2;exit 1 ;;
+esac
+restore(){
+ docker exec "$server" pg_ctlcluster 15 main start
+}
+docker exec "$server" sh -ec '
+ export ZONECTL_TOKEN_FILE=/run/zc/netops
+ zonectl history >/run/before-loss
+ zonectl changes | jq -e "any(.[]; .Plan.Claim.Name==\"printer-07.lab.test.\" and (.State==\"awaiting-observation\" or .State==\"verified\"))"
+'
+docker exec "$server" pg_ctlcluster 15 main stop
+trap restore EXIT
+down(){
+ docker exec "$server" sh -ec '
+  if pg_isready -q;then exit 1;fi
+  export ZONECTL_TOKEN_FILE=/run/zc/netops
+  zonectl identity | jq -e ".Role==\"operator\""
+  if zonectl inventory >/dev/null 2>/run/loss;then exit 1;fi
+  grep -q "request failed (503)" /run/loss
+  if zonectl refresh /lab/plan.csv >/dev/null 2>/run/loss;then exit 1;fi
+  grep -q "request failed (503)" /run/loss
+ '
+}
+down
+started=$(docker exec "$device" date +%s)
+if [ "$mode" = new ];then
+ ./lab/client printer serving
+fi
+docker exec "$device" sh -ec '
+ for i in $(seq 1 35);do
+  renewed=$(grep "^RENEW 192.0.2.50 192.0.2.10 lab.test 30 " /run/observations | tail -1 | cut -d" " -f6)
+  if [ "${renewed:-0}" -gt "$1" ];then break;fi
+  sleep 1
+ done
+ test "${renewed:-0}" -gt "$1"
+ for port in 5300 53;do
+  test "$(dig +tries=1 +time=2 +short @192.0.2.10 -p "$port" printer-07.lab.test A)" = 192.0.2.50
+  test "$(dig +tries=1 +time=2 +short @192.0.2.10 -p "$port" -x 192.0.2.50)" = printer-07.lab.test.
+ done
+ echo "PASS renewal $renewed, authoritative and recursive answers with management DB offline since $1"
+' sh "$started"
+down
+trap - EXIT
+restore
+docker exec "$server" sh -ec '
+ export ZONECTL_TOKEN_FILE=/run/zc/netops
+ for i in $(seq 1 15);do
+  if zonectl history >/run/after-loss 2>/dev/null;then break;fi
+  sleep 1
+ done
+ cmp /run/before-loss /run/after-loss
+ zonectl refresh /lab/plan.csv >/run/reconnected
+ jq -e "any(.Snapshot.Network.Leases[]; .Address==\"192.0.2.50\" and .Device==\"02:00:00:00:00:07\" and .State==0 and .End>now)" /run/reconnected
+ echo "PASS unavailable reads and mutations, unchanged history, live lease readback on reconnect at $(date +%s)"
+'

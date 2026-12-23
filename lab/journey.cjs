@@ -99,9 +99,11 @@ async function run(){
     await msg(/on-hold/)
     const panel=await expand('07','on-hold')
     assert.match(await panel.innerText(),/Cache deadline.*Earliest release/)
+    assert.match(await panel.innerText(),/Wait until the earliest release time/)
     await button('Check for safe release').click()
     await panel.locator('summary').first().waitFor()
-    await page.getByText('Earliest release',{exact:false}).waitFor({state:'attached'})
+    await panel.locator('p').filter({hasText:/Cache deadline.*Earliest release/}).waitFor({state:'attached'})
+    await panel.getByRole('listitem',{includeHidden:true}).filter({hasText:'Wait until the earliest release time'}).waitFor({state:'attached'})
     stamp('retirement held')
     break
    case 'reuse':

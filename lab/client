@@ -38,6 +38,8 @@ docker exec "$client" sh -ec '
  done
  echo "PASS stock client acquisition, renewal, address, options and dig"
 ' sh "$address" "$name" "$1"
+# During a management outage lab/db-outage checks the live lease on recovery.
+if [ "${2:-}" = serving ];then exit 0;fi
 docker exec zonectl-ddi-service sh -ec '
  export ZONECTL_TOKEN_FILE=/run/zc/netops
  zonectl refresh /lab/plan.csv >/run/leased

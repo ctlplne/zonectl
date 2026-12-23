@@ -297,6 +297,7 @@ components:
             LeaseUntil: {type: integer}
             CacheUntil: {type: integer}
             HoldUntil: {type: integer}
+            Reasons: {type: [array, 'null'], items: {type: string}}
   responses:
     Error:
       description: Invalid or unauthorized request, conflict or unavailable service

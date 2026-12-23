@@ -21,6 +21,7 @@ type Retirement struct {
 	HoldSeconds                                 int64
 }
 type Hold struct {
+	Reasons                           []string
 	ID                                string
 	CacheUntil, LeaseUntil, HoldUntil int64
 }
@@ -159,31 +160,69 @@ func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 		return 0, nil
 	}
 }
+func sameValues(a, b []string) bool {
+	left, right := slices.Clone(a), slices.Clone(b)
+	slices.Sort(left)
+	slices.Sort(right)
+	return slices.Equal(left, right)
+}
+
 func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
+	h.Reasons = []string{}
+	block := func(msg string) {
+		if !slices.Contains(h.Reasons, msg) {
+			h.Reasons = append(h.Reasons, msg)
+		}
+	}
+	if p.Retirement == nil || p.Retirement.HoldSeconds < 1 || p.ID == "" || h.ID != "" && (h.ID != p.ID || h.CacheUntil <= 0) {
+		block("Check the retirement revision and configured hold period.")
+		return h, false
+	}
 	if h.ID == "" {
 		h.ID = p.ID
 		h.CacheUntil = now.Unix() + PublishTTL
 	}
-	ready := s.Complete(now) && s.Scope == p.Scope && len(s.Answers) == 4
+	if s.Scope != p.Scope || !s.Complete(now) {
+		block("Refresh provider data for the original site and network.")
+	}
+	if !s.dnsPaths(p.Claim, now) {
+		block("Repeat both lookups at the authority and resolver for this view.")
+	}
 	for _, l := range s.Network.Leases {
 		if l.Address != p.Claim.Address {
 			continue
 		}
 		h.LeaseUntil = max(h.LeaseUntil, l.End)
-		if l.State != 2 || l.End > now.Unix() {
-			ready = false
+		switch {
+		case l.State == 1:
+			block("Kea reports a declined address. Resolve the conflict before reuse.")
+		case l.State != 2 || l.End > now.Unix():
+			block("Wait for Kea to reclaim the lease.")
 		}
 	}
-	h.HoldUntil = max(h.LeaseUntil, h.CacheUntil) + p.Retirement.HoldSeconds
 	for _, r := range s.Records {
 		if r.Name == p.Retirement.Reverse.Before.Name || r.Type == "A" && (slices.Contains(r.Values, p.Claim.Address) || slices.Contains(r.Disabled, p.Claim.Address)) {
-			ready = false
+			block("Check remaining DNS records with the zone owner.")
 		}
 	}
 	for _, ans := range s.Answers {
-		if !ans.Source.Fresh(now) || ans.Status != "NOERROR" && ans.Status != "NXDOMAIN" || slices.Contains(ans.Values, p.Claim.Address) || ans.Type == "PTR" && len(ans.Values) > 0 {
-			ready = false
+		valid := ans.Status == "NOERROR" || ans.Status == "NXDOMAIN" && len(ans.Values) == 0
+		unchanged := ans.Type == "A" && sameValues(ans.Values, p.Retirement.Forward.After) || ans.Type == "PTR" && len(ans.Values) == 0
+		if !valid || !unchanged || slices.Contains(ans.Values, p.Claim.Address) {
+			block("DNS still differs from the approved result. Recheck publication and cache expiry.")
+			if ans.Source.Fresh(now) && ans.Source.System == "resolver" && len(ans.Values) > 0 {
+				h.CacheUntil = max(h.CacheUntil, ans.Source.Observed.Unix()+int64(ans.TTL))
+			}
 		}
 	}
-	return h, ready && now.Unix() >= h.HoldUntil
+	deadline := max(h.LeaseUntil, h.CacheUntil)
+	if deadline > 0 && p.Retirement.HoldSeconds > 1<<63-1-deadline {
+		block("Invalid hold deadline. Review the configured duration.")
+		return h, false
+	}
+	h.HoldUntil = deadline + p.Retirement.HoldSeconds
+	if now.Unix() < h.HoldUntil {
+		block("Wait until the earliest release time and check again.")
+	}
+	return h, len(h.Reasons) == 0
 }
