@@ -62,4 +62,4 @@ db-test: console no-host-dns
 # Control-plane load on real PostgreSQL. Takes about three minutes.
 .PHONY: scale-test
 scale-test: console no-host-dns
-	go test -tags db -run ScaleControlPlane -v -timeout 20m ./cmd/zonectl
+	go test -count=1 -tags db -run ScaleControlPlane -v -timeout 20m ./cmd/zonectl

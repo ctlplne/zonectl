@@ -121,7 +121,7 @@ echo "PASS $(wc -l </run/rebuild-axfr.old) records in two zones and every author
 pid=$(cat /run/recursor.pid); test "$(cat /proc/$pid/comm)" = pdns_recursor; kill "$pid"; gone "$pid"
 pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 &
 echo $! >/run/recursor.pid
-for i in $(seq 1 20); do if dig +short +tries=1 +time=1 @192.0.2.10 ns.lab.test A | grep -q .; then break; fi; sleep 1; done
+for i in $(seq 1 20); do if dig +short +tries=1 +time=1 @192.0.2.10 ns.lab.test A | grep -q '^192'; then break; fi; sleep 1; done
 resolved | diff /run/rebuild-resolved.old -
 echo 'PASS the resolver gives the same answers from the rebuilt server'
 # The subnet comes only from the unpacked file. The rest belongs to the server.

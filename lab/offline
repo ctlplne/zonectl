@@ -4,6 +4,7 @@
 # usage: lab/offline OLD.tar NEW.tar PUBLIC_KEY
 set -eu
 cd "$(dirname "$0")/.."
+if [ $# != 3 ]; then echo "usage: lab/offline OLD.tar NEW.tar PUBLIC_KEY, got $# files" >&2; exit 2; fi
 old=$1; new=$2; key=$3
 work=$(mktemp -d build/offline-lab-XXXXXX)
 guest=
