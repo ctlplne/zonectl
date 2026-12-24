@@ -51,8 +51,8 @@ func NewNeed(p Plan, revision string) Need {
 // Unmet says what the need still waits for. A broken need can never be met.
 func (n Need) Unmet(revision, state string) (waits string, broken bool) {
 	switch {
-	case state == "cancelled":
-		return n.ID + " was cancelled", true
+	case state == "cancelled" || state == Superseded:
+		return n.ID + " was " + state, true
 	case revision != n.Revision:
 		return n.ID + " was changed after this schedule was made", true
 	case state == n.State:

@@ -74,7 +74,7 @@ func (s *Server) device(ctx context.Context, id string) (ddi.DeviceCheck, error)
 	}); err != nil {
 		return ddi.DeviceCheck{}, err
 	}
-	if job.State == "cancelled" || job.State == "retired" {
+	if job.State == "cancelled" || job.State == "retired" || job.State == ddi.Superseded {
 		return ddi.DeviceCheck{ID: job.Plan.ID, State: job.State, Revision: job.Revision, Name: job.Plan.Claim.Name, Address: job.Plan.Claim.Address, Device: job.Plan.Claim.Device, Checked: time.Now().UTC(), Complete: true, Drift: []string{}, Elsewhere: []ddi.Elsewhere{}}, nil
 	}
 	snap := s.Provider.Collect(ctx, []ddi.Assignment{job.Plan.Claim})

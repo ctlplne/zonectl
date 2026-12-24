@@ -77,12 +77,17 @@ func (s *Server) challenge(ctx context.Context, w http.ResponseWriter, r *http.R
 		return
 	}
 	now := time.Now()
+	note := s.notesAt(s.Execution.Lock)
+	var mark store.Mark
 	var c ddi.Challenge
 	var problem string
 	code := 409
 	err = s.DB.Do(ctx, true, func(t *store.Tx) error {
 		list, e := t.Challenges()
 		if e != nil {
+			return e
+		}
+		if problem, e = note.older(t); e != nil || problem != "" {
 			return e
 		}
 		at := slices.IndexFunc(list, func(x ddi.Challenge) bool { return x.ID == id })
@@ -96,7 +101,10 @@ func (s *Server) challenge(ctx context.Context, w http.ResponseWriter, r *http.R
 				return nil
 			}
 			c.State = "removing"
-			return t.Challenge(u.ID, "challenge-removing", c)
+			if e = t.Challenge(u.ID, "challenge-removing", c); e == nil {
+				mark, e = t.Mark()
+			}
+			return e
 		}
 		grant, name, refused := s.challengeName(u, host, now)
 		if refused != "" {
@@ -121,7 +129,10 @@ func (s *Server) challenge(ctx context.Context, w http.ResponseWriter, r *http.R
 			return nil
 		}
 		c = ddi.Challenge{ID: id, Name: name, Value: value, By: u.ID, State: "pending"}
-		return t.Challenge(u.ID, "challenge", c)
+		if e = t.Challenge(u.ID, "challenge", c); e == nil {
+			mark, e = t.Mark()
+		}
+		return e
 	})
 	if err != nil {
 		send(w, 503, "Unable to complete this operation. Check the database and scope.")
@@ -133,6 +144,10 @@ func (s *Server) challenge(ctx context.Context, w http.ResponseWriter, r *http.R
 	}
 	if c.State == "removed" {
 		send(w, 200, c)
+		return
+	}
+	if mark.Seq != 0 && note.write(mark) != nil {
+		send(w, 503, noteFailed)
 		return
 	}
 	if err := writer.ChangeTXT(ctx, c.Name, c.Value, add); err != nil {

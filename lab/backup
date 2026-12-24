@@ -1,0 +1,63 @@
+#!/bin/sh
+# Restore an old database backup after an address moved to another live device.
+# Run after ./lab/run managed, then ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+./lab/execute
+./lab/client printer
+./lab/attest
+docker exec "$server" sh -ec 'cd /tmp; runuser -u postgres -- pg_dump -Fc zonectl >/run/old.dump; test -s /run/old.dump'
+echo 'PASS took a backup while printer-07 held .50'
+./lab/retire
+./lab/reuse
+renewed(){ docker exec "$device" sh -c 'grep -c "^RENEW 192.0.2.50 " /run/observations'; }
+before=$(renewed)
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+refused(){ if "$@" >/run/x 2>&1; then echo "accepted: $*"; exit 1; fi; grep -q 'restored from a backup' /run/x || { cat /run/x; exit 1; }; }
+pid=$(cat /run/api.pid)
+for child in $(cat "/proc/$pid/task/$pid/children"); do test "$(cat /proc/$child/comm)" = zonectl; kill "$child"; done
+sleep 1
+cd /tmp
+runuser -u postgres -- dropdb zonectl
+runuser -u postgres -- createdb zonectl
+runuser -u postgres -- pg_restore --exit-on-error -d zonectl </run/old.dump
+sh /lab/api
+for i in $(seq 1 10); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+zonectl changes | jq -e 'length==1 and .[0].State=="verified"' >/dev/null
+wrote=$(wc -l </run/read-trace)
+serial=$(sha256sum /run/kea/kea.conf)
+# Work goes on for a while before anyone notices.
+for i in $(seq 1 15); do zonectl refresh /lab/plan.csv >/dev/null; done
+zonectl changes | jq '{ID:.[0].Plan.ID,Revision:.[0].Revision,Reason:"Replaced"}' >/run/again
+if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl retire /run/again >/run/x 2>&1; then exit 1; fi
+jq '.ID="printer-09-001"|.Request.Name="printer-09.lab.test"|.Request.Device="02:00:00:00:00:09"' /lab/request.json >/run/ninth
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/ninth | jq '{ID:.Plan.ID,Revision}' >/run/approve9
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve9 >/dev/null
+refused zonectl apply /run/approve9
+test "$serial" = "$(sha256sum /run/kea/kea.conf)"
+if tail -n +"$((wrote+1))" /run/read-trace | grep -E '^(accepted|config-set|config-write)'; then exit 1; fi
+zonectl restore >/run/restore
+jq -e '.Older and (.Unknown|length)==1 and (.Unknown[0].Device=="02:00:00:00:00:08") and any(.Items[]; .ID=="printer-07-001" and .Next=="superseded")' /run/restore >/dev/null || { cat /run/restore; exit 1; }
+echo 'PASS the old database was recognised although 15 saves had passed its last number, and nothing was written from it'
+INNER
+docker exec "$server" cat /run/restore | ruby api/response.rb restore
+browser=$(docker run -d --pull never --rm --name zonectl-backup-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/backup.cjs "$browser:/tmp/backup.cjs"
+for role in netops reviewer; do docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"; done
+docker exec "$browser" node /tmp/backup.cjs
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl changes | jq -e 'any(.[]; .Plan.ID=="printer-07-001" and .State=="superseded")' >/dev/null
+zonectl apply /run/approve9 | jq -e '.State=="awaiting-observation" and .Plan.Claim.Address!="192.0.2.50"' >/dev/null
+jq -e '[.Dhcp4.subnet4[0].reservations[]|select(."ip-address"=="192.0.2.50")]|length==1 and .[0]."hw-address"=="02:00:00:00:00:08"' /run/kea/kea.conf >/dev/null
+test "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.50)" = printer-08.lab.test.
+echo 'PASS after acceptance a waiting change was applied elsewhere, and .50 still belongs to printer-08'
+INNER
+test "$(renewed)" -gt "$before"
+echo 'PASS printer-08 kept renewing .50 through all of it'
+./lab/run verify

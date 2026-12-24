@@ -195,6 +195,9 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 	case "POST /v1/cancel":
 		s.cancel(ctx, w, r, u)
 		return
+	case "GET /v1/restore", "POST /v1/restore":
+		s.restore(ctx, w, r, u)
+		return
 	case "POST /v1/capacity":
 		s.capacity(ctx, w, r, u)
 		return
@@ -400,7 +403,7 @@ func run(args []string) error {
 			return errors.New("provide a change ID")
 		}
 		args[0] += "?id=" + args[1]
-	case "plan", "move":
+	case "plan", "move", "restore":
 		if len(args) == 2 {
 			if args[1] == "-" {
 				body = input

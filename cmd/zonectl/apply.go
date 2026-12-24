@@ -48,10 +48,12 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		return job, 409, "Another writer is active."
 	}
+	note := s.notesAt(s.Execution.Lock)
 	for range 10 {
 		var snap ddi.Snapshot
 		var dispatch string
 		var issue, hold string
+		var mark store.Mark
 		e = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			var err error
 			job, err = t.Work(id)
@@ -62,6 +64,9 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 				return errors.New("revision changed")
 			}
 			if err := t.RequireClaim(job.Plan); err != nil {
+				return err
+			}
+			if hold, err = note.older(t); err != nil || hold != "" {
 				return err
 			}
 			if job.State == "awaiting-observation" || job.State == "verified" {
@@ -124,7 +129,11 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			if dispatch == "" {
 				return errors.New("unexpected provider state")
 			}
-			return t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch})
+			if err := t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch}); err != nil {
+				return err
+			}
+			mark, err = t.Mark()
+			return err
 		})
 		if e != nil {
 			return job, 409, "Check the approved revision and provider state before retrying."
@@ -137,6 +146,9 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 		}
 		if job.State == "awaiting-observation" || job.State == "verified" {
 			return job, 200, ""
+		}
+		if dispatch != "" && note.write(mark) != nil {
+			return job, 503, noteFailed
 		}
 		a := job.Plan.Claim
 		switch dispatch {

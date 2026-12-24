@@ -309,7 +309,7 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 // noticeKinds are the events worth telling another system about. Reads, saved
 // observations and the delivery records themselves stay local.
 const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
- 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn')`
+ 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn','superseded','restore-accepted')`
 
 // After returns notable events beyond a position, in order.
 func (t *Tx) After(seq int64, limit int) ([]Event, error) {

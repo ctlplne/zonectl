@@ -1,6 +1,7 @@
 package store
 
 import (
+	"crypto/rand"
 	"errors"
 	"github.com/jackc/pgx/v5"
 	"slices"
@@ -27,8 +28,7 @@ func (t *Tx) List() ([]Work, error) {
 
 // WorkStates are all states of a change. Each move into one of them stores an
 // event of that kind in the same transaction, under the lock of the site.
-var WorkStates = []string{"proposed", "approved", "reserving", "persisting", "publishing-A", "publishing-PTR", "awaiting-observation", "verified",
-	"retire-proposed", "retire-approved", "withdrawing-A", "withdrawing-PTR", "unreserving", "persisting-retirement", "removed", "on-hold", "retired", "cancelled"}
+var WorkStates = ddi.WorkStates
 
 const workSeq = `SELECT coalesce(max(e.seq),0) FROM unnest($1::text[]) k
  CROSS JOIN LATERAL (SELECT seq FROM zonectl.events WHERE kind=k ORDER BY seq DESC LIMIT 1) e`
@@ -139,6 +139,40 @@ func (t *Tx) Release(w *Work, actor string) error {
 	return t.Transition(w, actor, "retired")
 }
 
+// Mark identifies one stored event. The request text is random or unique, so a
+// restored database that reuses the number does not match.
+type Mark struct {
+	Seq     int64
+	Request string
+}
+
+// Mark returns the newest event of this site.
+func (t *Tx) Mark() (Mark, error) {
+	var m Mark
+	err := t.QueryRow(t.ctx, "SELECT seq,request FROM zonectl.events ORDER BY seq DESC LIMIT 1").Scan(&m.Seq, &m.Request)
+	return m, err
+}
+func (t *Tx) Has(m Mark) (bool, error) {
+	var ok bool
+	err := t.QueryRow(t.ctx, "SELECT EXISTS(SELECT FROM zonectl.events WHERE seq=$1 AND request=$2)", m.Seq, m.Request).Scan(&ok)
+	return ok, err
+}
+
+// Supersede ends a change that a restored history still holds but the services
+// do not. Its open schedule ends with it.
+func (t *Tx) Supersede(w *Work, actor, reason string) error {
+	if _, e := t.Exec(t.ctx, "DELETE FROM zonectl.claims WHERE change_id=$1", w.Plan.ID); e != nil {
+		return e
+	}
+	if e := t.endSchedules(w, actor, "The change was superseded."); e != nil {
+		return e
+	}
+	if e := t.Append(actor, "superseding", rand.Text(), map[string]string{"ID": w.Plan.ID, "Revision": w.Revision, "Reason": reason}); e != nil {
+		return e
+	}
+	return t.Transition(w, actor, "superseded")
+}
+
 // Cancel frees the claim of a request that never reached a provider. An open
 // schedule ends with it.
 func (t *Tx) Cancel(w *Work, actor, reason string) error {
@@ -149,19 +183,26 @@ func (t *Tx) Cancel(w *Work, actor, reason string) error {
 	if tag.RowsAffected() != 1 {
 		return errors.New("claim no longer matches")
 	}
-	_, schedules, e := t.Windows()
-	if e != nil {
+	if e = t.endSchedules(w, actor, "The request was cancelled."); e != nil {
 		return e
-	}
-	for _, s := range schedules {
-		if s.ID == w.Plan.ID && (s.State == "waiting" || s.State == "running") {
-			if e = t.Append(actor, "unscheduled", "cancel-schedule/"+s.ID+"/"+s.Start.String(), map[string]string{"ID": s.ID, "Revision": s.Revision, "Reason": "The request was cancelled."}); e != nil {
-				return e
-			}
-		}
 	}
 	if e = t.Append(actor, "cancellation", "cancellation/"+w.Plan.ID, map[string]string{"ID": w.Plan.ID, "Revision": w.Revision, "Reason": reason}); e != nil {
 		return e
 	}
 	return t.Transition(w, actor, "cancelled")
+}
+
+func (t *Tx) endSchedules(w *Work, actor, reason string) error {
+	_, schedules, e := t.Windows()
+	if e != nil {
+		return e
+	}
+	for _, s := range schedules {
+		if s.ID == w.Plan.ID && s.Open() {
+			if e = t.Append(actor, "unscheduled", "cancel-schedule/"+s.ID+"/"+s.Start.String(), map[string]string{"ID": s.ID, "Revision": s.Revision, "Reason": reason}); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
 }

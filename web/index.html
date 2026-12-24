@@ -68,6 +68,12 @@
 <ul id="netbox-notes"></ul>
 </div>
 </section>
+<details id="restore" hidden><summary>Restored database</summary>
+<p>After zonectl's database was restored from a backup, it does not know later changes. Compare every open change with the live services. An approver then accepts the result, which corrects the states shown here. The services themselves are not changed.</p>
+<button id="restore-read" type="button">Compare after a restore</button>
+<p id="restore-state"></p><div id="restore-items"></div>
+<form id="restore-form" hidden><label>Reason to accept <input name="Reason" maxlength="500" autocomplete="off" required></label>
+<button>Accept this comparison</button></form></details>
 <section id="move" hidden aria-labelledby="move-title">
 <h2 id="move-title">Move to another DNS provider</h2>
 <p id="move-sides"></p>

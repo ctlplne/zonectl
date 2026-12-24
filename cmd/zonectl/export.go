@@ -55,7 +55,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		// Say what is unfinished, so nobody has to find it in the history.
 		for _, j := range jobs {
 			switch j.State {
-			case "verified", "retired", "cancelled":
+			case "verified", "retired", "cancelled", ddi.Superseded:
 			default:
 				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("Change %s for %s is %s. It is not verified as finished.", j.Plan.ID, j.Plan.Claim.Name, j.State))
 			}

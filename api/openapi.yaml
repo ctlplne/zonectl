@@ -290,6 +290,32 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Change'}
         default: {$ref: '#/components/responses/Error'}
+  /restore:
+    get:
+      operationId: restored
+      summary: Compare every open change with the live services after a database restore
+      description: Reads only. Refuses while another writer is active or a service does not answer completely.
+      responses:
+        '200': {$ref: '#/components/responses/Restore'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: acceptRestore
+      summary: Approver accepts exactly the comparison that was shown
+      description: Moves each change to its Next state and allows writes again. Refused while any item has a Problem.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Revision, Reason]
+              properties:
+                Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                Reason: {type: string, minLength: 1, maxLength: 500}
+      responses:
+        '200': {$ref: '#/components/responses/Restore'}
+        default: {$ref: '#/components/responses/Error'}
   /device:
     get:
       operationId: device
@@ -1415,6 +1441,32 @@ components:
             Reasons: {type: [array, 'null'], items: {type: string}}
             Notes: {type: array, items: {type: string}, description: Facts that do not delay the release}
   responses:
+    Restore:
+      description: Differences between this history and the live services
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [Older, Items, Unknown, Revision]
+            properties:
+              Older: {type: boolean, description: The database lacks the last change made from this program. Every write is refused}
+              Items:
+                type: array
+                items:
+                  type: object
+                  required: [ID, Name, Address, Device, State, Revision, Next, Why]
+                  properties:
+                    ID: {$ref: '#/components/schemas/ID'}
+                    Name: {type: string}
+                    Address: {type: string}
+                    Device: {type: string}
+                    State: {type: string}
+                    Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                    Next: {type: string, description: State that fits the live services}
+                    Why: {type: string}
+                    Problem: {type: string, description: Set if a person must correct the services first}
+              Unknown: {type: array, items: {$ref: '#/components/schemas/Assignment'}, description: Live reservations in the managed range that this history does not know. They stay and are never allocated}
+              Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
     Move:
       description: Both providers as they are now, and the current move
       content:

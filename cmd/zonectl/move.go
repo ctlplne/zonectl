@@ -241,6 +241,7 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 		return "Another move is running.", nil
 	}
 	end := time.Now().Add(moveTime)
+	note := s.notesAt(s.Move.Lock)
 	var refused provider.Refusal
 	for {
 		_, _, rows, err := s.compare(ctx)
@@ -249,9 +250,14 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 		}
 		var m ddi.ZoneMove
 		var next []ddi.MoveSet
+		var mark store.Mark
 		err = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			list, e := t.Moves()
 			if e != nil {
+				return e
+			}
+			if why, e := note.older(t); e != nil || why != "" {
+				problem = "This database does not hold the last step of a move made from here, so it was probably restored from a backup. Compare both providers and start a new move. " + "Remove " + note.path + " once that is done."
 				return e
 			}
 			if len(list) == 0 || list[len(list)-1].Revision != revision {
@@ -307,12 +313,20 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 				keys = append(keys, x.Key())
 			}
 			if copying {
-				return t.Append(u.ID, "move-step", rand.Text(), map[string]any{"Revision": revision, "Keys": keys})
+				e = t.Append(u.ID, "move-step", rand.Text(), map[string]any{"Revision": revision, "Keys": keys})
+			} else {
+				e = t.Append(u.ID, "move-remove", rand.Text(), map[string]any{"Revision": revision, "Keys": keys})
 			}
-			return t.Append(u.ID, "move-remove", rand.Text(), map[string]any{"Revision": revision, "Keys": keys})
+			if e == nil {
+				mark, e = t.Mark()
+			}
+			return e
 		})
 		if err != nil || problem != "" || len(next) == 0 {
 			return problem, err
+		}
+		if note.write(mark) != nil {
+			return noteFailed, nil
 		}
 		if copying {
 			err = writer.CreateSets(ctx, next)

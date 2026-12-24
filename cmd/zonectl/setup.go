@@ -38,6 +38,7 @@ Use - for an input file to read the body from stdin after any token line.
   plan [REVISION.json] (address plan from NetBox or a DDI product)
   challenges | challenge FILE.json | unchallenge FILE.json (certificate validation)
   device CHANGE_ID (live check) | cancel FILE.json
+  restore [ACCEPT.json] (after a database restore, compare and accept)
   windows | freeze FILE.json | unfreeze FILE.json
   schedule FILE.json | unschedule FILE.json
   domains | register FILE.csv | delegation

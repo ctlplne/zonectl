@@ -391,7 +391,7 @@ type HistoryEvent={Kind:string,Actor:string,Occurred:string,Body:Record<string,a
 const kinds:Record<string,string>={proposed:'Requested',approved:'Approved',reserving:'Started the reservation',persisting:'Reservation confirmed, saving it permanently',readback:'Read both services again',dispatch:'Sent to the service',accepted:'The service accepted it',
  uncertain:'The service gave no clear answer',conflict:'Stopped by a difference','publishing-A':'Started the forward record','publishing-PTR':'Started the reverse record','awaiting-observation':'Published, waiting for a client check',verified:'Verified with a real client',observation:'Client report checked',
  'retire-proposed':'Retirement requested','retire-approved':'Retirement approved','withdrawing-A':'Started removing the forward record','withdrawing-PTR':'Started removing the reverse record',unreserving:'Started removing the reservation','persisting-retirement':'Reservation removed, saving that permanently',
- removed:'Removed from both services','on-hold':'Address on hold',hold:'Checked for safe release',retired:'Released',cancelled:'Cancelled',cancellation:'Reason for the cancellation',scheduled:'Scheduled',unscheduled:'Schedule cancelled','schedule-run':'Schedule started an attempt','schedule-result':'Schedule result'}
+ removed:'Removed from both services','on-hold':'Address on hold',hold:'Checked for safe release',retired:'Released',superseded:'Ended, because it no longer exists at the services',superseding:'Reason it ended','restore-accepted':'Restored database accepted',cancelled:'Cancelled',cancellation:'Reason for the cancellation',scheduled:'Scheduled',unscheduled:'Schedule cancelled','schedule-run':'Schedule started an attempt','schedule-result':'Schedule result'}
 const actions:Record<string,string>={'config-set':'reservation','config-write':'permanent reservation',A:'forward record',PTR:'reverse record','remove-A':'removal of the forward record','remove-PTR':'removal of the reverse record','remove-reservation':'removal of the reservation','persist-removal':'permanent removal'}
 function drawHistory(place:HTMLElement,events:HistoryEvent[]){
  const t=document.createElement('table')
@@ -462,7 +462,7 @@ function drawBatches(list:Work[],role:string|undefined){
   const name=/^(batch-.+)-\d{3}$/.exec(w.Plan.ID)?.[1]
   if(name)groups.set(name,[...(groups.get(name)??[]),w])
  }
- const open=[...groups].filter(([,g])=>g.some(w=>!['verified','retired','cancelled'].includes(w.State)))
+ const open=[...groups].filter(([,g])=>g.some(w=>!['verified','retired','cancelled','superseded'].includes(w.State)))
  el('batches').replaceChildren()
  if(!open.length)return
  table('batches',['Batch','Devices','States','Action'],open.map(([name,g])=>[name,String(g.length),[...new Set(g.map(w=>w.State))].join(', '),'']))
@@ -511,6 +511,42 @@ type DomainAlert={ID:string,Domain:string,Owner:string,Level:string,Problem:stri
 type DomainReport={Checked:string|null,Stale:boolean,Domains:{Name:string,Registration:Registered|null,Check:DomainCheck|null}[],Alerts:DomainAlert[],Next:string}
 type MoveRow={Name:string,Type:string,State:string,TTL:number,Values:string[],Target?:string[],TargetTTL?:number,Note?:string}
 type MoveReport={From:string,To:string,Checked:string,Revision:string,Counts:Record<string,number>,Rows:MoveRow[],Move:{Revision:string,State:string,Requester:string}|null,Left:number,Answers:string[],Ready:boolean,Next:string}
+type RestoreReport={Older:boolean,Items:{ID:string,Name:string,Address:string,Device:string,State:string,Next:string,Why:string,Problem?:string}[],Unknown:Assignment[],Revision:string}
+let restoreRole='',restoreSeen=''
+function resetRestore(role=''){
+ restoreRole=role
+ restoreSeen=''
+ el('restore').hidden=role!=='operator'&&role!=='approver'
+ el('restore-form').hidden=true
+ el('restore-state').textContent=''
+ el('restore-items').replaceChildren()
+}
+function drawRestore(r:RestoreReport,accepted=false){
+ const wrong=r.Items.filter(x=>x.Problem).length,moved=r.Items.filter(x=>x.Next!==x.State).length
+ restoreSeen=accepted?'':r.Revision
+ el('restore-state').textContent=(accepted?'Accepted. Changes can be applied again. ':r.Older?'This database lacks the last change made from here. Nothing is written until this is accepted. ':'This database holds the last change made from here. ')+
+  r.Items.length+' open changes, '+moved+' to correct, '+wrong+' that someone must repair at the services first, '+r.Unknown.length+' reservations unknown to this history.'
+ el('restore-items').replaceChildren()
+ const rows=[...r.Items.map(x=>[x.Name+'\n'+x.Address,x.State,x.Problem?'Repair first':x.Next===x.State?'No change':x.Next,x.Problem??x.Why]),
+  ...r.Unknown.map(x=>[(x.Name||x.Device)+'\n'+x.Address,'Not in this history','Stays as it is','Kea reserves it for '+x.Device+'. It is never given to another device.'])]
+ if(rows.length)table('restore-items',['Device','State in this history','After accepting','Live services'],rows)
+ el('restore-form').hidden=accepted||restoreRole!=='approver'||wrong>0
+}
+el('restore-read').onclick=async()=>{
+ try{message('Comparing with the live services…');drawRestore(await api('restore') as RestoreReport);message('Compared.')}
+ catch(err){el('restore-form').hidden=true;message(String(err))}
+}
+el('restore-form').onsubmit=async e=>{
+ e.preventDefault()
+ const form=el('restore-form') as HTMLFormElement
+ try{
+  const done=await api('restore',JSON.stringify({Revision:restoreSeen,Reason:String(new FormData(form).get('Reason'))})) as RestoreReport
+  form.reset()
+  await changes()
+  drawRestore(done,true)
+  message('Restored database accepted.')
+ }catch(err){message(String(err))}
+}
 let moveUser={ID:'',Role:''}
 function resetMove(){
  for(const id of ['move-sides','move-next'])el(id).textContent=''
@@ -691,6 +727,7 @@ async function changes(){
  el('save-csv').hidden=!!user.PlanSource
  el('move').hidden=!user.Move
  moveUser=user
+ if(restoreRole!==user.Role)resetRestore(user.Role)
  el('plan-owner').textContent=user.PlanSource
  el('export').hidden=user.Role!=='operator'
  const network=current?.Snapshot.Network
@@ -815,7 +852,7 @@ async function changes(){
    }
    panel.append(wrap,button)
   }
-  if(!['proposed','approved','retired','cancelled'].includes(state)){
+  if(!['proposed','approved','retired','cancelled','superseded'].includes(state)){
    const result=document.createElement('p')
    const button=document.createElement('button')
    button.textContent='Compare with live systems'

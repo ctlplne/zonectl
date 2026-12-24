@@ -40,7 +40,7 @@ raise 'open worksheet' unless capacity['additionalProperties']==false
 plan = body(paths.fetch('/plan').fetch('post'))
 exact_fields(plan,%w[Revision])
 raise 'open plan revision' unless plan['additionalProperties']==false
-{'bulk'=>%w[Action Batch Rows Revision],'sighting'=>%w[Location Server Name Type Status Values Observed],'move'=>%w[Action Revision Reason],'session'=>%w[ID Verifier],'delegation'=>%w[Check],'freeze'=>%w[ID From Until Reason],'unfreeze'=>%w[ID Reason],'unschedule'=>%w[ID Revision Reason],'cancel'=>%w[ID Revision Reason],'challenge'=>%w[ID Host Value],'unchallenge'=>%w[ID]}.each do |name, expected|
+{'bulk'=>%w[Action Batch Rows Revision],'sighting'=>%w[Location Server Name Type Status Values Observed],'move'=>%w[Action Revision Reason],'restore'=>%w[Reason Revision],'session'=>%w[ID Verifier],'delegation'=>%w[Check],'freeze'=>%w[ID From Until Reason],'unfreeze'=>%w[ID Reason],'unschedule'=>%w[ID Revision Reason],'cancel'=>%w[ID Revision Reason],'challenge'=>%w[ID Host Value],'unchallenge'=>%w[ID]}.each do |name, expected|
   window = body(paths.fetch('/'+name).fetch('post'))
   exact_fields(window,expected)
   raise name unless window['additionalProperties']==false

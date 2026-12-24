@@ -404,7 +404,7 @@ zonectl can move the two zones of a site between any of its DNS providers while 
   "Authority": "192.0.2.30:53",
   "Update": "192.0.2.30:53",
   "UpdateKeyFile": "/run/zonectl/update.key",
-  "Lock": "/run/zonectl/move.lock"
+  "Lock": "/var/lib/zonectl/move.lock"
 }
 ```
 
@@ -475,6 +475,23 @@ To fill in what repeats, add templates to the site configuration. They appear in
 ```json
 "Templates": [{"Name": "Printer", "Owner": "Facilities", "Reason": "New printer", "Days": 1460}]
 ```
+
+## Restore zonectl from a backup
+
+Back up the database with `pg_dump` and keep the configuration and credential files with it. DNS and DHCP do not depend on zonectl, so they keep serving while it is down or being restored.
+
+A restored database does not know the changes made after the backup. Writing from it could take an address from a device that received it later. Before each write to a provider, zonectl therefore notes the change in a small file beside `Execution.Lock`. If the database does not hold that change, zonectl refuses every write at that site and says why. Reading and saving comparisons still work.
+
+1. Restore the database and start zonectl.
+2. Open **Restored database** and choose **Compare after a restore**, or run `zonectl restore`. The list shows each open change, the state that fits the live services, and reservations that this history does not know.
+3. If an item says **Repair first**, correct the named record or reservation at its service and compare again.
+4. An approver accepts the comparison with a reason. In a terminal, `zonectl restore accept.json` takes the `Revision` and a `Reason`.
+
+Accepting corrects the states only. A change that no longer exists at the services becomes **superseded** and gives up its claim. Unknown reservations stay as they are, and zonectl never gives their addresses to another device. Certificate validation values and provider moves are not compared. Check those yourself.
+
+Keep `Execution.Lock` in a directory that zonectl can write and that survives a restart, not under `/run`. The note does not help if this directory is lost too, for example after moving to another machine. In that case, compare and accept before anyone applies a change.
+
+Run `./lab/run managed` and then `./lab/backup` to rehearse this with an address that has moved to another live device.
 
 ## Freeze and schedule changes
 

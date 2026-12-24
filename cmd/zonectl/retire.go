@@ -56,9 +56,11 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 	if syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		return job, hold, 409, "Writer busy."
 	}
+	note := s.notesAt(s.Execution.Lock)
 	for range 10 {
 		var snap ddi.Snapshot
 		var dispatch, frozen string
+		var mark store.Mark
 		done := false
 		e = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			var err error
@@ -68,6 +70,9 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			}
 			p := job.Plan
 			if err := t.RequireClaim(p); err != nil {
+				return err
+			}
+			if frozen, err = note.older(t); err != nil || frozen != "" {
 				return err
 			}
 			snap = s.Provider.Collect(ctx, []ddi.Assignment{p.Claim})
@@ -178,7 +183,11 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			if dispatch == "" {
 				return errors.New("unexpected retirement step")
 			}
-			return t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch})
+			if err := t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch}); err != nil {
+				return err
+			}
+			mark, err = t.Mark()
+			return err
 		})
 		if e != nil {
 			return job, hold, 409, "Retirement stopped. Check the approval, reservation, DNS sets and observer coverage."
@@ -188,6 +197,9 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 		}
 		if done {
 			return job, hold, 200, ""
+		}
+		if dispatch != "" && note.write(mark) != nil {
+			return job, hold, 503, noteFailed
 		}
 		switch dispatch {
 		case "remove-A":

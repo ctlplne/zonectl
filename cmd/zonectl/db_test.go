@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -525,6 +526,121 @@ func TestScheduledRetirementWaits(t *testing.T) {
 	if s := last(fourth.Plan.ID); s.State != "missed" || !strings.Contains(s.Last, "printer-07-001 is on-hold and must be retired") || b.state(fourth.Plan.ID) != "approved" {
 		t.Fatal(s)
 	}
+}
+
+// restoreInto loads a dump into a new database and connects as the runtime role.
+func restoreInto(t *testing.T, pool *pgxpool.Pool, name, dump string) *pgxpool.Pool {
+	t.Helper()
+	host := pool.Config().ConnConfig.Host
+	for _, args := range [][]string{{"createdb", "-h", host, "-U", "postgres", name}, {"psql", "-qX", "-v", "ON_ERROR_STOP=1", "-h", host, "-U", "postgres", "-d", name, "-f", dump}} {
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatal(args[0], err, string(out))
+		}
+	}
+	conf := pool.Config()
+	conf.ConnConfig.Database = name
+	next, err := pgxpool.NewWithConfig(context.Background(), conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(next.Close)
+	return next
+}
+
+func TestRestoredDatabaseIsFenced(t *testing.T) {
+	b := newBench(t)
+	apply := func(w store.Work, want int) string {
+		t.Helper()
+		return b.do("netops", "apply", obj{"ID": w.Plan.ID, "Revision": w.Revision}, want, nil)
+	}
+	first, second, third := b.approved("printer-07-001", "07"), b.approved("printer-08-001", "08"), b.approved("printer-09-001", "09")
+	apply(first, 200)
+	var clean restoreReport
+	if b.do("reviewer", "restore", nil, 200, &clean); clean.Older || len(clean.Items) != 3 || len(clean.Unknown) != 0 {
+		t.Fatalf("%+v", clean)
+	}
+	dump := filepath.Join(t.TempDir(), "dump.sql")
+	if out, err := exec.Command("pg_dump", "-h", b.DB.Pool.Config().ConnConfig.Host, "-U", "postgres", "-f", dump, "postgres").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+
+	// After the backup, 08 is published and 10 is new. Someone removes 07.
+	apply(second, 200)
+	tenth := b.approved("printer-10-001", "10")
+	apply(tenth, 200)
+	b.mu.Lock()
+	sub := b.kea["Dhcp4"].(map[string]any)["subnet4"].([]any)[0].(map[string]any)
+	sub["reservations"] = slices.DeleteFunc(sub["reservations"].([]any), func(r any) bool { return r.(map[string]any)["hw-address"] == "02:00:00:00:00:07" })
+	b.mu.Unlock()
+	b.zones.Apply("lab.test.", []standin.Set{{Name: "printer-07.lab.test.", Type: "A"}}, nil)
+	rev := "50.2.0.192.in-addr.arpa."
+	b.zones.Apply("2.0.192.in-addr.arpa.", []standin.Set{{Name: rev, Type: "PTR"}}, nil)
+
+	b.DB.Pool = restoreInto(t, b.DB.Pool, "restored", dump)
+	keaSets, writes := b.keaSets, b.cloud.Writes
+	// Ordinary use soon passes the old event number. The guard must stay.
+	for range 40 {
+		b.do("netops", "refresh", "address,name,device,owner\n192.0.2.45,plotter.lab.test,02:00:00:00:00:45,Facilities\n", 200, nil)
+	}
+	for _, w := range []store.Work{second, third} {
+		if got := apply(w, 409); !strings.Contains(got, "restored from a backup") {
+			t.Fatal(got)
+		}
+	}
+	if err := b.runDue(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if b.keaSets != keaSets || b.cloud.Writes != writes {
+		t.Fatal("wrote from an older database")
+	}
+	var r restoreReport
+	b.do("netops", "restore", nil, 200, &r)
+	next := map[string]string{}
+	for _, x := range r.Items {
+		if x.Problem != "" {
+			t.Fatal(x)
+		}
+		next[x.ID] = x.State + " " + x.Next
+	}
+	if !r.Older || next["printer-07-001"] != "awaiting-observation superseded" || next["printer-08-001"] != "approved awaiting-observation" || next["printer-09-001"] != "approved approved" ||
+		len(r.Unknown) != 1 || r.Unknown[0].Device != "02:00:00:00:00:10" {
+		t.Fatalf("%+v", r)
+	}
+	b.do("netops", "restore", obj{"Revision": r.Revision, "Reason": "mine"}, 403, nil)
+	b.do("reviewer", "restore", obj{"Revision": strings.Repeat("0", 64), "Reason": "stale"}, 409, nil)
+	b.do("reviewer", "restore", obj{"Revision": r.Revision, "Reason": "Disk failure, backup of this morning"}, 200, &r)
+	if r.Older || b.state("printer-07-001") != ddi.Superseded || b.state("printer-08-001") != "awaiting-observation" {
+		t.Fatal(r.Older, b.state("printer-07-001"), b.state("printer-08-001"))
+	}
+	// Writes work again, and neither the live nor the unknown device loses its address.
+	apply(third, 200)
+	again := b.approved("printer-11-001", "11")
+	if got := again.Plan.Claim.Address; got == tenth.Plan.Claim.Address || got == second.Plan.Claim.Address || got == third.Plan.Claim.Address {
+		t.Fatal("gave away a live address", got)
+	}
+	apply(again, 200)
+	if b.do("netops", "restore", nil, 200, &r); r.Older {
+		t.Fatal("still fenced")
+	}
+
+	// A half-removed device needs a person first.
+	b.zones.Apply("2.0.192.in-addr.arpa.", []standin.Set{{Name: ddiReverse(t, second.Plan.Claim.Address), Type: "PTR"}}, nil)
+	b.do("reviewer", "restore", nil, 200, &r)
+	if got := b.do("reviewer", "restore", obj{"Revision": r.Revision, "Reason": "x"}, 409, nil); !strings.Contains(got, "reverse record") {
+		t.Fatal(got)
+	}
+	// An unreadable note counts as a warning, never as permission.
+	os.WriteFile(b.notesAt(b.Execution.Lock).path, []byte("?"), 0600)
+	apply(b.approved("printer-12-001", "12"), 409)
+}
+
+func ddiReverse(t *testing.T, address string) string {
+	t.Helper()
+	name, err := dns.ReverseAddr(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return name
 }
 
 func TestWebhookSurvivesOutages(t *testing.T) {
