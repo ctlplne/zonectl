@@ -1,6 +1,6 @@
 # Run with ruby api/check.rb. Structural checks only.
 require 'yaml'
-doc = YAML.safe_load(File.read(File.join(__dir__, 'openapi.yaml')))
+doc = YAML.safe_load(File.read(File.join(__dir__, 'openapi.yaml'), encoding: 'UTF-8'))
 def validate_refs(obj, doc)
   if obj.is_a?(Hash)
     if obj.key?('$ref')
@@ -21,7 +21,7 @@ operations=doc.fetch('paths').flat_map do |path,methods|
     "#{method.upcase} /v1#{path}"
   end
 end
-routes=File.read(File.join(__dir__, '../cmd/zonectl/main.go')).scan(/(?:GET|POST) \/v1\/[a-z0-9-]+/).uniq
+routes=File.read(File.join(__dir__, '../cmd/zonectl/main.go'), encoding: 'UTF-8').scan(/(?:GET|POST) \/v1\/[a-z0-9-]+/).uniq
 raise 'API path mismatch' unless operations.sort == routes.sort
 puts "PASS #{operations.length} documented routes, local references and request and response declarations"
 # Validate the closed request shapes the command-line client must supply.
@@ -34,6 +34,9 @@ def body(operation)
   operation.fetch('requestBody').fetch('content').fetch('application/json').fetch('schema')
 end
 paths = doc.fetch('paths')
+capacity = body(paths.fetch('/capacity').fetch('post'))
+exact_fields(capacity,%w[Block Bits Used Excluded Target TargetUsed])
+raise 'open worksheet' unless capacity['additionalProperties']==false
 proposal = body(paths.fetch('/request').fetch('post'))
 request = proposal.fetch('properties').fetch('Request')
 exact_fields(proposal,%w[ID Request])

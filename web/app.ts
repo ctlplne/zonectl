@@ -91,6 +91,7 @@ function render(){
   table('serials',['Zone','Primary '+secondary.Primary,'Secondary '+secondary.Secondary],secondary.Serials.map(v=>[v.Zone,String(v.Primary??'Unavailable'),String(v.Secondary??'Unavailable')]))
  }
  updateSearchStatus()
+ updateCapacityStatus()
  updateV6Status()
  const query=input('search').value.toLowerCase()
  const plan=(s.Plan??[]).filter(a=>Object.values(a).join(' ').toLowerCase().includes(query))
@@ -127,6 +128,7 @@ async function loadInventoryReport(path='inventory',body?:BodyInit){
 el('login').onsubmit=e=>{
  e.preventDefault()
  session++
+ resetCapacity()
  resetSearch()
  resetV6()
  input('search').value=''
@@ -136,6 +138,7 @@ el('login').onsubmit=e=>{
  requestID=crypto.randomUUID()
  views=[]
  el('proposals').replaceChildren()
+ el('mode').replaceChildren()
  el('scope').textContent='Local workspace'
  el('disconnect').hidden=false
  token=input('token').value
@@ -194,7 +197,10 @@ el('request').onsubmit=async e=>{
 }
 async function changes(){
  resetSearch()
+ clearCapacity()
  const user=await api('identity')
+ el('live-presets').hidden=user.Role!=='operator'
+ el('pd-capacity').hidden=!user.IPv6
  el('import').hidden=user.Role!=='operator'
  el('export').hidden=user.Role!=='operator'
  const network=current?.Snapshot.Network
@@ -336,6 +342,7 @@ el('disconnect').onclick=()=>{
  session++
  token=''
  current=undefined
+ resetCapacity()
  resetSearch()
  el('workspace').hidden=true
  window.location.replace('/')
@@ -425,3 +432,77 @@ async function loadV6(){
  }catch(error){if(sequence===v6Sequence)el('scope6').textContent=String(error)}
 }
 el('lookup6').onsubmit=e=>{e.preventDefault();void loadV6()}
+
+type CapacityReport={
+ Mode:'worksheet'|'site'|'delegated', Sources:Source[], Block:string, Bits:number,
+ Total:string, Blocked:string, Gaps:string, FirstGap:string, Split:string[], Merge:string,
+ Moves:{From:string,To:string,Conflict:boolean}[], Notes:string[]
+}
+const capacityForm=el('capacity') as HTMLFormElement
+let capacity:CapacityReport|undefined
+let capacityVersion=0
+function clearCapacity(){
+ capacityVersion++
+ capacity=undefined
+ for(const id of ['space-status','space-counts','space-split','space-moves','space-notes'])el(id).replaceChildren()
+}
+function resetCapacity(){
+ clearCapacity()
+ capacityForm.reset()
+ ;(el('planning') as HTMLDetailsElement).open=false
+ el('live-presets').hidden=true
+}
+function updateCapacityStatus(){
+ if(!capacity)return
+ const text=el('space-status')
+ if(capacity.Mode==='worksheet'){
+  text.textContent='Worksheet only. No site data was read.'
+  return
+ }
+ if(!capacity.Sources.length||!capacity.Sources.every(fresh)){
+  clearCapacity()
+  text.textContent='Source data expired. Calculate again for a current estimate.'
+  return
+ }
+ const earliest=Math.min(...capacity.Sources.map(s=>Date.parse(s.Expires)))
+ text.textContent='Live estimate for '+capacity.Block+'. Recheck by '+new Date(earliest).toISOString()+'.'
+}
+function presetCapacity(block:string,bits:number){
+ clearCapacity()
+ ;(capacityForm.elements.namedItem('Block') as HTMLInputElement).value=block
+ const length=capacityForm.elements.namedItem('Bits') as HTMLInputElement
+ length.value=String(bits)
+ length.focus()
+}
+el('site-capacity').onclick=()=>presetCapacity('site',32)
+el('pd-capacity').onclick=()=>{
+ if(!v6){clearCapacity();el('space-status').textContent='Check DHCPv6 coverage first.';return}
+ presetCapacity('delegated',v6.Scope.DelegatedBits)
+}
+capacityForm.oninput=clearCapacity
+capacityForm.onsubmit=async event=>{
+ event.preventDefault()
+ clearCapacity()
+ const version=capacityVersion
+ const fields=Object.fromEntries(new FormData(capacityForm))
+ el('space-status').textContent='Calculating capacity…'
+ try{
+  const result=await api('capacity',JSON.stringify({...fields,Bits:Number(fields.Bits)})) as CapacityReport
+  if(version!==capacityVersion)return
+  capacity=result
+  table('space-counts',['Block','Units','Blocked','Gaps','First gap'],[
+   [result.Block+' in /'+result.Bits+' units',result.Total,result.Blocked,result.Gaps,result.FirstGap||'None']
+  ])
+  const split=result.Split.length?'Split into '+result.Split.join(' and ')+'.':'This is a single address.'
+  const merge=result.Merge?' Common parent with destination '+result.Merge+'.':''
+  el('space-split').textContent=split+merge
+  if(result.Moves.length)table('space-moves',['Current range','Proposed range','Destination check'],
+   result.Moves.map(m=>[m.From,m.To,m.Conflict?'Overlaps occupied or reserved space':'No overlap in supplied data']))
+  for(const note of result.Notes){
+   const item=document.createElement('li')
+   item.textContent=note
+   el('space-notes').append(item)
+  }
+  updateCapacityStatus()
+ }catch(err){if(version===capacityVersion)el('space-status').textContent=String(err)}
+}

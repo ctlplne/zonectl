@@ -1,11 +1,11 @@
 # Check documented keys, required fields and basic wire types for real site
 # responses. No values are printed on failure. This covers the schema subset
-# used for inventory and export, not general JSON Schema validation.
+# used for inventory, capacity and export. It covers a subset of JSON Schema.
 require 'json'
 require 'yaml'
 require 'time'
 require 'ipaddr'
-DOC = YAML.safe_load(File.read(File.join(__dir__, 'openapi.yaml')))
+DOC = YAML.safe_load(File.read(File.join(__dir__, 'openapi.yaml'), encoding: 'UTF-8'))
 TYPES = {'boolean'=>[TrueClass,FalseClass], 'array'=>[Array], 'string'=>[String],
          'object'=>[Hash], 'integer'=>[Integer], 'null'=>[NilClass]}
 def check_schema(schema, value, path)
@@ -21,6 +21,12 @@ def check_schema(schema, value, path)
   if schema.key?('minimum') && value < schema.fetch('minimum')
     raise "Out of bounds at #{path}"
   end
+  if schema.key?('maximum') && value > schema.fetch('maximum')
+    raise "Out of bounds at #{path}"
+  end
+  if schema.key?('enum') && !schema.fetch('enum').include?(value)
+    raise "Unexpected value at #{path}"
+  end
   case value
   when Hash
     properties = schema['properties'] || {}
@@ -35,6 +41,9 @@ def check_schema(schema, value, path)
   when Array
     value.each_with_index{|item,i| check_schema(schema.fetch('items'), item, "#{path}[#{i}]")}
   when String
+    if schema.key?('pattern') && !Regexp.new(schema.fetch('pattern')).match?(value)
+      raise "Unexpected format at #{path}"
+    end
     case schema['format']
     when 'date-time'
       Time.iso8601(value)
@@ -54,11 +63,13 @@ if __FILE__==$0
     response = DOC.fetch('components').fetch('responses').fetch('Inventory')
   when 'export'
     response = DOC.fetch('paths').fetch('/export').fetch('get').fetch('responses').fetch('200')
+  when 'capacity'
+    response = DOC.fetch('paths').fetch('/capacity').fetch('post').fetch('responses').fetch('200')
   else
-    abort 'Use inventory or export and pipe the response on stdin'
+    abort 'Use inventory, capacity or export and pipe the response on stdin'
   end
   begin
-    value = JSON.parse(STDIN.read)
+    value = JSON.parse(STDIN.binmode.read.force_encoding('UTF-8'))
   rescue JSON::ParserError
     abort 'Expected one complete JSON response'
   end

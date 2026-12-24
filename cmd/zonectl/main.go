@@ -103,6 +103,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST /v1/retire", "POST /v1/review", "POST /v1/withdraw", "POST /v1/release":
 		s.retire(ctx, w, r, u)
 		return
+	case "POST /v1/capacity":
+		s.capacity(ctx, w, r, u)
+		return
 	case "POST /v1/observe":
 		s.observe(ctx, w, r, u)
 		return
@@ -321,7 +324,7 @@ func run(args []string) error {
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
-	case "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
+	case "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
 		if len(args) != 2 {
 			return errors.New("provide an input file path")
 		}

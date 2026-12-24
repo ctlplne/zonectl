@@ -28,7 +28,7 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 	if s.Network.DDNS {
 		return errors.New("Kea has dynamic DNS enabled. Check ownership of the published records")
 	}
-	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || !s.dnsPaths(a, now) {
+	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || !s.HasDNSPaths(a, now) {
 		return errors.New("incomplete observation coverage")
 	}
 	if s.Network.Options["domain-name-servers"] != client.DNS || s.Network.Options["domain-name"] != client.Domain {
@@ -81,9 +81,9 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 	return nil
 }
 
-// dnsPaths requires one live answer for each owner, type and role at this site.
+// HasDNSPaths requires one live answer for each owner, type and role at this site.
 // A repeated response from the same observer cannot stand in for another view.
-func (s Snapshot) dnsPaths(a Assignment, now time.Time) bool {
+func (s Snapshot) HasDNSPaths(a Assignment, now time.Time) bool {
 	if len(s.Answers) != 4 || a.Name == "" {
 		return false
 	}

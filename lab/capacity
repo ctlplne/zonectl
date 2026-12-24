@@ -1,0 +1,57 @@
+#!/bin/sh
+# Run after ./lab/run dual or routed, then ./lab/dual. Synthetic site only.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+test "$(docker inspect --format '{{.Config.Image}}' "$server")" = zonectl-lab:dual
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl history >/run/capacity-before
+worksheet='{"Block":"192.0.2.0/25","Bits":32,"Used":"192.0.2.7,192.0.2.15-192.0.2.30","Excluded":"","Target":"192.0.2.128/25","TargetUsed":"192.0.2.158"}'
+site='{"Block":"site","Bits":32,"Used":"","Excluded":"","Target":"","TargetUsed":""}'
+pd='{"Block":"delegated","Bits":64,"Used":"","Excluded":"","Target":"","TargetUsed":""}'
+{ awk 'NR==1{print;exit}' /run/zc/developer; echo "$worksheet"; } | zonectl --token-stdin capacity - >/run/worksheet
+jq -e '.Mode=="worksheet" and .Sources==[] and .Blocked=="19" and .Gaps=="109" and .Merge=="192.0.2.0/24" and .Split==["192.0.2.0/26","192.0.2.64/26"] and (.Moves|length)==2 and (.Moves[0].Conflict|not) and .Moves[0].To=="192.0.2.135" and .Moves[1].Conflict' /run/worksheet
+reject(){
+ if echo "$1" | ZONECTL_TOKEN_FILE=/run/zc/"$2" zonectl capacity - >/run/unexpected 2>/run/reason;then
+  echo 'unexpected capacity success'; exit 1
+ fi
+ grep -Fq "request failed ($3)" /run/reason
+}
+for query in "$site" "$pd";do reject "$query" developer 403;done
+# Disconnect each read adapter in turn. Leave DHCP service and clients intact.
+pause(){
+ socket=$1
+ test -S "$socket"
+ test ! -e "$socket.held"
+ mv "$socket" "$socket.held"
+ trap 'mv "$socket.held" "$socket"' EXIT
+ reject "$2" netops 409
+ mv "$socket.held" "$socket"
+ trap - EXIT
+}
+pause /run/zc/readonly.sock "$site"
+pause /run/zc/readonly6.sock "$pd"
+echo "$site" | zonectl capacity - >/run/site-capacity
+jq -e '.Mode=="site" and .Total=="256" and .Blocked=="65" and .Gaps=="191" and .FirstGap=="192.0.2.1" and (.Sources|length)>=4 and all(.Sources[];.Problem=="")' /run/site-capacity
+echo "$pd" | zonectl capacity - >/run/pd-capacity
+jq -e '.Mode=="delegated" and .Total=="65536" and .Blocked=="1" and .Gaps=="65535" and .FirstGap=="2001:db8:7100:1::/64" and .Sources[0].Problem==""' /run/pd-capacity
+zonectl history | cmp /run/capacity-before -
+echo 'PASS worksheet, requester denial, both observer outages, IPv4 and delegated readback'
+INNER
+for file in worksheet site-capacity pd-capacity; do
+ docker exec "$server" cat "/run/$file" | ruby api/response.rb capacity
+done
+browser=$(docker run -d --pull never --rm --name zonectl-capacity-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker stop "$browser" >/dev/null' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/capacity.cjs "$browser:/tmp/capacity.cjs"
+for role in netops developer; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/capacity.cjs
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -ec 'zonectl history | cmp /run/capacity-before -'
+./lab/run verify
+echo 'PASS no new actions during planning'

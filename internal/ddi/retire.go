@@ -188,7 +188,7 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 	if s.Network.DDNS {
 		block("Kea has dynamic DNS enabled. Reconcile DNS ownership before release.")
 	}
-	if !s.dnsPaths(p.Claim, now) {
+	if !s.HasDNSPaths(p.Claim, now) {
 		block("Repeat both lookups at the authority and resolver for this view.")
 	}
 	for _, l := range s.Network.Leases {

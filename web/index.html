@@ -16,6 +16,29 @@
 <p id="lookup-status" role="status">Search the last saved observations and device changes for this site.</p>
 <div id="results"></div>
 </section>
+<details id="planning">
+<summary>Plan address space</summary>
+<p>Estimate capacity or rehearse a move. A worksheet uses only your inputs. Live estimates check the authorized site. No address or prefix is reserved.</p>
+<div class="tools" id="live-presets" hidden>
+<button id="site-capacity" type="button">Use site subnet</button>
+<button id="pd-capacity" type="button" hidden>Use delegated pool</button>
+</div>
+<form id="capacity">
+<label>Address block <input name="Block" required placeholder="192.0.2.0/24 or 2001:db8::/32" autocomplete="off"></label>
+<label>Unit prefix length <input name="Bits" required type="number" min="0" max="128" step="1" placeholder="32 for IPv4 hosts"></label>
+<label>Occupied addresses or blocks<textarea name="Used" rows="3" placeholder="192.0.2.1, 192.0.2.16/28"></textarea></label>
+<label>Exclusions<textarea name="Excluded" rows="3" placeholder="192.0.2.100 - 192.0.2.149"></textarea></label>
+<label>Destination block <input name="Target" placeholder="Optional, same prefix length" autocomplete="off"></label>
+<label>Occupied at destination<textarea name="TargetUsed" rows="2" placeholder="Optional"></textarea></label>
+<p>Enter addresses, prefixes or ranges separated by commas or new lines. Use 32 for IPv4 addresses or 128 for IPv6 addresses. A shorter length counts whole subnets.</p>
+<button>Calculate capacity</button>
+</form>
+<p id="space-status" role="status"></p>
+<div id="space-counts"></div>
+<p id="space-split"></p>
+<div id="space-moves"></div>
+<ul id="space-notes"></ul>
+</details>
 <h2>Compare an address plan</h2>
 <form id="import"><label>Address plan <input required id="csv" type="file" accept=".csv"></label>
 <button value="preview">Preview</button><button value="refresh">Save observations</button></form>

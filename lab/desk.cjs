@@ -38,7 +38,7 @@ async function run(){
   async function status(){
    await settle()
    const message=await page.locator('#message').innerText()
-   const invalid=await page.locator('input:visible:user-invalid:focus').evaluateAll(fields=>fields.map(f=>f.validationMessage))
+   const invalid=await page.locator('input:visible:user-invalid:focus,textarea:visible:user-invalid:focus').evaluateAll(fields=>fields.map(f=>f.validationMessage))
    const focus=await page.evaluate(()=>{
     const el=document.activeElement
     return el===document.body?'':(el.labels?.[0]?.textContent||el.textContent||el.tagName).trim().slice(0,120)
@@ -86,7 +86,7 @@ async function run(){
     }else await control.click()
    }else if(op==='fill'&&arg.includes('=')){
     const idx=arg.indexOf('=')
-    const field=page.getByLabel(arg.slice(0,idx).trim(),{exact:true}).and(page.locator('input:visible:not([type=password]):not([type=file])'))
+    const field=page.getByLabel(arg.slice(0,idx).trim(),{exact:true}).and(page.locator('input:visible:not([type=password]):not([type=file]),textarea:visible'))
     if(await field.count()!==1)return {error:'Choose one visible input by its label.'}
     await field.fill(arg.slice(idx+1).trim())
    }else if(op==='key'&&['Tab','Shift+Tab','Enter','Space','Escape','ArrowDown','ArrowUp'].includes(arg)){

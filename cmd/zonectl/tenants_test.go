@@ -79,6 +79,24 @@ func TestOverlappingSites(t *testing.T) {
 	call(b, "foreign", "history", "", 401)
 	const csv = "address,name,device,owner\n192.0.2.45,plotter.lab.test,02:00:00:00:00:45,"
 	const id = "same-printer"
+	const sheet = `{"Block":"site","Bits":32,"Used":"","Excluded":"","Target":"198.51.100.0/24","TargetUsed":""}`
+	checkClaim := func(x site, expected bool) {
+		t.Helper()
+		var estimate capacityReport
+		body := call(x, "operator", "capacity", sheet, 200)
+		if json.Unmarshal([]byte(body), &estimate) != nil || estimate.Mode != "site" || estimate.Blocked != "65" {
+			t.Fatal("wrong site estimate")
+		}
+		seen := false
+		for _, move := range estimate.Moves {
+			if move.From == "192.0.2.50" && move.To == "198.51.100.50" {
+				seen = true
+			}
+		}
+		if seen != expected {
+			t.Fatal("missing claim or another tenant's allocation appeared in capacity preview")
+		}
+	}
 	var jobs []store.Work
 	for _, x := range []site{a, b} {
 		for _, bad := range []string{"", "owner,extra", "owner\n192.0.2.46,partial", "owner\n203.0.113.2,other.lab.test,02:00:00:00:00:44,owner"} {
@@ -92,13 +110,16 @@ func TestOverlappingSites(t *testing.T) {
 			t.Fatal("duplicate not shown")
 		}
 		call(x, "operator", "refresh", csv+x.owner, 200)
+		checkClaim(x, false)
 		body, _ := json.Marshal(proposal{ID: id, Request: ddi.Request{Name: "printer-07.lab.test", Device: "02:00:00:00:00:07", Owner: x.owner, Reason: "new device", RetireOn: "2099-01-01"}})
 		var w store.Work
 		if json.Unmarshal([]byte(call(x, "requester", "request", string(body), 200)), &w) != nil || w.Plan.Claim.Address != "192.0.2.50" || w.Plan.Scope != x.s.Provider.Scope {
 			t.Fatal("wrong proposal")
 		}
 		jobs = append(jobs, w)
+		checkClaim(x, true)
 	}
+	t.Log("PASS protected claims appear only in the allocating tenant's move preview")
 	rollback := errors.New("undo isolated claim fixture")
 	err := b.s.DB.Do(ctx, true, func(tx *store.Tx) error {
 		plan := jobs[1].Plan

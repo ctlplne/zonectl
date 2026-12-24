@@ -65,6 +65,27 @@ To add tags, append a fifth column called `tags` to the CSV. Use up to 32 space-
 
 Run `./lab/search` after `./lab/browser journey` to check direct and related results, preview isolation, keyboard navigation and disconnect. Follow with `./lab/export`, `./lab/proof`, `./lab/run clean` and `./lab/restore` to compare the tagged plan after a clean reconstruction.
 
+## Plan address space
+
+Open **Plan address space**. Enter a block and the prefix length of each unit to count. For example, use 64 to count /64s inside a /48. A used address anywhere in a unit blocks that whole unit. Overlapping inputs count once. Use **Calculate capacity** to see totals, the first gap and both halves of the block. A gap means the inputs did not cover that unit. The preview does not reserve it or grant permission to use it.
+
+Use `zonectl capacity worksheet.json` or POST /v1/capacity with the following example. Supply all six fields. Separate addresses, aligned prefixes or inclusive ranges with commas or new lines.
+
+```json
+{"Block":"192.0.2.0/25","Bits":32,"Used":"192.0.2.7,192.0.2.15-192.0.2.30","Excluded":"","Target":"192.0.2.128/25","TargetUsed":"192.0.2.158"}
+```
+
+The worksheet reads only these inputs. The two /25s share a /24 parent. Moving .7 to .135 preserves its offset. The second proposed range ends at .158, which is already occupied. Only the occupied source ranges move. Exclusions reduce capacity. Supply all known destination use and exclusions in TargetUsed. The destination must be a disjoint block of the same family and length. Check routing, ownership and actual clients separately before considering any change.
+
+For host counts use 32 or 128. This model reserves IPv4 network and broadcast addresses and the [IPv6 subnet-router anycast address](https://www.rfc-editor.org/rfc/rfc4291#section-2.6.1) on larger networks. It counts both ends of point-to-point [IPv4 /31](https://www.rfc-editor.org/rfc/rfc3021) and [IPv6 /127](https://www.rfc-editor.org/rfc/rfc6164) links, and the one address of a host prefix. Counts are decimal strings, even for the entire IPv6 address space.
+
+An operator can replace Block with `site` or `delegated`. The two live buttons update the block and unit length. Check any remaining worksheet inputs before calculating.
+
+- **Use site subnet** adds the saved IPv4 plan, protected claims, observed leases and reservations, DNS records and the answers for the plan. It holds back dynamic pools and the dedicated reservation range. Save a plan first. Missing observations prevent the estimate.
+- **Use delegated pool** adds the observed Kea DHCPv6 prefix leases at the configured length, including retained expired entries. Check peer authority, reservations and downstream routing separately. Other IPv6 addresses in the site are outside this estimate.
+
+Run `./lab/capacity` after `./lab/run routed` and `./lab/dual` for live CLI, API and browser checks. This exercise briefly disconnects the read adapters and verifies that neither estimate treats a missing response as an empty pool.
+
 ## Request and review
 
 In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixture delegates .50–.59 outside the .100–.149 dynamic pool. A developer submits the hostname, device MAC, owner, reason and retirement date. In **Device changes**, expand the proposal to see previous and proposed values, recovery actions and revision. Sign in as the separate reviewer and select **Approve this revision**. Approval records a decision and leaves provider execution pending.

@@ -40,6 +40,56 @@ paths:
                   ID: {type: string}
                   Role: {enum: [operator, requester, approver, observer]}
         default: {$ref: '#/components/responses/Error'}
+  /capacity:
+    post:
+      operationId: capacity
+      summary: Estimate address or prefix capacity and rehearse a move without allocation
+      description: Use an aligned IPv4 or IPv6 CIDR for a worksheet. Only an operator may specify site or delegated to include fresh site data. Supply all six fields, with empty strings for unused lists and destination. Lists accept addresses, aligned CIDRs or inclusive ranges separated by commas or new lines.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Block, Bits, Used, Excluded, Target, TargetUsed]
+              properties:
+                Block: {type: string, description: "Source CIDR, site or delegated"}
+                Bits: {type: integer, minimum: 0, maximum: 128, description: Prefix length of the counting unit}
+                Used: {type: string, description: Occupied source ranges to include in move previews}
+                Excluded: {type: string, description: Additional source ranges to hold out of capacity}
+                Target: {type: string, description: Optional disjoint destination CIDR of the same length and family}
+                TargetUsed: {type: string, description: Known occupied or excluded ranges at the destination}
+      responses:
+        '200':
+          description: Counts are decimal strings. A gap never grants permission to use the resource.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Mode, Sources, Block, Bits, Total, Blocked, Gaps, FirstGap, Split, Merge, Moves, Notes]
+                properties:
+                  Mode: {type: string, enum: [worksheet, site, delegated]}
+                  Sources: {type: array, items: {$ref: '#/components/schemas/Source'}}
+                  Block: {type: string}
+                  Bits: {type: integer, minimum: 0, maximum: 128}
+                  Total: {type: string, pattern: '^[1-9][0-9]*$'}
+                  Blocked: {type: string, pattern: '^(0|[1-9][0-9]*)$'}
+                  Gaps: {type: string, pattern: '^(0|[1-9][0-9]*)$'}
+                  FirstGap: {type: string, description: First untouched unit or empty string if none}
+                  Split: {type: array, items: {type: string}}
+                  Merge: {type: string, description: Common parent for siblings only}
+                  Moves:
+                    type: array
+                    items:
+                      type: object
+                      required: [From, To, Conflict]
+                      properties:
+                        From: {type: string}
+                        To: {type: string}
+                        Conflict: {type: boolean}
+                  Notes: {type: array, items: {type: string}}
+        default: {$ref: '#/components/responses/Error'}
   /views:
     get:
       operationId: views
