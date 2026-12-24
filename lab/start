@@ -33,7 +33,7 @@ views=[]
 if os.getenv('VIEWS')=='yes':
  for view,owner,ip,expected in [('internal','plotter',10,46),('guest','plotter',13,48),('guest','new',13,49)]:
   views.append(dict(Name=view,Owner=owner+'.lab.test.',Authority=f'192.0.2.{ip}:5300',Resolver=f'192.0.2.{ip}:53',Expected=f'192.0.2.{expected}'))
-json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '192.0.2.11:5300' if os.getenv('TRANSFERS')=='yes' else '',RecordTTL=45 if os.getenv('TRANSFERS')=='yes' else 0,Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
+json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '192.0.2.11:5300' if os.getenv('TRANSFERS')=='yes' else '',**(dict(RecordTTL=45) if os.getenv('TRANSFERS')=='yes' else {}),Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
 PY
 chown zonectl_runtime /run/zc/key /run/zc/config
 schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
