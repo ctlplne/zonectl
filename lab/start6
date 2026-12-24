@@ -11,6 +11,7 @@ cat >/run/kea/dhcp6.conf <<END
  "control-socket":{"socket-type":"unix","socket-name":"/run/kea/dhcp6.sock"},
  "hooks-libraries":[{"library":"$hook"}],
  "lease-database":{"type":"memfile","persist":true,"name":"/run/kea/leases6.csv","lfc-interval":0},
+ "expired-leases-processing":{"reclaim-timer-wait-time":2,"flush-reclaimed-timer-wait-time":2,"hold-reclaimed-time":1},
  "valid-lifetime":60,"preferred-lifetime":50,"renew-timer":10,"rebind-timer":30,
  "subnet6":[{"id":17,"interface":"ddi0","subnet":"2001:db8:7::/64",
   "pools":[{"pool":"2001:db8:7::100 - 2001:db8:7::1ff"}],

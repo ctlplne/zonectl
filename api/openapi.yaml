@@ -88,7 +88,7 @@ paths:
                         properties:
                           ID: {$ref: '#/components/schemas/ID'}
                           Name: {type: string}
-                          Address: {type: string, description: IPv4 address of the device. Empty for a domain}
+                          Address: {type: string, description: Address of the device. Empty for a domain}
                           Owner: {type: string}
                           State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain}
                           Role: {type: string, enum: [operator, requester, approver, observer]}
@@ -181,6 +181,7 @@ paths:
                   IPv6: {type: boolean}
                   Validation: {type: boolean}
                   Move: {type: boolean, description: A next provider is configured}
+                  Identifier: {type: string, enum: [MAC address, DUID], description: What identifies a device at this site}
                   Templates:
                     type: array
                     description: Prepared values for requests
@@ -308,7 +309,7 @@ paths:
                   State: {type: string}
                   Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
                   Name: {type: string}
-                  Address: {type: string, format: ipv4}
+                  Address: {type: string, description: IPv4 or IPv6 address}
                   Device: {type: string}
                   Checked: {type: string, format: date-time}
                   Complete: {type: boolean, description: False if a source is missing. An empty Drift then proves nothing.}
@@ -325,7 +326,7 @@ paths:
                         Location: {type: string}
                         Server: {type: string}
                         Name: {type: string}
-                        Type: {type: string, enum: [A, PTR]}
+                        Type: {type: string, enum: [A, AAAA, PTR]}
                         Status: {type: string}
                         Values: {$ref: '#/components/schemas/Names'}
                         Observed: {type: string, format: date-time}
@@ -513,7 +514,7 @@ paths:
                 Location: {type: string, maxLength: 80}
                 Server: {type: string, description: 'address:port that was asked'}
                 Name: {type: string}
-                Type: {type: string, enum: [A, PTR]}
+                Type: {type: string, enum: [A, AAAA, PTR]}
                 Status: {type: string, enum: [NOERROR, NXDOMAIN, SERVFAIL, REFUSED, TIMEOUT]}
                 Values: {type: string, description: Values separated by spaces. Empty for no data}
                 Observed: {type: string, format: date-time}
@@ -703,7 +704,7 @@ paths:
                   properties:
                     Name: {type: string}
                     Owner: {type: string}
-                    Expected: {type: string, format: ipv4}
+                    Expected: {type: string, description: IPv4 or IPv6 address}
                     Authority: {$ref: '#/components/schemas/Answer'}
                     Resolver: {$ref: '#/components/schemas/Answer'}
                     Matched: {type: boolean}
@@ -913,10 +914,10 @@ paths:
                   required: [Device, Address, DNS, Domain, Forward, Reverse, Location, Bound, Renewed, Queried, Lifetime]
                   properties:
                     Device: {type: string}
-                    Address: {type: string, format: ipv4}
-                    DNS: {type: string, format: ipv4}
+                    Address: {type: string, description: IPv4 or IPv6 address}
+                    DNS: {type: string, description: IPv4 or IPv6 address}
                     Domain: {type: string}
-                    Forward: {type: string, format: ipv4}
+                    Forward: {type: string, description: IPv4 or IPv6 address}
                     Reverse: {type: string}
                     Location: {type: string, description: Configured site/view}
                     Bound: {type: integer, description: Acquisition epoch seconds}
@@ -1109,7 +1110,7 @@ components:
             type: object
             required: [Address, Device, Start, End, State]
             properties:
-              Address: {type: string, format: ipv4}
+              Address: {type: string, description: IPv4 or IPv6 address}
               Device: {type: string}
               Start: {type: integer, description: Client last transaction time in epoch seconds}
               End: {type: integer, description: Lease or probation expiry in epoch seconds}
@@ -1251,7 +1252,7 @@ components:
             type: object
             required: [Address, Name, Device, Owner, ID, Node, Interface, Unmapped]
             properties:
-              Address: {type: string, format: ipv4}
+              Address: {type: string, description: IPv4 or IPv6 address}
               Name: {type: string}
               Device: {type: string}
               Owner: {type: string}
@@ -1267,8 +1268,8 @@ components:
             type: object
             required: [First, Last, Object, Name, Device, Reason]
             properties:
-              First: {type: string, format: ipv4}
-              Last: {type: string, format: ipv4}
+              First: {type: string, description: IPv4 or IPv6 address}
+              Last: {type: string, description: IPv4 or IPv6 address}
               Object: {type: string, description: Object type and ID}
               Name: {type: string}
               Device: {type: string}
@@ -1286,7 +1287,7 @@ components:
             type: object
             required: [Address, Kind, Saved, Current]
             properties:
-              Address: {type: string, format: ipv4}
+              Address: {type: string, description: IPv4 or IPv6 address}
               Kind: {type: string, enum: [added, changed, removed, claim missing, claim conflict]}
               Saved: {type: string}
               Current: {type: string}

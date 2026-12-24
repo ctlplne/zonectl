@@ -128,7 +128,7 @@ func (s *Server) requestAll(ctx context.Context, id string, list []ddi.Request, 
 				}
 				want := list[i]
 				want.Name, _ = ddi.Host(want.Name)
-				want.Device, _ = ddi.MAC(want.Device)
+				want.Device, _ = s.Provider.Scope.Identifier(want.Device)
 				equal = want == original(known[i].Plan) && same(known[i].Plan.Requester, u.ID)
 			}
 			if !equal {

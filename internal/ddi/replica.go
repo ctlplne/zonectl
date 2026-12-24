@@ -56,7 +56,7 @@ func (s Snapshot) ReplicaProblem(now time.Time) string {
 			return "Missing secondary answer"
 		}
 		target := s.Plan[count/2]
-		name, typ := target.Name, "A"
+		name, typ := target.Name, AddressType(target.Address)
 		if count%2 != 0 {
 			name, _ = dns.ReverseAddr(target.Address)
 			typ = "PTR"

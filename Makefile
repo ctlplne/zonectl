@@ -57,7 +57,7 @@ no-host-dns:
 # socket. No DNS or DHCP service starts.
 .PHONY: db-test
 db-test: console no-host-dns
-	go test -race -tags db -run 'Cancel|DeviceCheckAnd|FreezeAnd|WebhookSurvives|ValidationValues|MetricsFrom|OpenTofu|HeadsAnd|DomainsFrom|OrganizationSignIn|ProviderCannot|SiteWorkers|WorkerLogin|MoveBetween|SightingsInform|BulkIs' ./cmd/zonectl
+	go test -race -tags db -run 'Cancel|DeviceCheckAnd|FreezeAnd|WebhookSurvives|ValidationValues|MetricsFrom|OpenTofu|HeadsAnd|DomainsFrom|OrganizationSignIn|ProviderCannot|SiteWorkers|WorkerLogin|MoveBetween|SightingsInform|BulkIs|DualStackDevice' ./cmd/zonectl
 
 # Control-plane load on real PostgreSQL. Takes about three minutes.
 .PHONY: scale-test

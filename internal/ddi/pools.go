@@ -3,20 +3,17 @@ package ddi
 import (
 	"encoding/binary"
 	"net/netip"
-	"strings"
 	"time"
 )
 
 // PoolUse counts dynamic addresses and the active leases among them. It counts
-// nothing if a pool cannot be read.
+// nothing if a pool cannot be read. IPv6 pools are too large for a useful share.
 func (d DHCP) PoolUse(at time.Time) (size, leased int) {
 	type span struct{ lo, hi netip.Addr }
 	var spans []span
 	for _, p := range d.Pools {
-		a, b, ok := strings.Cut(p, "-")
-		lo, e1 := netip.ParseAddr(strings.TrimSpace(a))
-		hi, e2 := netip.ParseAddr(strings.TrimSpace(b))
-		if !ok || e1 != nil || e2 != nil || !lo.Is4() || !hi.Is4() || hi.Less(lo) {
+		lo, hi, err := PoolRange(p)
+		if err != nil || !lo.Is4() {
 			return 0, 0
 		}
 		l, h := lo.As4(), hi.As4()

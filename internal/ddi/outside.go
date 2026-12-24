@@ -48,8 +48,8 @@ func NewSighting(s Scope, location, server, name, typ, status, values, observed 
 	}
 	out.Observed = at.UTC()
 	host, err := Host(name)
-	if err != nil || !dns.IsSubDomain(s.Zone, host) && !dns.IsSubDomain(s.Reverse, host) || typ != "A" && typ != "PTR" {
-		return out, errors.New("Name must be an A or PTR name in the zones of this site")
+	if err != nil || !dns.IsSubDomain(s.Zone, host) && !dns.IsSubDomain(s.Reverse, host) || typ != "A" && typ != "AAAA" && typ != "PTR" {
+		return out, errors.New("Name must be an A, AAAA or PTR name in the zones of this site")
 	}
 	out.Name = host
 	addr, err := netip.ParseAddrPort(server)
@@ -60,11 +60,12 @@ func NewSighting(s Scope, location, server, name, typ, status, values, observed 
 		return out, errors.New("supply up to 50 Values, and none unless the status is NOERROR")
 	}
 	for i, v := range out.Values {
-		if typ == "A" {
+		if typ != "PTR" {
 			ip, err := netip.ParseAddr(v)
-			if err != nil || !ip.Is4() {
-				return out, errors.New("an A value is an IPv4 address")
+			if err != nil || AddressType(v) != typ || ip.Zone() != "" {
+				return out, errors.New("an A value is an IPv4 address and an AAAA value an IPv6 address")
 			}
+			out.Values[i] = ip.String()
 			continue
 		}
 		if out.Values[i], err = Host(v); err != nil {
@@ -88,7 +89,7 @@ func (p Plan) Names() []string {
 
 // Compare puts sightings beside the published values of a device.
 func (p Plan) Compare(list []Elsewhere, now time.Time) []Elsewhere {
-	want := map[string]string{"A": p.Claim.Address, "PTR": p.Claim.Name}
+	want := map[string]string{AddressType(p.Claim.Address): p.Claim.Address, "PTR": p.Claim.Name}
 	for i := range list {
 		x := &list[i]
 		x.Agrees = x.Status == "NOERROR" && len(x.Values) == 1 && x.Values[0] == want[x.Type]

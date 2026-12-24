@@ -15,7 +15,7 @@ relay=no
 forward=net.ipv6.conf.all.forwarding=1
 case "${1:-}" in
  ddns) image=zonectl-lab:ddns-2.2.0-6 ;;
- dual) image=zonectl-lab:dual ;;
+ dual|managed6) image=zonectl-lab:dual ;;
  routed) image=zonectl-lab:dual;topology=routed ;;
  ha|ha-decline) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
  relay|relay-managed) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
@@ -142,7 +142,7 @@ if [ "${1:-}" = restore ];then
  docker cp build/exit.json "$server:/run/exit.json"
 fi
 managed=no
-case "${1:-}" in managed|exercise|relay-managed) managed=yes ;; esac
+case "${1:-}" in managed|managed6|exercise|relay-managed) managed=yes ;; esac
 dual=no
 if [ "$image" = zonectl-lab:dual ];then dual=yes;fi
 replicas=no

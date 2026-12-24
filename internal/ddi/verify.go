@@ -65,7 +65,8 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 	if !s.Managed() || s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || !s.HasDNSPaths(a, now) {
 		return errors.New("incomplete observation coverage")
 	}
-	if s.Network.Options["domain-name-servers"] != client.DNS || s.Network.Options["domain-name"] != client.Domain {
+	server, domain := p.Scope.resolverOptions()
+	if s.Network.Options[server] != client.DNS || strings.TrimSuffix(s.Network.Options[domain], ".") != client.Domain {
 		return errors.New("Kea options differ from client configuration")
 	}
 	live := false
@@ -86,12 +87,12 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 	}
 	rev, _ := dns.ReverseAddr(a.Address)
 	for _, target := range []struct{ zone, name, typ, value string }{
-		{p.Scope.Zone, a.Name, "A", a.Address},
+		{p.Scope.Zone, a.Name, AddressType(a.Address), a.Address},
 		{p.Scope.Reverse, rev, "PTR", a.Name},
 	} {
 		found := false
 		for _, r := range s.Records {
-			if r.Zone != target.zone || r.Name != target.name {
+			if r.Zone != target.zone || r.Name != target.name || r.Beside(target.typ) {
 				continue
 			}
 			if found || r.Type != target.typ || r.TTL != PublishTTL || len(r.Values) != 1 || r.Values[0] != target.value || len(r.Disabled) > 0 || r.HasComments || r.Policy != "" {
@@ -130,7 +131,7 @@ func (s Snapshot) HasDNSPaths(a Assignment, now time.Time) bool {
 		src := ans.Source
 		if !src.Fresh(now) || src.Location != s.Scope.Site+"/"+s.Scope.View ||
 			(src.System != "resolver" && src.System != "authority") ||
-			!(ans.Name == a.Name && ans.Type == "A" || ans.Name == rev && ans.Type == "PTR") {
+			!(ans.Name == a.Name && ans.Type == AddressType(a.Address) || ans.Name == rev && ans.Type == "PTR") {
 			return false
 		}
 		seen[src.System+ans.Type] = true

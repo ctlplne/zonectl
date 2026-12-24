@@ -166,13 +166,14 @@ func listZone(ctx context.Context, api cloudAPI, z cloudZone) ([]ddi.Record, err
 			return nil, errors.New("the zone changed during the read")
 		}
 		seen[key] = true
-		if r.Type == "PTR" {
-			for n, v := range r.Values {
-				r.Values[n] = strings.ToLower(dns.Fqdn(v))
+		for n, v := range r.Values {
+			if r.Type == "PTR" {
+				v = dns.Fqdn(v)
 			}
+			r.Values[n] = plainValue(r.Type, v)
 		}
 		slices.Sort(r.Values)
-		r.ManagedType = (r.Type == "A" || r.Type == "PTR") && r.Policy == ""
+		r.ManagedType = managedType(r.Type) && r.Policy == ""
 	}
 	return records, nil
 }
@@ -191,7 +192,7 @@ func (c Cloud) publish(ctx context.Context, z cloudZone, name, typ, value string
 		return err
 	}
 	for _, r := range records {
-		if r.Name == name {
+		if r.Name == name && !r.Beside(typ) {
 			return ErrPrerequisite
 		}
 	}
@@ -199,7 +200,7 @@ func (c Cloud) publish(ctx context.Context, z cloudZone, name, typ, value string
 }
 
 func (c Cloud) withdraw(ctx context.Context, z cloudZone, m ddi.Removal) error {
-	if m.Before.Type != "A" && m.Before.Type != "PTR" || m.Before.Policy != "" || m.Before.HasComments {
+	if !managedType(m.Before.Type) || m.Before.Policy != "" || m.Before.HasComments {
 		return errors.New("unexpected record type")
 	}
 	ctx, cancel := context.WithTimeout(ctx, cloudBudget)

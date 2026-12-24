@@ -1,0 +1,11 @@
+#!/bin/sh
+# ISC dhclient -6 calls this in the disposable client only.
+set -eu
+test "$interface" = ddi0
+case "$reason" in
+ BOUND6|RENEW6|REBIND6)
+  ip -6 addr replace "$new_ip6_address/128" dev ddi0
+  printf '%s %s %s %s %s %s\n' "$reason" "$new_ip6_address" "$new_dhcp6_name_servers" "$new_dhcp6_domain_search" "$new_max_life" "$(date +%s)" >>/run/device6
+ ;;
+ DEPREF6|EXPIRE6|RELEASE6|STOP6) if [ -n "${old_ip6_address:-}" ]; then ip -6 addr del "$old_ip6_address/128" dev ddi0 2>/dev/null || true; fi ;;
+esac

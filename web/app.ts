@@ -416,7 +416,7 @@ type BulkReport={Batch:string,Revision:string,Rows:{ID:string,Name:string,Device
 let bulk={batch:'',rows:''}
 const bulkCall=(Action:string,Batch:string,Rows='',Revision='')=>api('bulk',JSON.stringify({Action,Batch,Rows,Revision})) as Promise<BulkReport>
 function drawBulk(b:BulkReport){
- table('bulk-rows',['Device','MAC address','Address','State'],b.Rows.map(r=>[r.Name,r.Device,r.Address||'None',r.Problem||r.State||'Free now']))
+ table('bulk-rows',['Device',el('identifier').textContent!,'Address','State'],b.Rows.map(r=>[r.Name,r.Device,r.Address||'None',r.Problem||r.State||'Free now']))
 }
 el('bulk-form').onsubmit=async e=>{
  e.preventDefault()
@@ -686,6 +686,7 @@ async function changes(){
  el('request-panel').hidden=actionRole!=='requester'
  el('bulk-panel').hidden=actionRole!=='requester'
  offerTemplates(user.Templates??[])
+ el('identifier').textContent=user.Identifier
  el('views').hidden=!user.Views
  views=user.Views?await api('views'):[]
  if(user.Views)drawViews()

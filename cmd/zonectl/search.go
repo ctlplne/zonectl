@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -64,6 +65,16 @@ func matcher(query string) func(inventoryEntry) bool {
 }
 
 func ptrAddress(owner string) string {
+	if digits, ok := strings.CutSuffix(owner, ".ip6.arpa."); ok {
+		parts := strings.Split(digits, ".")
+		slices.Reverse(parts)
+		text := strings.Join(parts, "")
+		if raw, err := hex.DecodeString(text); err == nil && len(raw) == 16 && len(parts) == 32 {
+			ip, _ := netip.AddrFromSlice(raw)
+			return ip.String()
+		}
+		return ""
+	}
 	reversed, ok := strings.CutSuffix(owner, ".in-addr.arpa.")
 	if !ok {
 		return ""

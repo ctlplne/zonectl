@@ -47,10 +47,10 @@ func (p Plan) Check(state string, s Snapshot, now time.Time) DeviceCheck {
 		add("the Kea reservation is missing or different")
 	}
 	rev, _ := dns.ReverseAddr(a.Address)
-	for _, x := range []struct{ name, typ, value string }{{a.Name, "A", a.Address}, {rev, "PTR", a.Name}} {
+	for _, x := range []struct{ name, typ, value string }{{a.Name, AddressType(a.Address), a.Address}, {rev, "PTR", a.Name}} {
 		found := false
 		for _, r := range s.Records {
-			if r.Name != x.name {
+			if r.Name != x.name || r.Beside(x.typ) {
 				continue
 			}
 			if r.Type != x.typ {

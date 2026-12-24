@@ -33,12 +33,16 @@ func Progress(p Plan, s Snapshot, delegated Range, other []Assignment, now time.
 		base.Network.ReservationDigests = append(base.Network.ReservationDigests, s.Network.ReservationDigests[i])
 	}
 	for _, r := range s.Records {
+		if r.Name == a.Name && r.Beside(AddressType(a.Address)) {
+			base.Records = append(base.Records, r)
+			continue
+		}
 		if r.Name == a.Name || r.Name == rev {
 			if len(r.Values) != 1 || len(r.Disabled) != 0 || r.TTL != PublishTTL {
 				return 0, changed
 			}
 			switch {
-			case !forward && r.Name == a.Name && r.Zone == s.Scope.Zone && r.Type == "A" && r.Values[0] == a.Address:
+			case !forward && r.Name == a.Name && r.Zone == s.Scope.Zone && r.Type == AddressType(a.Address) && r.Values[0] == a.Address:
 				forward = true
 			case !reverse && r.Name == rev && r.Zone == s.Scope.Reverse && r.Type == "PTR" && r.Values[0] == a.Name:
 				reverse = true

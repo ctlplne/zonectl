@@ -159,7 +159,7 @@ func group(zone string, rrs []dns.RR) ([]ddi.Record, uint32, error) {
 		k := [2]string{name, typ}
 		r := sets[k]
 		if r == nil {
-			r = &ddi.Record{Zone: zone, Name: name, Type: typ, TTL: h.Ttl, ManagedType: typ == "A" || typ == "PTR"}
+			r = &ddi.Record{Zone: zone, Name: name, Type: typ, TTL: h.Ttl, ManagedType: managedType(typ)}
 			sets[k] = r
 			order = append(order, k)
 		}
@@ -258,21 +258,28 @@ func record(name string, ttl uint32, typ, value string) (dns.RR, error) {
 	return r, nil
 }
 
-// publish adds one record only if no record of any type uses the name.
-func (b BIND) publish(ctx context.Context, zone, name, typ, value string, ttl uint32) error {
+// publish adds one record only if no record of any type uses the name. With a
+// sibling, the other address type is there, so the update names what must be
+// absent instead.
+func (b BIND) publish(ctx context.Context, zone, name, typ, value string, ttl uint32, sibling bool) error {
 	r, err := record(name, ttl, typ, value)
 	if err != nil {
 		return err
 	}
 	m := new(dns.Msg).SetUpdate(zone)
-	m.NameNotUsed([]dns.RR{r})
+	if sibling {
+		alias := &dns.ANY{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME}}
+		m.RRsetNotUsed([]dns.RR{r, alias})
+	} else {
+		m.NameNotUsed([]dns.RR{r})
+	}
 	m.Insert([]dns.RR{r})
 	return b.send(ctx, m)
 }
 
 // withdraw removes one value only if the whole set is still the approved one.
 func (b BIND) withdraw(ctx context.Context, r ddi.Removal) error {
-	if r.Before.Type != "A" && r.Before.Type != "PTR" {
+	if !managedType(r.Before.Type) {
 		return errors.New("unexpected record type")
 	}
 	var set []dns.RR

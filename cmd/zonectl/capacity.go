@@ -115,7 +115,7 @@ func (s *Server) capacity(ctx context.Context, w http.ResponseWriter, r *http.Re
 	out.Capacity = result
 	switch out.Mode {
 	case "site":
-		out.Notes = append(out.Notes, "Includes the saved plan, protected claims, Kea pools, reservations and leases, the delegated reservation range and observed IPv4 DNS usage for this site.")
+		out.Notes = append(out.Notes, "Includes the saved plan, protected claims, Kea pools, reservations and leases, the delegated reservation range and observed DNS usage for this site.")
 	case "delegated":
 		out.Notes = append(out.Notes, "Every observed delegated prefix is counted, including expired entries. Confirm live peer authority and all reservations before use.")
 	default:
@@ -131,9 +131,10 @@ func addInventory(req *ddi.SpaceRequest, s ddi.Snapshot, claims []ddi.Assignment
 	}
 	p := netip.MustParsePrefix(s.Scope.Prefix)
 	addresses := map[string]bool{}
+	address := ddi.AddressType(p.Addr().String())
 	add := func(raw string, required bool) bool {
 		ip, e := netip.ParseAddr(raw)
-		if e != nil || !ip.Is4() {
+		if e != nil || ip.BitLen() != p.Addr().BitLen() {
 			return false
 		}
 		if p.Contains(ip) {
@@ -168,7 +169,7 @@ func addInventory(req *ddi.SpaceRequest, s ddi.Snapshot, claims []ddi.Assignment
 				len(answer.Values) > 0 && (answer.NegativeTTL != nil || answer.Status != "NOERROR") {
 				return incomplete
 			}
-			if answer.Type == "A" {
+			if answer.Type == address {
 				for _, ip := range answer.Values {
 					if !add(ip, false) {
 						return incomplete
@@ -178,7 +179,7 @@ func addInventory(req *ddi.SpaceRequest, s ddi.Snapshot, claims []ddi.Assignment
 		}
 	}
 	for _, record := range s.Records {
-		if record.Type == "A" {
+		if record.Type == address {
 			for _, list := range [][]string{record.Values, record.Disabled} {
 				for _, ip := range list {
 					if !add(ip, false) {

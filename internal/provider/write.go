@@ -38,6 +38,9 @@ func (c Config) Writer(g Grant) (Config, error) {
 		c.BIND, c.Socket = b, g.Socket
 		return c, c.Validate()
 	}
+	if c.Scope.V6() && c.Cloud != nil && c.Cloud.Provider == "azure" {
+		return Config{}, errors.New("IPv6 sites on Azure DNS are read-only")
+	}
 	if c.Cloud != nil {
 		w, err := c.Cloud.writer(g)
 		if err != nil {
@@ -57,19 +60,20 @@ func (c Config) Writer(g Grant) (Config, error) {
 // none may repeat its ID or overlap it. The returned map aliases raw.
 func configParts(raw map[string]any, scope ddi.Scope) (map[string]any, []any, error) {
 	bad := errors.New("this subnet is missing, ambiguous or overlapped in Kea")
-	cfg, ok := raw["Dhcp4"].(map[string]any)
+	names := keaSections(scope)
+	cfg, ok := raw[names.root].(map[string]any)
 	if !ok {
 		return nil, nil, bad
 	}
-	subs, ok := cfg["subnet4"].([]any)
-	if !ok && cfg["subnet4"] != nil {
+	subs, ok := cfg[names.subnets].([]any)
+	if !ok && cfg[names.subnets] != nil {
 		return nil, nil, bad
 	}
 	own, err := netip.ParsePrefix(scope.Prefix)
 	if err != nil {
 		return nil, nil, bad
 	}
-	shared, err := sharedSubnets(cfg)
+	shared, err := sharedSubnets(cfg, names.subnets)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -99,7 +103,7 @@ func configParts(raw map[string]any, scope ddi.Scope) (map[string]any, []any, er
 	}
 	return sub, res, nil
 }
-func sharedSubnets(cfg map[string]any) ([]any, error) {
+func sharedSubnets(cfg map[string]any, list string) ([]any, error) {
 	var out []any
 	networks, ok := cfg["shared-networks"].([]any)
 	if !ok && cfg["shared-networks"] != nil {
@@ -107,8 +111,8 @@ func sharedSubnets(cfg map[string]any) ([]any, error) {
 	}
 	for _, n := range networks {
 		m, ok := n.(map[string]any)
-		subs, listed := m["subnet4"].([]any)
-		if !ok || !listed && m["subnet4"] != nil {
+		subs, listed := m[list].([]any)
+		if !ok || !listed && m[list] != nil {
 			return nil, errors.New("malformed Kea shared networks")
 		}
 		out = append(out, subs...)
@@ -119,7 +123,8 @@ func sharedSubnets(cfg map[string]any) ([]any, error) {
 // siteView reduces every other subnet to its identity. Its owner can then
 // change it without invalidating plans here. Global settings stay complete.
 func siteView(raw map[string]any, scope ddi.Scope) map[string]any {
-	cfg := maps.Clone(raw["Dhcp4"].(map[string]any))
+	names := keaSections(scope)
+	cfg := maps.Clone(raw[names.root].(map[string]any))
 	reduce := func(list any) any {
 		subs, ok := list.([]any)
 		if !ok {
@@ -135,24 +140,24 @@ func siteView(raw map[string]any, scope ddi.Scope) map[string]any {
 		}
 		return out
 	}
-	cfg["subnet4"] = reduce(cfg["subnet4"])
+	cfg[names.subnets] = reduce(cfg[names.subnets])
 	if networks, ok := cfg["shared-networks"].([]any); ok && len(networks) > 0 {
 		out := []any{}
 		for _, n := range networks {
 			m := n.(map[string]any)
-			short := map[string]any{"name": m["name"], "subnet4": reduce(m["subnet4"])}
-			subs, _ := m["subnet4"].([]any)
+			short := map[string]any{"name": m["name"], names.subnets: reduce(m[names.subnets])}
+			subs, _ := m[names.subnets].([]any)
 			if slices.ContainsFunc(subs, func(x any) bool { return x.(map[string]any)["id"] == float64(scope.SubnetID) }) {
 				// The settings of our own shared network apply to this subnet.
 				short = maps.Clone(m)
-				short["subnet4"] = reduce(m["subnet4"])
+				short[names.subnets] = reduce(m[names.subnets])
 			}
 			out = append(out, short)
 		}
 		cfg["shared-networks"] = out
 	}
 	view := maps.Clone(raw)
-	view["Dhcp4"] = cfg
+	view[names.root] = cfg
 	return view
 }
 func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) error {
@@ -167,7 +172,11 @@ func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) 
 	if e != nil {
 		return e
 	}
-	sub["reservations"] = append(res, map[string]any{"hw-address": a.Device, "ip-address": a.Address, "hostname": strings.TrimSuffix(a.Name, ".")})
+	entry := map[string]any{"hw-address": a.Device, "ip-address": a.Address, "hostname": strings.TrimSuffix(a.Name, ".")}
+	if c.Scope.V6() {
+		entry = map[string]any{"duid": a.Device, "ip-addresses": []any{a.Address}, "hostname": strings.TrimSuffix(a.Name, ".")}
+	}
+	sub["reservations"] = append(res, entry)
 	if e = c.kea(ctx, "config-test", raw, nil); e != nil {
 		return e
 	}
@@ -180,7 +189,7 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) err
 	if !c.Scope.InZone(a.Name) {
 		return errors.New("unexpected owner")
 	}
-	zone, name, typ, content := c.Scope.Zone, a.Name, "A", a.Address
+	zone, name, typ, content := c.Scope.Zone, a.Name, ddi.AddressType(a.Address), a.Address
 	if reverse {
 		zone = c.Scope.Reverse
 		name, _ = dns.ReverseAddr(a.Address)
@@ -190,7 +199,24 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) err
 		return errors.New("outside authorized zone")
 	}
 	if c.BIND != nil {
-		return c.BIND.publish(ctx, zone, name, typ, content, ddi.PublishTTL)
+		if c.BIND.update == nil {
+			return ErrBINDGrant
+		}
+		// Only the other address type of the same name may already be there.
+		sets, e := c.ReadZone(ctx, zone)
+		if e != nil {
+			return e
+		}
+		sibling := false
+		for _, set := range sets {
+			if set.Name == name {
+				if !set.Beside(typ) {
+					return ErrPrerequisite
+				}
+				sibling = true
+			}
+		}
+		return c.BIND.publish(ctx, zone, name, typ, content, ddi.PublishTTL, sibling)
 	}
 	if c.Cloud != nil {
 		z, e := c.Cloud.zone(c.Scope, zone)
@@ -204,7 +230,7 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) err
 		return e
 	}
 	for _, set := range r {
-		if set.Name == name {
+		if set.Name == name && !set.Beside(typ) {
 			return errors.New("owner already present, reconcile changes")
 		}
 	}

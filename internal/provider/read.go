@@ -70,8 +70,19 @@ type subnet4 struct {
 		IP       string `json:"ip-address"`
 		MAC      string `json:"hw-address"`
 		Hostname string
+		// DHCPv6 only
+		DUID     string   `json:"duid"`
+		IPs      []string `json:"ip-addresses"`
+		Prefixes []string `json:"prefixes"`
 	}
+	Delegated []struct {
+		Prefix string
+		Length int `json:"prefix-len"`
+	} `json:"pd-pools"`
 }
+
+// Config4 is the part of a Kea configuration that zonectl understands. The
+// DHCPv6 sections have the same shape under other names.
 type Config4 struct {
 	Dhcp4 struct {
 		DDNS struct {
@@ -96,6 +107,8 @@ type LeaseList struct {
 		Lifetime int64 `json:"valid-lft"`
 		State    int
 		ID       int `json:"subnet-id"`
+		// DHCPv6 only
+		DUID, Type string
 	}
 }
 
@@ -122,6 +135,9 @@ func (c Config) Validate() error {
 		}
 	} else if api, e := netip.ParseAddrPort(c.API); e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
 		return errors.New("expected loopback API, absolute Kea socket and secret file")
+	}
+	if c.Scope.V6() && (c.External != nil || c.NetBox != nil || len(c.Views) > 0) {
+		return errors.New("address plan imports and view checks cover IPv4 sites only")
 	}
 	if c.External != nil {
 		if c.NetBox != nil {
@@ -242,12 +258,10 @@ func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error)
 		if !dns.IsSubDomain(zone, name) {
 			return nil, errors.New("out-of-zone record")
 		}
-		r := ddi.Record{HasComments: len(set.Comments) > 0, Name: name, Zone: zone, Type: set.Type, TTL: set.TTL, ManagedType: set.Type == "A" || set.Type == "PTR"}
+		r := ddi.Record{HasComments: len(set.Comments) > 0, Name: name, Zone: zone, Type: set.Type, TTL: set.TTL, ManagedType: managedType(set.Type)}
 		for _, v := range set.Records {
 			value := v.Content
-			if set.Type == "PTR" {
-				value = strings.ToLower(value)
-			}
+			value = plainValue(set.Type, value)
 			if v.Disabled {
 				r.Disabled = append(r.Disabled, value)
 			} else {
@@ -264,6 +278,23 @@ func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error)
 	}
 	return out, nil
 }
+
+// managedType tells which record types belong to devices.
+func managedType(typ string) bool { return typ == "A" || typ == "AAAA" || typ == "PTR" }
+
+// plainValue writes a value in one form, so equal values compare equal.
+func plainValue(typ, value string) string {
+	switch typ {
+	case "PTR":
+		return strings.ToLower(value)
+	case "AAAA":
+		if ip, err := netip.ParseAddr(value); err == nil {
+			return ip.String()
+		}
+	}
+	return value
+}
+
 func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", c.Socket)
 	if err != nil {
@@ -293,24 +324,96 @@ func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 	}
 	return nil
 }
+
+// sections names the parts of a Kea configuration for one address family.
+type sections struct{ root, subnets, leases string }
+
+func keaSections(s ddi.Scope) sections {
+	if s.V6() {
+		return sections{"Dhcp6", "subnet6", "lease6-get-all"}
+	}
+	return sections{"Dhcp4", "subnet4", "lease4-get-all"}
+}
+
+// understand reads the known parts. DHCPv6 names are mapped to their DHCPv4
+// counterparts, and the original is left as it is.
+func (n sections) understand(raw map[string]any) (conf Config4, err error) {
+	view := raw
+	if n.root != "Dhcp4" {
+		cfg, _ := raw[n.root].(map[string]any)
+		cfg = maps.Clone(cfg)
+		if cfg == nil {
+			return conf, errors.New("this Kea server does not serve the address family of this site")
+		}
+		cfg["subnet4"] = cfg[n.subnets]
+		if networks, ok := cfg["shared-networks"].([]any); ok {
+			list := []any{}
+			for _, x := range networks {
+				m, ok := x.(map[string]any)
+				if !ok {
+					return conf, errors.New("malformed Kea configuration")
+				}
+				m = maps.Clone(m)
+				m["subnet4"] = m[n.subnets]
+				list = append(list, m)
+			}
+			cfg["shared-networks"] = list
+		}
+		view = map[string]any{"Dhcp4": cfg}
+	}
+	data, err := json.Marshal(view)
+	if err != nil || json.Unmarshal(data, &conf) != nil {
+		return conf, errors.New("malformed Kea configuration")
+	}
+	return conf, nil
+}
+
+// reservations lists the addresses that one entry reserves. A DHCPv6 entry can
+// hold several addresses and prefixes. Each is listed, so none looks free and
+// only an entry with exactly our address counts as ours.
+func (sub subnet4) reservations(v6 bool, at int) []ddi.Assignment {
+	r := sub.Reservations[at]
+	if !v6 {
+		return []ddi.Assignment{{Address: r.IP, Device: r.MAC, Name: r.Hostname}}
+	}
+	device := strings.ToLower(r.DUID)
+	if device == "" {
+		device = "other identifier"
+		if r.MAC != "" {
+			device = "MAC " + strings.ToLower(r.MAC)
+		}
+	}
+	var out []ddi.Assignment
+	for _, value := range append(slices.Clone(r.IPs), r.Prefixes...) {
+		if ip, err := netip.ParseAddr(value); err == nil {
+			value = ip.String()
+		}
+		out = append(out, ddi.Assignment{Address: value, Device: device, Name: r.Hostname})
+	}
+	if len(out) == 0 {
+		out = append(out, ddi.Assignment{Address: "no address", Device: device, Name: r.Hostname})
+	}
+	return out
+}
+
 func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
-	var conf Config4
 	var d ddi.DHCP
 	var raw map[string]any
 	if err := c.kea(ctx, "config-get", nil, &raw); err != nil {
 		return d, err
 	}
-	data, err := json.Marshal(raw)
-	if err != nil || json.Unmarshal(data, &conf) != nil {
-		return d, errors.New("malformed Kea configuration")
+	conf, err := keaSections(c.Scope).understand(raw)
+	if err != nil {
+		return d, err
 	}
 	subMap, res, err := configParts(raw, c.Scope)
 	if err != nil {
 		return d, err
 	}
 	d.ConfigDigest = ddi.Fingerprint(raw)
+	digests := []string{}
 	for _, v := range res {
-		d.ReservationDigests = append(d.ReservationDigests, ddi.Fingerprint(v))
+		digests = append(digests, ddi.Fingerprint(v))
 	}
 	delete(subMap, "reservations")
 	d.SettingsDigest = ddi.Fingerprint(siteView(raw, c.Scope))
@@ -339,8 +442,11 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 			if i == at {
 				continue
 			}
-			for _, r := range x.Reservations {
-				d.Nearby = append(d.Nearby, ddi.Assignment{Address: r.IP, Device: strings.ToLower(r.MAC), Name: r.Hostname})
+			for n := range x.Reservations {
+				for _, a := range x.reservations(c.Scope.V6(), n) {
+					a.Device = strings.ToLower(a.Device)
+					d.Nearby = append(d.Nearby, a)
+				}
 			}
 		}
 	}
@@ -360,8 +466,24 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	for _, p := range sub.Pools {
 		d.Pools = append(d.Pools, p.Pool)
 	}
-	for _, r := range sub.Reservations {
-		d.Reservations = append(d.Reservations, ddi.Assignment{Address: r.IP, Device: r.MAC, Name: r.Hostname})
+	// A delegated prefix inside the subnet is no place for a device.
+	for _, p := range sub.Delegated {
+		ip, err := netip.ParseAddr(p.Prefix)
+		if err != nil {
+			return ddi.DHCP{}, errors.New("malformed Kea configuration")
+		}
+		if x := netip.PrefixFrom(ip, p.Length); x.IsValid() && x.Overlaps(netip.MustParsePrefix(c.Scope.Prefix)) {
+			d.Pools = append(d.Pools, x.String())
+		}
+	}
+	if len(digests) != len(sub.Reservations) {
+		return ddi.DHCP{}, errors.New("malformed Kea configuration")
+	}
+	for i := range sub.Reservations {
+		for _, a := range sub.reservations(c.Scope.V6(), i) {
+			d.Reservations = append(d.Reservations, a)
+			d.ReservationDigests = append(d.ReservationDigests, digests[i])
+		}
 	}
 	return d, nil
 }
@@ -382,7 +504,7 @@ func options4(opts []option4) map[string]string {
 	out := map[string]string{}
 	for _, opt := range opts {
 		switch opt.Name {
-		case "domain-name", "domain-name-servers", "routers", "ntp-servers":
+		case "domain-name", "domain-name-servers", "routers", "ntp-servers", "dns-servers", "domain-search":
 			out[opt.Name] = opt.Data
 		}
 	}
@@ -405,8 +527,8 @@ func (conf Config4) policy(in network4, sub subnet4, d *ddi.DHCP) error {
 	seen := map[string]bool{}
 	for _, r := range relay.Addresses {
 		ip, err := netip.ParseAddr(r)
-		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || seen[r] {
-			return errors.New("invalid or duplicate DHCPv4 relay")
+		if err != nil || ip.Is4In6() || !ip.IsGlobalUnicast() || seen[r] {
+			return errors.New("invalid or duplicate DHCP relay")
 		}
 		seen[r] = true
 		d.Relays = append(d.Relays, r)
@@ -424,7 +546,7 @@ func (conf Config4) policy(in network4, sub subnet4, d *ddi.DHCP) error {
 
 func (c Config) Leases(ctx context.Context) ([]ddi.Lease, error) {
 	var result LeaseList
-	if err := c.kea(ctx, "lease4-get-all", map[string]any{"subnets": []int{c.Scope.SubnetID}}, &result); err != nil {
+	if err := c.kea(ctx, keaSections(c.Scope).leases, map[string]any{"subnets": []int{c.Scope.SubnetID}}, &result); err != nil {
 		return nil, err
 	}
 	if result.Leases == nil {
@@ -432,11 +554,18 @@ func (c Config) Leases(ctx context.Context) ([]ddi.Lease, error) {
 	}
 	leases := []ddi.Lease{}
 	for _, l := range result.Leases {
+		if c.Scope.V6() && l.Type == "IA_PD" {
+			continue // A delegated prefix is not an address in this subnet.
+		}
 		ip, e := netip.ParseAddr(l.IP)
 		if l.ID != c.Scope.SubnetID || e != nil || !netip.MustParsePrefix(c.Scope.Prefix).Contains(ip) || l.CLTT <= 0 || l.Lifetime <= 0 {
 			return nil, errors.New("unexpected lease")
 		}
-		leases = append(leases, ddi.Lease{Address: l.IP, Device: l.MAC, Start: l.CLTT, End: l.CLTT + l.Lifetime, State: l.State})
+		device := l.MAC
+		if c.Scope.V6() {
+			device = strings.ToLower(l.DUID)
+		}
+		leases = append(leases, ddi.Lease{Address: ip.String(), Device: device, Start: l.CLTT, End: l.CLTT + l.Lifetime, State: l.State})
 	}
 	return leases, nil
 }
@@ -493,6 +622,8 @@ func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ
 		switch v := rr.(type) {
 		case *dns.A:
 			a.Values = append(a.Values, v.A.String())
+		case *dns.AAAA:
+			a.Values = append(a.Values, v.AAAA.String())
 		case *dns.PTR:
 			a.Values = append(a.Values, strings.ToLower(v.Ptr))
 		case *dns.CNAME:
@@ -552,8 +683,9 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 	}
 	for _, a := range plan {
 		rev, _ := dns.ReverseAddr(a.Address)
+		typ := dns.StringToType[ddi.AddressType(a.Address)]
 		for _, auth := range []bool{true, false} {
-			s.Answers = append(s.Answers, c.Lookup(ctx, auth, a.Name, dns.TypeA), c.Lookup(ctx, auth, rev, dns.TypePTR))
+			s.Answers = append(s.Answers, c.Lookup(ctx, auth, a.Name, typ), c.Lookup(ctx, auth, rev, dns.TypePTR))
 		}
 	}
 	if c.Secondary != "" {

@@ -9,6 +9,9 @@ import threading
 from pathlib import Path
 import signal
 
+REVERSE6='0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.'
+ZONES=('lab.test.','2.0.192.in-addr.arpa.',REVERSE6)
+
 def trace(value):
     with open('/run/read-trace','a') as out:
         print(value,file=out)
@@ -18,7 +21,7 @@ class Power(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ('lab.test.','2.0.192.in-addr.arpa.')]:
+        if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ZONES]:
             self.send_error(403)
             return
         trace('GET '+self.path)
@@ -71,7 +74,7 @@ if os.getenv('DUAL')=='yes':
 
 class Writer(Power):
     def do_PATCH(self):
-        if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ('lab.test.','2.0.192.in-addr.arpa.')]:
+        if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ZONES]:
             self.send_error(403)
             return
         data=self.rfile.read(int(self.headers['content-length']))
@@ -86,7 +89,7 @@ class Writer(Power):
         if 200<=response.status<300:
             trace('accepted '+typ)
             fault=Path('/run/interrupt-after-A')
-            if typ=='A' and fault.exists():
+            if typ in ('A','AAAA') and fault.exists():
                 fault.unlink()
                 parent=int(Path('/run/api.pid').read_text())
                 children=Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
@@ -99,6 +102,7 @@ class Writer(Power):
         self.wfile.write(data)
 
 class KeaWriter(socketserver.StreamRequestHandler):
+    target='/run/kea/dhcp4.sock'
     def handle(self):
         cmd=json.loads(self.rfile.readline(8<<20))
         if cmd.get('command') not in ['config-get','config-set','config-write','config-test']:
@@ -106,7 +110,7 @@ class KeaWriter(socketserver.StreamRequestHandler):
         trace(cmd['command'])
         with socket.socket(socket.AF_UNIX) as upstream:
             upstream.settimeout(4)
-            upstream.connect('/run/kea/dhcp4.sock')
+            upstream.connect(self.target)
             upstream.sendall(json.dumps(cmd).encode())
             result=b''
             while data:=upstream.recv(65536):
@@ -120,12 +124,18 @@ class KeaWriter(socketserver.StreamRequestHandler):
                 print(cmd['command'],obj['result'],flush=True)
             self.wfile.write(result)
 
+class KeaWriter6(KeaWriter):
+    target='/run/kea/dhcp6.sock'
+
 if os.getenv('MANAGED')=='yes':
-    wsock='/run/zc/writer.sock'
-    ws=socketserver.ThreadingUnixStreamServer(wsock,KeaWriter)
-    os.chmod(wsock,0o600)
-    os.chown(wsock,os.stat('/run/zc').st_uid,-1)
-    threading.Thread(target=ws.serve_forever,daemon=True).start()
+    writers=[('/run/zc/writer.sock',KeaWriter)]
+    if os.getenv('DUAL')=='yes':
+        writers.append(('/run/zc/writer6.sock',KeaWriter6))
+    for wsock,handler in writers:
+        ws=socketserver.ThreadingUnixStreamServer(wsock,handler)
+        os.chmod(wsock,0o600)
+        os.chown(wsock,os.stat('/run/zc').st_uid,-1)
+        threading.Thread(target=ws.serve_forever,daemon=True).start()
     httpd=http.server.ThreadingHTTPServer(('127.0.0.1',8083),Writer)
     threading.Thread(target=httpd.serve_forever,daemon=True).start()
 

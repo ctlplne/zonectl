@@ -3,6 +3,7 @@ package ddi
 
 import (
 	"encoding/csv"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -137,8 +138,8 @@ func (s Scope) Validate() error {
 	p, e := netip.ParsePrefix(s.Prefix)
 	z, ze := Host(s.Zone)
 	r, re := Host(s.Reverse)
-	if s.Tenant == "" || s.Site == "" || s.Domain == "" || s.View == "" || s.SubnetID <= 0 || e != nil || p.Masked() != p || !p.Addr().Is4() || p.Bits() < 16 || p.Bits() > 30 || ze != nil || re != nil || z != s.Zone || r != s.Reverse {
-		return errors.New("require a named site, view, tenant, routing domain, IPv4 prefix from /16 to /30, subnet ID and canonical zones")
+	if s.Tenant == "" || s.Site == "" || s.Domain == "" || s.View == "" || s.SubnetID <= 0 || e != nil || p.Masked() != p || p.String() != s.Prefix || !managedSize(p) || ze != nil || re != nil || z != s.Zone || r != s.Reverse {
+		return errors.New("require a named site, view, tenant, routing domain, subnet ID, canonical zones and an IPv4 prefix from /16 to /30 or a global or unique local IPv6 prefix from /48 to /124")
 	}
 	if !coversReverse(r, p) {
 		return errors.New("reverse zone must contain the reverse name of every address in the prefix")
@@ -146,9 +147,31 @@ func (s Scope) Validate() error {
 	return nil
 }
 
+func managedSize(p netip.Prefix) bool {
+	if p.Addr().Is4() {
+		return p.Bits() >= 16 && p.Bits() <= 30
+	}
+	return !p.Addr().Is4In6() && p.Addr().IsGlobalUnicast() && p.Bits() >= 48 && p.Bits() <= 124
+}
+
 // coversReverse accepts an in-addr.arpa zone on an octet boundary at or above
-// the prefix, such as 2.0.192 for a /26 or 0.10 for a /22.
+// the prefix, such as 2.0.192 for a /26 or 0.10 for a /22. For IPv6 it accepts
+// an ip6.arpa zone on a digit boundary in the same way.
 func coversReverse(zone string, p netip.Prefix) bool {
+	if p.Addr().Is6() {
+		labels, ok := strings.CutSuffix(zone, ".ip6.arpa.")
+		digits := strings.Split(labels, ".")
+		if !ok || len(digits)*4 > p.Bits() {
+			return false
+		}
+		text := hex.EncodeToString(p.Addr().AsSlice())
+		for i, d := range digits {
+			if d != text[len(digits)-1-i:len(digits)-i] {
+				return false
+			}
+		}
+		return true
+	}
 	labels, ok := strings.CutSuffix(zone, ".in-addr.arpa.")
 	octets := strings.Split(labels, ".")
 	if !ok || len(octets)*8 > p.Bits() {
@@ -186,7 +209,7 @@ func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {
 		}
 		ip, ie := netip.ParseAddr(f[0])
 		name, ne := Host(f[1])
-		mac, me := MAC(f[2])
+		mac, me := s.Identifier(f[2])
 		if ie != nil || !p.Contains(ip) || p.Addr() == ip || !p.Contains(ip.Next()) || ne != nil || !s.InZone(name) || me != nil || strings.TrimSpace(f[3]) == "" {
 			return nil, fmt.Errorf("invalid or out-of-scope CSV record %d", line)
 		}
@@ -309,7 +332,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 			seen[k] = true
 		}
 		rev, _ := dns.ReverseAddr(a.Address)
-		for _, pair := range []struct{ name, typ, want string }{{a.Name, "A", a.Address}, {rev, "PTR", a.Name}} {
+		for _, pair := range []struct{ name, typ, want string }{{a.Name, AddressType(a.Address), a.Address}, {rev, "PTR", a.Name}} {
 			found := false
 			for _, r := range s.Records {
 				if r.Name == pair.name && r.Type == pair.typ {

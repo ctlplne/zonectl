@@ -313,6 +313,25 @@ The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl 
 
 Each proposal holds its chosen address. Approval and retries recheck that exact address and the original prerequisites. A free lower address is available to future requests. If the claim is missing or disagrees with the plan, reconcile it before attempting the change.
 
+## Manage IPv6 devices
+
+A site can manage an IPv6 subnet in the same way as an IPv4 one. A network with both has two sites in one zonectl process, each with its own subnet, Kea service and approvals. They can share the forward zone, so one device name can have an A and an AAAA record. zonectl accepts only that pair at a name and stops at any other extra record.
+
+In the site configuration, set `Prefix` to the IPv6 subnet, from /48 to /124, in its short form. `Reverse` is the `ip6.arpa` zone that covers it, `Socket` is the control socket of Kea's DHCPv6 service, and `Resolver` is the address that clients receive as their DNS server:
+
+```json
+"Scope": {"Tenant": "demo", "Site": "bench", "Domain": "office", "View": "internal", "Prefix": "2001:db8:7::/64", "Zone": "lab.test.", "Reverse": "0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.", "SubnetID": 17}
+```
+
+- **Devices are identified by DUID**, for example `00:03:00:01:02:00:00:00:00:07`. The address plan, requests and batches use it where an IPv4 site uses the MAC address.
+- **The reservation range** (`Delegated`) must stay outside the address pools and any delegated prefix inside the subnet. Choose a small range. zonectl assigns the first free address in it.
+- **A client needs an address over DHCPv6.** Addresses that a host makes itself from router advertisements are not managed, and zonectl does not see them.
+- **Create the `ip6.arpa` zone before you start the site**, and let your resolver forward it. PowerDNS can take up to five minutes to serve a new zone. Until the servers answer for it, zonectl does not verify a device.
+- A Kea entry that holds several addresses or a delegated prefix is shown and protected, and zonectl never changes it.
+- Imports from NetBox and DDI products, view checks and changes on Azure DNS cover IPv4 sites only.
+
+Run `./lab/run managed6` and then `./lab/ipv6` to rehearse a dual-stack device with a real DHCPv6 client.
+
 ## Manage remote sites
 
 A branch often has its own DNS and DHCP servers that management cannot reach. Run a small worker beside them. It is the same program, opens no port and connects only to the PostgreSQL database at the head office. DNS and DHCP at the branch keep working without the worker, the line or the head office.

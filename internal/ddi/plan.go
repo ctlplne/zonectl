@@ -47,14 +47,12 @@ func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error
 	lo, e := netip.ParseAddr(r.First)
 	hi, e2 := netip.ParseAddr(r.Last)
 	p, pe := netip.ParsePrefix(s.Prefix)
-	if pe != nil || p.Bits() < 16 || p.Bits() > 30 || !p.Addr().Is4() || e != nil || e2 != nil || !p.Contains(lo) || !p.Contains(hi.Next()) || hi.Less(lo) || lo == p.Addr() || len(pools) == 0 {
+	if pe != nil || !managedSize(p) || e != nil || e2 != nil || !p.Contains(lo) || !p.Contains(hi.Next()) || hi.Less(lo) || lo == p.Addr() || len(pools) == 0 {
 		return lo, hi, bad
 	}
 	for _, pool := range pools {
-		a, b, ok := strings.Cut(pool, "-")
-		x, xe := netip.ParseAddr(strings.TrimSpace(a))
-		y, ye := netip.ParseAddr(strings.TrimSpace(b))
-		if !ok || xe != nil || ye != nil || !p.Contains(x) || !p.Contains(y) || y.Less(x) || (!y.Less(lo) && !hi.Less(x)) {
+		x, y, err := PoolRange(pool)
+		if err != nil || !p.Contains(x) || !p.Contains(y) || (!y.Less(lo) && !hi.Less(x)) {
 			return lo, hi, bad
 		}
 	}
@@ -89,10 +87,14 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		return plan, err
 	}
 	name, ne := Host(req.Name)
-	mac, me := MAC(req.Device)
+	mac, me := s.Scope.Identifier(req.Device)
+	typ := "A"
+	if s.Scope.V6() {
+		typ = "AAAA"
+	}
 	end, te := time.Parse(time.DateOnly, req.RetireOn)
 	if ne != nil || !s.Scope.InZone(name) || me != nil || te != nil || !end.After(now) || strings.TrimSpace(req.Owner) == "" || strings.TrimSpace(req.Reason) == "" || actor == "" || id == "" {
-		return plan, errors.New("provide an authorized hostname, MAC, owner, reason and future retirement date")
+		return plan, errors.New("provide an authorized hostname, device identifier, owner, reason and future retirement date")
 	}
 	missing := errors.New("refresh the complete address plan and serving sources before allocation")
 	if len(s.Plan) == 0 || !s.Complete(now) {
@@ -163,7 +165,7 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		if s.DNS == BIND9 && r.Type == "DNSKEY" {
 			return plan, errors.New("signed BIND 9 zones are read-only")
 		}
-		if r.Name == name || r.governs(name) {
+		if r.Name == name && !r.Beside(typ) || r.governs(name) {
 			return plan, collision
 		}
 		if r.governs("") {
@@ -171,7 +173,7 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		}
 		owners[r.Name] = true
 		for _, v := range append(append([]string{}, r.Values...), r.Disabled...) {
-			if r.Type == "A" {
+			if r.Type == typ {
 				used[v] = true
 			}
 			if r.Type == "PTR" && strings.EqualFold(v, name) {
@@ -198,7 +200,7 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 			Steps: []Step{
 				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},
 				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, "."), "Remove only the matching reservation. Keep any live lease on hold."},
-				{s.ZoneSource(), name + " A", "absent", fmt.Sprintf("%s TTL %d", addr, PublishTTL), "Remove only this A value after readback."},
+				{s.ZoneSource(), name + " " + typ, "absent", fmt.Sprintf("%s TTL %d", addr, PublishTTL), "Remove only this " + typ + " value after readback."},
 				{s.ZoneSource(), rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, PublishTTL), "Remove only this PTR value after readback."},
 			}}, nil
 	}

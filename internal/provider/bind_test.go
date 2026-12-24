@@ -346,7 +346,7 @@ func TestBINDUpdateMessages(t *testing.T) {
 	key := writeKey(t, "key \"update\" { algorithm hmac-sha256; secret \""+testSecret+"\"; };")
 	b := BIND{update: &bindUpdate{testServer, key}}
 	ctx := context.Background()
-	if err := b.publish(ctx, "lab.test.", "printer-07.lab.test.", "A", "192.0.2.50", 20); err != nil {
+	if err := b.publish(ctx, "lab.test.", "printer-07.lab.test.", "A", "192.0.2.50", 20, false); err != nil {
 		t.Fatal(err)
 	}
 	m := got.Load()
@@ -358,6 +358,14 @@ func TestBINDUpdateMessages(t *testing.T) {
 	}
 	if a, ok := m.Ns[0].(*dns.A); !ok || a.A.String() != "192.0.2.50" || a.Hdr.Ttl != 20 || a.Hdr.Class != dns.ClassINET {
 		t.Fatal("unexpected added record", m)
+	}
+	// Beside the other address type, the update still names what must be absent.
+	if err := b.publish(ctx, "lab.test.", "printer-07.lab.test.", "AAAA", "2001:db8:7::50", 20, true); err != nil {
+		t.Fatal(err)
+	}
+	m = got.Load()
+	if len(m.Answer) != 2 || m.Answer[0].Header().Class != dns.ClassNONE || m.Answer[0].Header().Rrtype != dns.TypeAAAA || m.Answer[1].Header().Class != dns.ClassNONE || m.Answer[1].Header().Rrtype != dns.TypeCNAME {
+		t.Fatal("a sibling publication lost its conditions", m)
 	}
 	r := ddi.Removal{Before: ddi.Record{Zone: "lab.test.", Name: "printer-07.lab.test.", Type: "A", TTL: 20, Values: []string{"192.0.2.50", "192.0.2.89"}}, Remove: "192.0.2.50", After: []string{"192.0.2.89"}}
 	if err := b.withdraw(ctx, r); err != nil {

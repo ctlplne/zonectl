@@ -63,7 +63,10 @@ only-notify=192.0.2.12/32
 security-poll-suffix=
 END
 fi
-for zone in lab.test 2.0.192.in-addr.arpa; do
+six=
+# PowerDNS caches its list of zones, so every zone must exist before it starts.
+if [ "${DUAL:-no}$MANAGED" = yesyes ];then six=0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa;fi
+for zone in lab.test 2.0.192.in-addr.arpa $six; do
  pdnsutil --config-dir=/run/pdns create-zone "$zone" ns.lab.test
  if [ "${REPLICAS:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-kind "$zone" primary;fi
 done

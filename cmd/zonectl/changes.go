@@ -95,7 +95,7 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !approve {
 			req := body.Request
 			req.Name, _ = ddi.Host(req.Name)
-			req.Device, _ = ddi.MAC(req.Device)
+			req.Device, _ = s.Provider.Scope.Identifier(req.Device)
 			if !same(current.Plan.Requester, u.ID) || req != original(current.Plan) {
 				problem = "Request ID was used for another proposal."
 			}

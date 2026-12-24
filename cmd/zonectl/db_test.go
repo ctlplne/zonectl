@@ -114,7 +114,7 @@ func (b *bench) serveKea(path string) {
 			switch in.Command {
 			case "config-get":
 				out["arguments"] = b.kea
-			case "lease4-get-all":
+			case "lease4-get-all", "lease6-get-all":
 				out["arguments"] = map[string]any{"leases": b.leases}
 			case "config-set":
 				b.kea = in.Arguments
@@ -166,6 +166,9 @@ func (b *bench) serveDNS() {
 		zone := "lab.test."
 		if strings.HasSuffix(x.Name, "in-addr.arpa.") {
 			zone = "2.0.192.in-addr.arpa."
+		}
+		if strings.HasSuffix(x.Name, "ip6.arpa.") {
+			zone = reverse6
 		}
 		sets, _ := b.zones.List(zone)
 		found := false
@@ -272,6 +275,8 @@ func (b *bench) do(who, path string, body any, want int, out any) string {
 }
 
 type obj = map[string]any
+
+const reverse6 = "0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa."
 
 func (b *bench) approved(id, n string) store.Work {
 	b.t.Helper()

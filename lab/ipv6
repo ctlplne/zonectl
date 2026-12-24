@@ -1,0 +1,152 @@
+#!/bin/sh
+# One device with an IPv4 and an IPv6 address, managed by two sites that share
+# the forward zone. Run after ./lab/run managed6, then ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+phase(){ { cat; echo "echo $1 >/run/six-phase"; } | docker exec -i "$server" sh -es; test "$(docker exec "$server" cat /run/six-phase)" = "$1"; }
+docker cp lab/. "$server:/lab/"
+docker exec "$server" sh /lab/start6
+docker cp lab/hook6-device "$device:/run/hook6-device"
+phase ready <<'INNER'
+umask 077
+cat >/run/six.sh <<'LIB'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+serve(){ runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable' zonectl serve /run/zc/config /run/zc/config6 >/run/api.log 2>&1 & echo $! >/run/api.pid; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; cat /run/api.log; return 1; }
+four=$(cat /run/four 2>/dev/null || true); six=$(cat /run/sixid 2>/dev/null || true)
+LIB
+. /run/six.sh
+chmod 600 /run/kea/dhcp6.sock
+z=0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa
+pdnsutil --config-dir=/run/pdns add-record lab.test plotter AAAA 20 2001:db8:7::46 >/dev/null 2>&1
+sed -i "s/^forward-zones=/forward-zones=$z=192.0.2.10:5300,/" /run/pdns-recursor/recursor.conf
+kill "$(cat /run/recursor.pid)"; sleep 1
+pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor6.log 2>&1 & echo $! >/run/recursor.pid
+sleep 1
+python3 - <<'PY'
+import copy,json
+c=json.load(open('/run/zc/config')); c['IPv6']=None; c['Validation']=None
+json.dump(c,open('/run/zc/config','w'))
+s=copy.deepcopy(c)
+scope=s['Provider']['Scope']; scope.update(Prefix='2001:db8:7::/64',Reverse='0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.',SubnetID=17)
+s['Provider'].update(Scope=scope,Socket='/run/zc/readonly6.sock',Resolver='[2001:db8:7::10]:53')
+s['Execution'].update(Scope=scope,Socket='/run/zc/writer6.sock',Lock='/run/zc/write6.lock')
+s['Delegated']=dict(First='2001:db8:7::50',Last='2001:db8:7::5f')
+json.dump(s,open('/run/zc/config6','w'))
+PY
+chown zonectl_runtime /run/zc/config /run/zc/config6
+kill "$(cat /run/api.pid)"; sleep 1; serve
+zonectl sites >/run/sites
+jq -r '.[]|select(.Prefix=="192.0.2.0/24").ID' /run/sites >/run/four
+jq -r '.[]|select(.Prefix=="2001:db8:7::/64").ID' /run/sites >/run/sixid
+. /run/six.sh
+ZONECTL_SITE=$four zonectl refresh /lab/plan.csv >/dev/null
+printf 'address,name,device,owner\n2001:db8:7::45,plotter.lab.test,00:03:00:01:02:00:00:00:00:45,Facilities\n' >/run/plan6.csv
+ZONECTL_SITE=$six zonectl refresh /run/plan6.csv >/run/six
+jq -e '(.Snapshot.Sources|length)==4 and all(.Snapshot.Sources[]; .Problem=="") and any(.Findings[]; .Problem=="AAAA differs: 2001:db8:7::46")' /run/six >/dev/null || { jq '.Snapshot.Sources,.Findings' /run/six; exit 1; }
+ZONECTL_SITE=$four zonectl inventory | jq -e 'all(.Findings[]; .Problem|test("AAAA")|not)' >/dev/null
+echo 'PASS one process compares an IPv4 and an IPv6 subnet that share a forward zone'
+as developer sites >/dev/null
+ZONECTL_SITE=$four as developer request /lab/request.json | jq '{ID:.Plan.ID,Revision}' >/run/approve4
+jq '.ID="printer-07-six"|.Request.Device="00030001020000000007"' /lab/request.json >/run/request6
+ZONECTL_SITE=$six as developer request /run/request6 >/run/proposed6
+jq -e '.Plan.Claim.Address=="2001:db8:7::50" and .Plan.Claim.Device=="00:03:00:01:02:00:00:00:00:07"' /run/proposed6 >/dev/null
+jq '{ID:.Plan.ID,Revision}' /run/proposed6 >/run/approve
+ZONECTL_SITE=$four as reviewer approve /run/approve4 >/dev/null
+ZONECTL_SITE=$six as reviewer approve /run/approve >/dev/null
+ZONECTL_SITE=$four zonectl apply /run/approve4 | jq -e '.State=="awaiting-observation"' >/dev/null
+# The program dies after PowerDNS accepted the AAAA record beside the A record.
+: >/run/read-trace
+touch /run/interrupt-after-A
+if ZONECTL_SITE=$six zonectl apply /run/approve >/dev/null 2>&1; then exit 1; fi
+sleep 1; test ! -e /run/interrupt-after-A
+serve
+ZONECTL_SITE=$six zonectl changes | jq -e '.[0].State=="publishing-A"' >/dev/null
+ZONECTL_SITE=$six zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+test "$(grep -cx 'accepted AAAA' /run/read-trace)" = 1
+test "$(grep -cx 'accepted PTR' /run/read-trace)" = 1
+if grep -qx 'accepted A' /run/read-trace; then exit 1; fi
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+# The resolver may keep "no such name" for up to five seconds.
+for i in $(seq 1 10); do if [ "$(dig +short @2001:db8:7::10 printer-07.lab.test AAAA)" = 2001:db8:7::50 ]; then break; fi; sleep 1; done
+test "$(dig +short @2001:db8:7::10 printer-07.lab.test AAAA)" = 2001:db8:7::50
+test "$(dig +short @2001:db8:7::10 -x 2001:db8:7::50)" = printer-07.lab.test.
+jq -e '[.Dhcp6.subnet6[0].reservations[]|{duid,"ip-addresses"}]==[{"duid":"00:03:00:01:02:00:00:00:00:07","ip-addresses":["2001:db8:7::50"]}]' /run/kea/dhcp6.conf >/dev/null
+echo 'PASS both addresses were published at one name. A crash after the accepted AAAA record repeated no write'
+INNER
+# connect MAC: start the stock DHCPv6 client with a DUID made from this MAC.
+connect(){
+ docker exec "$device" sh -ec '
+  ip addr flush dev ddi0; ip link set ddi0 down; ip link set ddi0 address "$1"; ip link set ddi0 up; sleep 3
+  : >/run/device6; rm -f /run/device6.leases; ip -6 route replace 2001:db8:7::10/128 dev ddi0' sh "$1"
+ docker exec -d "$device" sh -ec 'exec dhclient -6 -N -D LL -d -v -pf /run/device6.pid -lf /run/device6.leases -sf /run/hook6-device ddi0 >/run/device6.log 2>&1'
+ docker exec "$device" sh -ec '
+  for i in $(seq 1 60); do if grep -q "^RENEW6 $1 " /run/device6; then break; fi; sleep 1; done
+  grep -q "^BOUND6 $1 2001:db8:7::10 lab.test. 60 " /run/device6 && grep -q "^RENEW6 $1 " /run/device6 || { cat /run/device6; tail -15 /run/device6.log; exit 1; }
+  test "$(dig -6 +short +tries=1 +time=3 @2001:db8:7::10 "$2" AAAA)" = "$1"
+  test "$(dig -6 +short +tries=1 +time=3 @2001:db8:7::10 -x "$1")" = "$2."' sh "$2" "$3"
+}
+attest(){
+ docker exec "$device" sh -ec '
+  mac=$(cat /sys/class/net/ddi0/address); bound=$(grep "^BOUND6 " /run/device6 | tail -1 | cut -d" " -f6)
+  set -- $(grep "^RENEW6 " /run/device6 | tail -1)
+  name=$(dig -6 +short @"$3" -x "$2")
+  jq -n --arg d "00:03:00:01:$mac" --arg ip "$2" --arg ns "$3" --arg dom "${4%.}" --arg n "$name" --arg f "$(dig -6 +short @"$3" "$name" AAAA)" --argjson l "$5" --argjson b "$bound" --argjson r "$6" "{Device:\$d,Address:\$ip,Domain:\$dom,DNS:\$ns,Forward:\$f,Reverse:\$n,Lifetime:\$l,Bound:\$b,Renewed:\$r,Queried:(now|floor),Location:\"bench/internal\"}"
+ ' | docker exec -i "$server" sh -ec '
+  . /run/six.sh; jq -s ".[0]*.[1]" /run/approve - >/run/client-report
+  jq ".Address=\"2001:db8:7::51\"" /run/client-report >/run/wrong
+  if ZONECTL_SITE=$six as client observe /run/wrong >/dev/null 2>&1; then exit 1; fi
+  ZONECTL_SITE=$six as client observe /run/client-report >/run/verified || { cat /run/verified; exit 1; }
+  jq -e ".State==\"verified\"" /run/verified >/dev/null'
+}
+connect 02:00:00:00:00:07 2001:db8:7::50 printer-07.lab.test
+attest
+echo 'PASS a stock DHCPv6 client received the reserved address, renewed it, resolved both ways and was verified'
+phase retired <<'INNER'
+. /run/six.sh
+export ZONECTL_SITE=$six
+jq '.+{Reason:"Printer replaced"}' /run/approve >/run/retire
+as developer retire /run/retire | jq '{ID:.Plan.ID,Revision}' >/run/removal
+as reviewer review /run/removal >/dev/null
+zonectl withdraw /run/removal | jq -e '.State=="on-hold"' >/dev/null
+zonectl release /run/removal | jq -e '.State=="on-hold"' >/dev/null
+zonectl evidence printer-07-six | jq -e '[.[]|select(.Kind=="hold")]|last|.Body.Reasons|any(test("reclaim the lease"))' >/dev/null
+test -z "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test AAAA)"
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+ZONECTL_SITE=$four zonectl device printer-07-001 | jq -e '.Complete and .Drift==[]' >/dev/null
+echo 'PASS retiring IPv6 kept the live lease on hold and left the IPv4 record and its checks alone'
+INNER
+docker exec "$device" sh -ec 'for f in $(grep -lsx dhclient /proc/[0-9]*/comm); do p=${f#/proc/}; kill -KILL "${p%/comm}"; done; ip addr flush dev ddi0'
+phase reused <<'INNER'
+. /run/six.sh
+export ZONECTL_SITE=$six
+for i in $(seq 1 60); do zonectl release /run/removal >/run/hold; if jq -e '.State=="retired"' /run/hold >/dev/null; then break; fi; sleep 2; done
+jq -e '.State=="retired"' /run/hold >/dev/null
+jq '.ID="printer-08-six"|.Request.Name="printer-08.lab.test"|.Request.Device="00:03:00:01:02:00:00:00:00:08"' /lab/request.json >/run/request6
+as developer request /run/request6 >/run/proposed6
+jq -e '.Plan.Claim.Address=="2001:db8:7::50"' /run/proposed6 >/dev/null || { cat /run/proposed6; exit 1; }
+jq '{ID:.Plan.ID,Revision}' /run/proposed6 >/run/approve
+as reviewer approve /run/approve >/dev/null
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+INNER
+connect 02:00:00:00:00:08 2001:db8:7::50 printer-08.lab.test
+attest
+echo 'PASS after the hold, a different device received the same IPv6 address and was verified'
+docker exec "$server" sh -c '. /run/six.sh; ZONECTL_SITE=$six zonectl export' >build/ipv6-export.json
+python3 - <<'PY'
+import json
+b=json.load(open('build/ipv6-export.json'))
+assert any('IPv6 site' in x for x in b['Exceptions'])
+assert [w['State'] for w in b['Ownership']].count('verified')==1
+PY
+docker exec "$server" sh -c '. /run/six.sh; ZONECTL_SITE=$six zonectl inventory' | ruby api/response.rb inventory
+browser=$(docker run -d --pull never --rm --name zonectl-six-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/ipv6.cjs "$browser:/tmp/ipv6.cjs"
+docker exec "$server" cat /run/zc/developer | docker exec -i "$browser" sh -c 'umask 077; cat >/tmp/developer'
+docker exec "$browser" node /tmp/ipv6.cjs
+./lab/run verify

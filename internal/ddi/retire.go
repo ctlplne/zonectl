@@ -126,7 +126,7 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 		return Plan{}, ErrDrift
 	}
 	rev, _ := dns.ReverseAddr(a.Address)
-	f, e := removal(s.Records, a.Name, "A", a.Address)
+	f, e := removal(s.Records, a.Name, AddressType(a.Address), a.Address)
 	if e != nil {
 		return Plan{}, e
 	}
@@ -226,13 +226,13 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 		}
 	}
 	for _, r := range s.Records {
-		if r.Name == p.Retirement.Reverse.Before.Name || r.Type == "A" && (slices.Contains(r.Values, p.Claim.Address) || slices.Contains(r.Disabled, p.Claim.Address)) {
+		if r.Name == p.Retirement.Reverse.Before.Name || r.Type == AddressType(p.Claim.Address) && (slices.Contains(r.Values, p.Claim.Address) || slices.Contains(r.Disabled, p.Claim.Address)) {
 			block("Check remaining DNS records with the zone owner.")
 		}
 	}
 	for _, ans := range s.Answers {
 		valid := ans.Status == "NOERROR" || ans.Status == "NXDOMAIN" && len(ans.Values) == 0
-		unchanged := ans.Type == "A" && sameValues(ans.Values, p.Retirement.Forward.After) || ans.Type == "PTR" && len(ans.Values) == 0
+		unchanged := ans.Type == AddressType(p.Claim.Address) && sameValues(ans.Values, p.Retirement.Forward.After) || ans.Type == "PTR" && len(ans.Values) == 0
 		if !valid || !unchanged || slices.Contains(ans.Values, p.Claim.Address) {
 			block("DNS still differs from the approved result. Recheck publication and cache expiry.")
 			if ans.Source.Fresh(now) && ans.Source.System == "resolver" && len(ans.Values) > 0 {

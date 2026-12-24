@@ -50,7 +50,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 				"Lease observations are historical. Do not reactivate them or assume absence permits reuse.",
 				"Ownership, approvals and events are archived. Reconcile with live providers before resuming management.",
 				"Provider credentials, signing material, server defaults, hook settings and transfer policy are not portable.",
-				"The DHCP profile includes IPv4 subnet, pools, MAC reservations, timers and local domain and resolver options only.",
+				"The DHCP profile includes the subnet, address pools, device reservations, timers and local domain and resolver options only.",
 			}}
 		// Say what is unfinished, so nobody has to find it in the history.
 		for _, j := range jobs {
@@ -86,6 +86,9 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if snap.Network.HA != nil || snap.Peer != nil {
 			bundle.Exceptions = append(bundle.Exceptions, "Rebuild the Kea pair separately. Peer observations are historical and cannot restore replication or lease authority.")
 		}
+		if snap.Scope.V6() {
+			bundle.Exceptions = append(bundle.Exceptions, "This is an IPv6 site. Prefix delegation, temporary addresses and router advertisements are not part of the export, and the lab restore covers IPv4 only.")
+		}
 		if snap.Network.Shared != "" {
 			bundle.Exceptions = append(bundle.Exceptions, "This subnet belongs to the Kea shared network "+snap.Network.Shared+". The network and its other subnets are not reconstructed.")
 		}
@@ -101,7 +104,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 				continue
 			}
 			switch r.Type {
-			case "SOA", "NS", "A", "PTR", "TXT":
+			case "SOA", "NS", "A", "AAAA", "PTR", "TXT":
 			default:
 				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s requires provider-specific handling", r.Name, r.Type))
 			}
