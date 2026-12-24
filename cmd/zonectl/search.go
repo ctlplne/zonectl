@@ -11,7 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
 	"zonectl/internal/ddi"
 	"zonectl/internal/store"
 )
@@ -81,29 +80,58 @@ func ptrAddress(owner string) string {
 // Use only direct name, MAC or address links. A relation is a reason to
 // investigate, never evidence that two records belong to one device.
 func inventorySearch(s ddi.Snapshot, jobs []store.Work, query string, now time.Time) inventoryResults {
+	return matchEntries(s, inventoryEntries(s, jobs, now), query, now)
+}
+
+func entryKeys(a ddi.Assignment) [3]string {
+	return [3]string{a.Address, strings.TrimSuffix(strings.ToLower(a.Name), "."), a.Device}
+}
+
+// matchEntries never changes the entries, which several requests may share.
+func matchEntries(s ddi.Snapshot, all []inventoryEntry, query string, now time.Time) inventoryResults {
 	out := inventoryResults{Scope: s.Scope, Sources: s.Sources, Checked: now, Current: s.Complete(now), Entries: []inventoryEntry{}}
 	matches := matcher(query)
-	var all []inventoryEntry
-	related := map[string]bool{}
-	keys := func(a ddi.Assignment) []string {
-		var out []string
-		for i, k := range []string{a.Address, strings.TrimSuffix(strings.ToLower(a.Name), "."), a.Device} {
-			if k != "" {
-				out = append(out, fmt.Sprintf("%d/%s", i, k))
+	var direct []int
+	var related [3]map[string]bool
+	for n := range related {
+		related[n] = map[string]bool{}
+	}
+	for i := range all {
+		if matches(all[i]) {
+			direct = append(direct, i)
+			for n, k := range entryKeys(all[i].Assignment) {
+				if k != "" {
+					related[n][k] = true
+				}
 			}
 		}
+	}
+	out.Matches = len(direct)
+	if len(direct) == 0 {
 		return out
 	}
-	add := func(kind, detail, id string, a ddi.Assignment) {
-		item := inventoryEntry{Assignment: a, Kind: kind, Detail: detail, ChangeID: id}
-		item.Matched = matches(item)
-		if item.Matched {
-			out.Matches++
-			for _, key := range keys(a) {
-				related[key] = true
+	for i, e := range all {
+		if len(direct) > 0 && direct[0] == i {
+			direct = direct[1:]
+			e.Matched = true
+			out.Entries = append(out.Entries, e)
+			continue
+		}
+		for n, k := range entryKeys(e.Assignment) {
+			if k != "" && related[n][k] {
+				out.Entries = append(out.Entries, e)
+				break
 			}
 		}
-		all = append(all, item)
+	}
+	return out
+}
+
+// inventoryEntries lists every searchable fact of one site.
+func inventoryEntries(s ddi.Snapshot, jobs []store.Work, now time.Time) []inventoryEntry {
+	var all []inventoryEntry
+	add := func(kind, detail, id string, a ddi.Assignment) {
+		all = append(all, inventoryEntry{Assignment: a, Kind: kind, Detail: detail, ChangeID: id})
 	}
 	for _, a := range s.Plan {
 		add("Address plan", "CSV intent", "", a)
@@ -169,30 +197,47 @@ func inventorySearch(s ddi.Snapshot, jobs []store.Work, query string, now time.T
 			add("Finding", f.Source+" · "+f.Problem+" "+f.Action, "", ddi.Assignment{Name: f.Name, Address: f.Address})
 		}
 	}
-	for _, e := range all {
-		if e.Matched || slices.ContainsFunc(keys(e.Assignment), func(k string) bool { return related[k] }) {
-			out.Entries = append(out.Entries, e)
-		}
-	}
-	return out
+	return all
 }
 
 func (s *Server) search(ctx context.Context, q string) (inventoryResults, error) {
 	var out inventoryResults
 	err := s.DB.Do(ctx, false, func(t *store.Tx) error {
-		snap := ddi.Snapshot{Scope: s.Provider.Scope}
-		if err := t.Latest("refresh", &snap); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if snap.Scope != s.Provider.Scope {
-			return errors.New("unexpected observation scope")
-		}
-		jobs, err := t.List()
+		last, err := s.lastSaved(t)
 		if err != nil {
 			return err
 		}
-		out = inventorySearch(snap, jobs, q, time.Now())
+		if last != nil && last.snap.Scope != s.Provider.Scope {
+			return errors.New("unexpected observation scope")
+		}
+		work, err := s.work(t)
+		if err != nil {
+			return err
+		}
+		out = s.searchIn(last, work, q)
 		return nil
 	})
 	return out, err
+}
+
+func (s *Server) searchIn(last *savedEntry, work *workEntry, q string) inventoryResults {
+	snap := ddi.Snapshot{Scope: s.Provider.Scope}
+	if last != nil {
+		snap = *last.snap
+	}
+	now := time.Now()
+	if s.cache == nil {
+		return inventorySearch(snap, work.jobs, q, now)
+	}
+	seq := int64(0)
+	if last != nil {
+		seq = last.seq
+	}
+	// Lease and freshness wording depends on the time, so rebuild it often.
+	e := s.cache.entries.Load()
+	if e == nil || e.saved != seq || e.work != work.seq || now.Sub(e.built) > entriesAge {
+		e = &entriesEntry{seq, work.seq, now, inventoryEntries(snap, work.jobs, now)}
+		s.cache.entries.Store(e)
+	}
+	return matchEntries(snap, e.all, q, now)
 }

@@ -40,6 +40,7 @@ type Server struct {
 	Webhooks    []Webhook            `json:",omitempty"`
 	Challenges  []ddi.ChallengeGrant `json:",omitempty"`
 	DB          store.DB             `json:"-"`
+	cache       *siteCache
 }
 type Report struct {
 	Snapshot ddi.Snapshot
@@ -170,7 +171,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET /v1/identity":
 		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
-		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.List(); return e })
+		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = s.allChanges(t); return e })
 	case "GET /v1/device":
 		id := r.URL.Query().Get("id")
 		if !validID.MatchString(id) {
@@ -216,13 +217,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET /v1/inventory":
 		snap := ddi.Snapshot{Scope: s.Provider.Scope}
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error {
-			e := t.Latest("refresh", &snap)
-			if errors.Is(e, pgx.ErrNoRows) {
-				return nil
+			last, e := s.lastSaved(t)
+			if last != nil {
+				snap = *last.snap
 			}
 			return e
 		})
-		result = report(snap)
+		if err == nil {
+			result = report(snap)
+		}
 	case "POST /v1/preview", "POST /v1/refresh":
 		if u.Role != "operator" {
 			send(w, 403, "Requires a network operator.")
@@ -279,7 +282,7 @@ func run(args []string) error {
 		return errors.New("use zonectl help for available commands")
 	}
 	switch args[0] {
-	case "init", "schema", "upgrade-sql", "help", "--help", "-h":
+	case "init", "schema", "upgrade-sql", "index-sql", "help", "--help", "-h":
 		return setup(args)
 	}
 	if args[0] == "serve" {

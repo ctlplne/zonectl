@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"github.com/jackc/pgx/v5"
+	"slices"
 	"zonectl/internal/ddi"
 )
 
@@ -18,6 +19,32 @@ func (t *Tx) Work(id string) (Work, error) {
 }
 func (t *Tx) List() ([]Work, error) {
 	rows, e := t.Query(t.ctx, "SELECT revision,state,plan FROM zonectl.work ORDER BY id")
+	if e != nil {
+		return nil, e
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Work])
+}
+
+// WorkStates are all states of a change. Each move into one of them stores an
+// event of that kind in the same transaction, under the lock of the site.
+var WorkStates = []string{"proposed", "approved", "reserving", "persisting", "publishing-A", "publishing-PTR", "awaiting-observation", "verified",
+	"retire-proposed", "retire-approved", "withdrawing-A", "withdrawing-PTR", "unreserving", "persisting-retirement", "removed", "on-hold", "retired", "cancelled"}
+
+const workSeq = `SELECT coalesce(max(e.seq),0) FROM unnest($1::text[]) k
+ CROSS JOIN LATERAL (SELECT seq FROM zonectl.events WHERE kind=k ORDER BY seq DESC LIMIT 1) e`
+
+// WorkSeq returns the last event that changed any work item. An unchanged number
+// means that Brief would return the same list.
+func (t *Tx) WorkSeq() (int64, error) {
+	var n int64
+	err := t.QueryRow(t.ctx, workSeq, WorkStates).Scan(&n)
+	return n, err
+}
+
+// Brief lists every change with only the fields a search needs.
+func (t *Tx) Brief() ([]Work, error) {
+	rows, e := t.Query(t.ctx, `SELECT revision,state,jsonb_build_object('ID',plan->'ID','RetireOn',plan->'RetireOn','Scope',plan->'Scope','Claim',plan->'Claim')
+ FROM zonectl.work ORDER BY id`)
 	if e != nil {
 		return nil, e
 	}
@@ -61,6 +88,9 @@ func (t *Tx) Propose(plan ddi.Plan) (Work, error) {
 	return w, t.Append(plan.Requester, w.State, "propose/"+plan.ID, w)
 }
 func (t *Tx) Transition(w *Work, actor, state string) error {
+	if !slices.Contains(WorkStates, state) {
+		return errors.New("unknown work state " + state)
+	}
 	tag, e := t.Exec(t.ctx, "UPDATE zonectl.work SET state=$1 WHERE id=$2 AND revision=$3 AND state=$4", state, w.Plan.ID, w.Revision, w.State)
 	if e != nil {
 		return e

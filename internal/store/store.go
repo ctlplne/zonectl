@@ -29,20 +29,17 @@ type Tx struct {
 	Tenant, Key string
 }
 
-func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
-	if err := db.Scope.Validate(); err != nil {
-		return err
-	}
-	tx, err := db.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(context.Background())
+// key names the scope in every row.
+func (db DB) key() string {
 	s := db.Scope
-	keyBytes, _ := json.Marshal([]string{s.Site, s.Domain, s.View, s.Prefix, s.Zone, s.Reverse})
-	key := string(keyBytes)
+	b, _ := json.Marshal([]string{s.Site, s.Domain, s.View, s.Prefix, s.Zone, s.Reverse})
+	return string(b)
+}
+
+// guard refuses a runtime role or tables that would bypass row-level security.
+func guard(ctx context.Context, tx pgx.Tx) error {
 	var ok bool
-	err = tx.QueryRow(ctx, `SELECT current_user='zonectl_runtime' AND NOT rolsuper AND NOT rolbypassrls
+	err := tx.QueryRow(ctx, `SELECT current_user='zonectl_runtime' AND NOT rolsuper AND NOT rolbypassrls
  AND (SELECT count(*)=3 AND bool_and(relforcerowsecurity AND relrowsecurity AND relowner<>r.oid) FROM pg_class
  WHERE EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=pg_class.oid AND attname='subnet_id' AND attnotnull AND NOT attisdropped)
  AND relnamespace='zonectl'::regnamespace AND relname IN ('events','claims','work'))
@@ -53,7 +50,25 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 	if !ok {
 		return errors.New("unsafe runtime role or RLS")
 	}
-	if _, err = tx.Exec(ctx, "SELECT set_config('zonectl.tenant',$1,true),set_config('zonectl.scope',$2,true),set_config('zonectl.subnet_id',$3,true)", s.Tenant, key, strconv.Itoa(s.SubnetID)); err != nil {
+	return nil
+}
+
+const setScope = "SELECT set_config('zonectl.tenant',$1,true),set_config('zonectl.scope',$2,true),set_config('zonectl.subnet_id',$3,true)"
+
+func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
+	if err := db.Scope.Validate(); err != nil {
+		return err
+	}
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	s, key := db.Scope, db.key()
+	if err = guard(ctx, tx); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, setScope, s.Tenant, key, strconv.Itoa(s.SubnetID)); err != nil {
 		return err
 	}
 	if write {
@@ -65,6 +80,70 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// Head tells whether cached data of one site is current.
+type Head struct {
+	Saved, Work int64
+	Freezes     []ddi.Freeze
+}
+
+const latestSeq = "SELECT coalesce((SELECT seq FROM zonectl.events WHERE kind=$1 ORDER BY seq DESC LIMIT 1),0)"
+
+// Heads reads the head of many scopes in one transaction and one round trip.
+// The scope is set again before the queries of each site, and row-level security
+// applies to every one of them. Any problem fails the whole read.
+func Heads(ctx context.Context, sites []DB) ([]Head, error) {
+	if len(sites) == 0 {
+		return nil, nil
+	}
+	b := &pgx.Batch{}
+	for _, db := range sites {
+		if err := db.Scope.Validate(); err != nil {
+			return nil, err
+		}
+		if db.Pool != sites[0].Pool || db.Pool == nil {
+			return nil, errors.New("sites use different databases")
+		}
+		b.Queue(setScope, db.Scope.Tenant, db.key(), strconv.Itoa(db.Scope.SubnetID))
+		b.Queue(latestSeq, "refresh")
+		b.Queue(workSeq, WorkStates)
+		b.Queue(byKind, windowKinds)
+	}
+	tx, err := sites[0].Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.Background())
+	if err = guard(ctx, tx); err != nil {
+		return nil, err
+	}
+	r := tx.SendBatch(ctx, b)
+	defer r.Close()
+	out := make([]Head, len(sites))
+	for i := range sites {
+		if _, err = r.Exec(); err != nil {
+			return nil, err
+		}
+		if err = r.QueryRow().Scan(&out[i].Saved); err != nil {
+			return nil, err
+		}
+		if err = r.QueryRow().Scan(&out[i].Work); err != nil {
+			return nil, err
+		}
+		rows, err := r.Query()
+		if err != nil {
+			return nil, err
+		}
+		events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.WindowEvent])
+		if err != nil {
+			return nil, err
+		}
+		if out[i].Freezes, _, err = ddi.Windows(events); err != nil {
+			return nil, err
+		}
+	}
+	return out, r.Close()
 }
 func (t *Tx) Append(actor, kind, request string, body any) error {
 	_, err := t.Exec(t.ctx, "INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body) VALUES($1,$2,$3,$4,$5,$6)", t.Tenant, t.Key, actor, kind, request, body)
@@ -98,10 +177,32 @@ func (t *Tx) Evidence(id string) ([]Event, error) {
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
 }
 
+// byKind looks up each kind through the index. A plain IN list makes PostgreSQL
+// walk the site's whole history.
+const byKind = `SELECT e.kind,e.actor,e.occurred,e.body FROM unnest($1::text[]) k
+ CROSS JOIN LATERAL (SELECT seq,kind,actor,occurred,body FROM zonectl.events WHERE kind=k OFFSET 0) e ORDER BY e.seq`
+
+var windowKinds = []string{"freeze", "unfreeze", "scheduled", "unscheduled", "schedule-run", "schedule-result"}
+
+// LatestSeq returns the number of the last event of a kind, or 0.
+func (t *Tx) LatestSeq(kind string) (int64, error) {
+	var n int64
+	err := t.QueryRow(t.ctx, latestSeq, kind).Scan(&n)
+	return n, err
+}
+
+// EventBody decodes one stored event of this scope.
+func (t *Tx) EventBody(seq int64, v any) error {
+	var b []byte
+	if err := t.QueryRow(t.ctx, "SELECT body FROM zonectl.events WHERE seq=$1", seq).Scan(&b); err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
 // Windows rebuilds change freezes and schedules from the stored events.
 func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
-	rows, err := t.Query(t.ctx, `SELECT kind,actor,occurred,body FROM zonectl.events
- WHERE kind IN ('freeze','unfreeze','scheduled','unscheduled','schedule-run','schedule-result') ORDER BY seq`)
+	rows, err := t.Query(t.ctx, byKind, windowKinds)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -143,8 +244,7 @@ func (t *Tx) Delivered(name string) (int64, bool, error) {
 
 // Challenges rebuilds the validation values from the stored events.
 func (t *Tx) Challenges() ([]ddi.Challenge, error) {
-	rows, err := t.Query(t.ctx, `SELECT kind,actor,occurred,body FROM zonectl.events
- WHERE kind IN ('challenge','challenge-published','challenge-removing','challenge-removed') ORDER BY seq`)
+	rows, err := t.Query(t.ctx, byKind, []string{"challenge", "challenge-published", "challenge-removing", "challenge-removed"})
 	if err != nil {
 		return nil, err
 	}

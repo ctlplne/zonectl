@@ -45,6 +45,8 @@ Stop the management process with Ctrl-C. Restart with the same database and conf
 
 Fresh installations already have subnet isolation. For the original preview schema without `subnet_id`, stop management writers and preserve the previous binary and configuration. Take a full database backup and rehearse the upgrade on a separate restore first. Run `zonectl upgrade-sql` from the new binary, inspect the SQL and apply it once as the bootstrap administrator with `psql -X -v ON_ERROR_STOP=1 -d zonectl`. A missing or conflicting subnet binding stops the transaction. Retain the backup and investigate the original history before proceeding. Never assign an ID by guessing.
 
+A database from an earlier version also needs the current indexes. Run `zonectl index-sql | psql -X -v ON_ERROR_STOP=1 -d zonectl` as the bootstrap administrator. This is safe while zonectl runs and safe to repeat. Without the index, zonectl still works but views across many sites are slow.
+
 The migration adds the Kea subnet ID to row-level security on observations, jobs and claims. Address and device uniqueness still applies across the routing domain. Start the new API and compare the scoped history and work with the pre-upgrade copy. Keep provider writes disabled until inventory and lease state are reconciled. A return to the original schema requires restoring the pre-upgrade database together with its matching binary and configuration. Keep any newer state separately for reconciliation.
 
 Run `./lab/db-test` for migration and refusal cases. On an existing read-only lab running the original schema, `./lab/upgrade` exercises backup, upgrade rehearsal, cutover and history comparison. After an upgrade or on a fresh lab, run `make tenant-test-bin && ./lab/tenants` before any managed device request. The lab-only test uses the Go HTTP handler and a shared pool limited to one database connection. It sends two tenants' identical device requests to separate scopes, checks each export and verifies that a change of subnet, site, view or routing domain cannot reveal earlier work.
@@ -84,7 +86,7 @@ API clients send the same ID in the `Zonectl-Site` header. A token never sees si
 
 When a token serves several sites, the console opens with **All sites**. It lists each site with the age of its saved data, its findings and the changes that are waiting, with the role that has to act. Devices appear 30 days before their retirement date. **Search all sites** looks through the saved data of every site. Use `zonectl overview` and `zonectl find TERM` from the command line. These views never contact a provider, so check the age of the data. A site that cannot be read is named, not left out. A search without a match does not show that an address is free.
 
-Each site handles three requests at a time and queues the rest, so a slow provider at one site does not hold up the others. The database pool grows with the number of sites. To set your own limit, add `pool_max_conns` to `ZONECTL_DB`.
+Each site handles three requests at a time and queues the rest, so a slow provider at one site does not hold up the others. The database pool grows with the number of sites, up to 80% of the connections that PostgreSQL allows. zonectl logs a warning if that is too few to keep all sites independent. With more than 20 sites, raise `max_connections` above its default of 100. To set your own limit, add `pool_max_conns` to `ZONECTL_DB`.
 
 ### Prefixes and reverse zones
 

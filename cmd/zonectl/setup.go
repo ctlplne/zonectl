@@ -21,6 +21,7 @@ const help = `zonectl local DDI console
 Installation
   zonectl schema                  Print SQL for a new, dedicated database
   zonectl upgrade-sql             Print the preview subnet isolation migration
+  zonectl index-sql               Print indexes for a database from an earlier version
   zonectl init PROFILE DIRECTORY  Create a read-only site with private role tokens
   zonectl ready                   Check API and database readiness on loopback
   zonectl serve CONFIG...         Run one or more sites on 127.0.0.1 port 8771
@@ -48,13 +49,16 @@ func setup(args []string) error {
 	case "help", "--help", "-h":
 		_, err := io.WriteString(os.Stdout, help)
 		return err
-	case "schema", "upgrade-sql":
+	case "schema", "upgrade-sql", "index-sql":
 		if len(args) != 1 {
 			return errors.New("SQL commands take no arguments")
 		}
 		sql := store.Schema
 		if args[0] == "upgrade-sql" {
 			sql = store.SubnetUpgrade
+		}
+		if args[0] == "index-sql" {
+			sql = store.IndexUpgrade
 		}
 		_, err := io.WriteString(os.Stdout, sql)
 		return err

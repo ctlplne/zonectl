@@ -13,10 +13,12 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
@@ -36,9 +38,10 @@ const (
 // Estate serves several independent sites on one loopback listener. A token
 // only ever reaches the sites that list its digest.
 type Estate struct {
-	sites []*estateSite
-	reads chan struct{}
-	ready func(context.Context) error
+	sites   []*estateSite
+	reads   chan struct{}
+	compute chan struct{}
+	ready   func(context.Context) error
 }
 type estateSite struct {
 	*Server
@@ -117,7 +120,7 @@ func newEstate(servers []*Server) (*Estate, error) {
 	if len(servers) == 0 || len(servers) > maxSites {
 		return nil, fmt.Errorf("configure 1 to %d sites", maxSites)
 	}
-	e := &Estate{reads: make(chan struct{}, overviewReads)}
+	e := &Estate{reads: make(chan struct{}, overviewReads), compute: make(chan struct{}, runtime.GOMAXPROCS(0))}
 	people := map[string][2]string{}
 	locks := map[string]string{}
 	for _, s := range servers {
@@ -147,6 +150,7 @@ func newEstate(servers []*Server) (*Estate, error) {
 			}
 			locks[g.Socket] = g.Lock
 		}
+		s.cache = new(siteCache)
 		e.sites = append(e.sites, &estateSite{Server: s, id: siteID(a), slots: make(chan struct{}, siteSlots)})
 	}
 	return e, nil
@@ -281,6 +285,21 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 	site.Server.ServeHTTP(w, r)
 }
 
+// databaseLimit leaves a fifth of the server's connections to backups,
+// administrators and other programs.
+func databaseLimit(ctx context.Context, conf *pgxpool.Config) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := pgx.ConnectConfig(ctx, conf.ConnConfig)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(ctx)
+	var n int
+	err = conn.QueryRow(ctx, "SELECT current_setting('max_connections')::int").Scan(&n)
+	return n * 4 / 5, err
+}
+
 func serve(paths []string) error {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	var servers []*Server
@@ -308,7 +327,15 @@ func serve(paths []string) error {
 		hooks += len(s.Webhooks)
 	}
 	if !strings.Contains(os.Getenv("ZONECTL_DB"), "pool_max_conns") {
-		conf.MaxConns = max(conf.MaxConns, int32(siteSlots*len(servers)+overviewReads+hooks+1))
+		want := siteSlots*len(servers) + overviewReads + hooks + 1
+		allowed, err := databaseLimit(ctx, conf)
+		if err != nil {
+			return errors.New("check database availability, runtime identity and isolation policies")
+		}
+		conf.MaxConns = int32(max(4, min(want, allowed)))
+		if allowed < want {
+			slog.Warn("the database allows fewer connections than these sites can use, so a stalled site can delay others", "wanted", want, "using", conf.MaxConns)
+		}
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, conf)
 	if err != nil {

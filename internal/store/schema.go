@@ -10,5 +10,10 @@ var initial string
 //go:embed subnet.sql
 var SubnetUpgrade string
 
+// IndexUpgrade adds indexes to a database created by an earlier version.
+//
+//go:embed index.sql
+var IndexUpgrade string
+
 // Schema is the administrator's complete installation for a new database.
-var Schema = initial + "\n" + SubnetUpgrade
+var Schema = initial + "\n" + SubnetUpgrade + "\n" + IndexUpgrade

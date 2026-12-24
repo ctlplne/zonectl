@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"zonectl/internal/store"
 )
 
 // monitorRole reads metrics and nothing else.
@@ -83,8 +85,8 @@ func (e *Estate) metrics(w http.ResponseWriter, r *http.Request, allowed []*esta
 		entries[x.ID] = x
 	}
 	var all []sample
-	for _, s := range across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite) siteSummary {
-		return s.summary(ctx, entries[s.id], now)
+	for _, s := range across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite, h *store.Head) siteSummary {
+		return s.summary(ctx, entries[s.id], now, h)
 	}) {
 		all = append(all, s.samples()...)
 	}

@@ -60,7 +60,17 @@ func postgres(t *testing.T) *pgxpool.Pool {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
-	pool, err := pgxpool.New(context.Background(), "host="+dir+" user=zonectl_runtime dbname=postgres sslmode=disable")
+	conf, err := pgxpool.ParseConfig("host=" + dir + " user=zonectl_runtime dbname=postgres sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same limit that serve uses on a default PostgreSQL.
+	limit, err := databaseLimit(context.Background(), conf)
+	if err != nil || limit != 80 {
+		t.Fatal(limit, err)
+	}
+	conf.MaxConns = int32(limit)
+	pool, err := pgxpool.NewWithConfig(context.Background(), conf)
 	if err != nil {
 		t.Fatal(err)
 	}

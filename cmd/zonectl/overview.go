@@ -2,14 +2,12 @@ package main
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"zonectl/internal/ddi"
 	"zonectl/internal/store"
 )
@@ -17,8 +15,9 @@ import (
 // Cross-site reads use saved data only and never contact a provider. They run
 // outside the per-site slots, so they still answer while a site is stalled.
 const (
-	overviewReads   = 4
+	overviewReads   = 16
 	overviewTimeout = 5 * time.Second
+	overviewBudget  = 20 * time.Second
 	maxSiteEntries  = 200
 )
 
@@ -55,64 +54,68 @@ func entry(s *estateSite, u User) siteEntry {
 
 const unreadable = "This site could not be read. Its data is missing here."
 
-func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time) siteSummary {
-	out := siteSummary{siteEntry: e, Changes: map[string]int{}, Attention: []ddi.Attention{}}
-	err := s.DB.Do(ctx, false, func(t *store.Tx) error {
-		var snap ddi.Snapshot
-		if err := t.Latest("refresh", &snap); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *store.Head) siteSummary {
+	last, work, ok := s.current(head)
+	frozenBy := ""
+	if ok {
+		if f := ddi.Active(head.Freezes, now); f != nil {
+			frozenBy = frozen(f)
+		}
+	} else if err := s.DB.Do(ctx, false, func(t *store.Tx) error {
+		var err error
+		if last, err = s.lastSaved(t); err != nil {
 			return err
 		}
-		jobs, err := t.List()
-		if err != nil {
+		if work, err = s.work(t); err != nil {
 			return err
 		}
-		for _, j := range jobs {
-			out.Changes[j.State]++
-			if a, ok := j.Plan.Next(j.State, now); ok {
-				out.Attention = append(out.Attention, a)
-			}
-		}
-		ddi.SortAttention(out.Attention)
-		if out.Frozen, err = blocked(t, now); err != nil {
-			return err
-		}
-		if len(snap.Sources) == 0 {
-			out.Next = "Save an address plan for this site."
-			return nil
-		}
-		saved := snap.Sources[0].Observed
-		out.Saved = &saved
-		out.Current = snap.Complete(now)
-		out.Devices = len(snap.Plan)
-		out.complete = snap.Complete(saved)
-		out.pool, out.leased = snap.Network.PoolUse(saved)
-		if snap.IPAM != nil {
-			out.Held = len(snap.IPAM.Occupied)
-		}
-		// Judge findings at the time of the observation. Age is shown separately.
-		out.Findings = len(snap.Findings(saved))
-		switch {
-		case !snap.Complete(saved):
-			out.Next = "The last read was incomplete. Check the sources and save again."
-		case len(out.Attention) > 0:
-			out.Next = "Work through the waiting changes."
-		case out.Findings > 0:
-			out.Next = "Review the findings."
-		default:
-			out.Next = "Nothing is waiting."
-		}
-		return nil
-	})
-	if err != nil {
+		frozenBy, err = blocked(t, now)
+		return err
+	}); err != nil {
 		return siteSummary{siteEntry: e, Problem: unreadable, Changes: map[string]int{}, Attention: []ddi.Attention{}, Next: "Check the database, then reload."}
+	}
+	out := siteSummary{siteEntry: e, Changes: work.states, Attention: []ddi.Attention{}, Frozen: frozenBy}
+	for _, j := range work.jobs {
+		if a, ok := j.Plan.Next(j.State, now); ok {
+			out.Attention = append(out.Attention, a)
+		}
+	}
+	ddi.SortAttention(out.Attention)
+	if last == nil || len(last.snap.Sources) == 0 {
+		out.Next = "Save an address plan for this site."
+		return out
+	}
+	snap := last.snap
+	saved := snap.Sources[0].Observed
+	out.Saved = &saved
+	out.Current = snap.Complete(now)
+	out.Devices = len(snap.Plan)
+	out.complete, out.Findings, out.pool, out.leased = last.complete, last.findings, last.pool, last.leased
+	if snap.IPAM != nil {
+		out.Held = len(snap.IPAM.Occupied)
+	}
+	switch {
+	case !last.complete:
+		out.Next = "The last read was incomplete. Check the sources and save again."
+	case len(out.Attention) > 0:
+		out.Next = "Work through the waiting changes."
+	case out.Findings > 0:
+		out.Next = "Review the findings."
+	default:
+		out.Next = "Nothing is waiting."
 	}
 	return out
 }
 
-func (s *Server) matches(ctx context.Context, e siteEntry, q string) siteMatches {
-	found, err := s.search(ctx, q)
-	if err != nil {
-		return siteMatches{siteEntry: e, Problem: unreadable, Entries: []inventoryEntry{}}
+func (s *Server) matches(ctx context.Context, e siteEntry, q string, head *store.Head) siteMatches {
+	var found inventoryResults
+	if last, work, ok := s.current(head); ok {
+		found = s.searchIn(last, work, q)
+	} else {
+		var err error
+		if found, err = s.search(ctx, q); err != nil {
+			return siteMatches{siteEntry: e, Problem: unreadable, Entries: []inventoryEntry{}}
+		}
 	}
 	out := siteMatches{siteEntry: e, Current: found.Current, Matches: found.Matches, Entries: found.Entries}
 	if len(out.Entries) > maxSiteEntries {
@@ -122,16 +125,44 @@ func (s *Server) matches(ctx context.Context, e siteEntry, q string) siteMatches
 }
 
 // across runs one read for each authorized site and keeps their order.
-func across[T any](ctx context.Context, e *Estate, sites []*estateSite, read func(context.Context, *estateSite) T) []T {
+func across[T any](ctx context.Context, e *Estate, sites []*estateSite, read func(context.Context, *estateSite, *store.Head) T) []T {
 	out := make([]T, len(sites))
 	var wait sync.WaitGroup
+	// One budget covers waiting and reading. A site that gets no turn in time is
+	// reported as unreadable, because its read starts with an expired context.
+	ctx, cancel := context.WithTimeout(ctx, overviewBudget)
+	defer cancel()
+	// Ask once which sites changed. If that fails, each site is read on its own.
+	dbs := make([]store.DB, len(sites))
 	for i, s := range sites {
+		dbs[i] = s.DB
+	}
+	short, stop := context.WithTimeout(ctx, overviewTimeout)
+	heads, err := store.Heads(short, dbs)
+	stop()
+	for i, s := range sites {
+		var head *store.Head
+		if err == nil {
+			head = &heads[i]
+		}
+		if _, _, ok := s.current(head); ok {
+			// Only this computer's time is needed. Share it with other requests.
+			wait.Go(func() {
+				e.compute <- struct{}{}
+				defer func() { <-e.compute }()
+				out[i] = read(ctx, s, head)
+			})
+			continue
+		}
 		wait.Go(func() {
-			e.reads <- struct{}{}
-			defer func() { <-e.reads }()
-			ctx, cancel := context.WithTimeout(ctx, overviewTimeout)
+			select {
+			case e.reads <- struct{}{}:
+				defer func() { <-e.reads }()
+			case <-ctx.Done():
+			}
+			one, cancel := context.WithTimeout(ctx, overviewTimeout)
 			defer cancel()
-			out[i] = read(ctx, s)
+			out[i] = read(one, s, nil)
 		})
 	}
 	wait.Wait()
@@ -145,8 +176,8 @@ func (e *Estate) crossSite(w http.ResponseWriter, r *http.Request, allowed []*es
 	}
 	if r.URL.Path == "/v1/overview" {
 		now := time.Now()
-		send(w, 200, across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite) siteSummary {
-			return s.summary(ctx, entries[s.id], now)
+		send(w, 200, across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite, h *store.Head) siteSummary {
+			return s.summary(ctx, entries[s.id], now, h)
 		}))
 		return
 	}
@@ -156,7 +187,7 @@ func (e *Estate) crossSite(w http.ResponseWriter, r *http.Request, allowed []*es
 		send(w, 400, "Supply one inventory search term of 1 to 256 bytes.")
 		return
 	}
-	send(w, 200, across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite) siteMatches {
-		return s.matches(ctx, entries[s.id], q)
+	send(w, 200, across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite, h *store.Head) siteMatches {
+		return s.matches(ctx, entries[s.id], q, h)
 	}))
 }
