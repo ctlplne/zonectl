@@ -38,6 +38,7 @@ async function main(){
   const panel=page.locator('#proposals > details[open]')
   assert.match(await panel.locator(':scope > summary').innerText(),/printer-08/)
   await panel.getByText('View change history and observations').click()
+  await panel.getByText('Raw history').click()
   await panel.locator('pre').filter({hasText:'Renewed'}).waitFor()
   assert.equal(await search('192.0.2.5'),'')
   assert.match(await page.locator('#lookup-status').innerText(),/No match/)

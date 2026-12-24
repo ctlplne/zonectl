@@ -119,7 +119,7 @@ INNER
 export ZONECTL_TOKEN_FILE=/run/zc/netops
 if zonectl apply /run/approve >/dev/null 2>&1; then exit 1; fi
 zonectl changes | jq -e '.[0].State=="approved"' >/dev/null
-test ! -s /run/read-trace || ! grep -q 'config-set\|accepted' /run/read-trace
+if grep -q 'config-set\|accepted' /run/read-trace; then echo 'a write was sent during the outage'; exit 1; fi
 echo 'PASS BIND outage before the first write dispatched nothing'
 INNER
  named

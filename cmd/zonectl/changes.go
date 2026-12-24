@@ -17,6 +17,9 @@ type proposal struct {
 	Request ddi.Request
 }
 
+// errNoPlan tells a requester who can help.
+var errNoPlan = errors.New("this site has no saved address plan yet. Ask a network operator to compare the plan and select Save observations")
+
 var validID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,80}$`)
 
 // planInputs rebuilds the inputs for an allocation. Set live before a change
@@ -24,7 +27,7 @@ var validID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,80}$`)
 func (s *Server) planInputs(ctx context.Context, t *store.Tx, except string, live bool) (ddi.Snapshot, []ddi.Assignment, error) {
 	var prior ddi.Snapshot
 	if err := t.Latest("refresh", &prior); err != nil {
-		return ddi.Snapshot{}, nil, errors.New("import a plan before requesting an address")
+		return ddi.Snapshot{}, nil, errNoPlan
 	}
 	existing, err := t.Claims(except)
 	if err != nil {

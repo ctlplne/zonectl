@@ -61,6 +61,8 @@ def station(site, browser, action):
         call('./lab/poweroff')
         print('Client powered off without a lease release.')
         return
+    if action in ('plotter', 'printer', 'reuse') and subprocess.run(['docker', 'exec', 'zonectl-ddi-device', 'sh', '-c', 'grep -qsx dhclient /proc/[0-9]*/comm'], stdout=subprocess.DEVNULL).returncode == 0:
+        raise ValueError('Another device is still connected. Use station off first. Its lease stays until it expires.')
     if action == 'plotter':
         call('./lab/client', 'discrepancy', 'serving')
         return

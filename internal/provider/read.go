@@ -522,5 +522,15 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 	if c.Secondary != "" {
 		s.Replication = c.replica(ctx, s.Answers)
 	}
+	// Ask for the reverse name of an address that a planned device really uses.
+	now := time.Now().Unix()
+	for _, a := range plan {
+		for _, l := range s.Network.Leases {
+			if l.Device == a.Device && l.Address != a.Address && l.State == 0 && l.End > now {
+				rev, _ := dns.ReverseAddr(l.Address)
+				s.InUse = append(s.InUse, c.Lookup(ctx, true, rev, dns.TypePTR), c.Lookup(ctx, false, rev, dns.TypePTR))
+			}
+		}
+	}
 	return s
 }

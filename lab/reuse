@@ -2,6 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 ./lab/run verify
+# A second device must be refused while the first one runs.
+if ./lab/client reuse serving >/dev/null 2>&1; then echo 'two devices were connected at once'; exit 1; fi
 ./lab/poweroff
 docker exec -i zonectl-ddi-service sh -es <<'INNER'
 export ZONECTL_TOKEN_FILE=/run/zc/netops

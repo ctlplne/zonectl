@@ -190,6 +190,12 @@ function openButtons(table:string,rows:SiteEntry[]){
 }
 async function drawEstate(){
  const list=await api('overview') as Summary[]
+ // One site needs no list to choose from, but its open work matters as much.
+ const one=list.length<2
+ el('estate-title').textContent=one?'Overview':'All sites'
+ el('estate-about').textContent=one?'Open work at this site, from saved data.':'Saved data from every site you can use. Nothing here contacts a DNS or DHCP server.'
+ el('find-form').hidden=one
+ el('estate-work').replaceChildren()
  const age=(s:Summary)=>s.Problem||(s.Saved?s.Saved+(s.Current?'\nCurrent':'\nExpired'):'Never saved')
  table('estate-sites',['Site','Your role','Last saved','Devices','Findings','Next step','Open'],
   list.map(s=>[s.Site+'\n'+s.Prefix+' '+s.View,s.Role,age(s),s.Problem?'Unknown':s.Devices+(s.Held?' and '+s.Held+' held':''),s.Problem?'Unknown':String(s.Findings),(s.Frozen?s.Frozen+'\n':'')+s.Next,'']))
@@ -197,7 +203,7 @@ async function drawEstate(){
  const work=list.flatMap(s=>s.Attention.map(a=>({s,a})))
  const missing=list.filter(s=>s.Problem).length
  const names=work.filter(x=>x.a.State==='domain').length,waiting=work.length-names
- el('estate-status').textContent=(names?names+' domain problems are open. ':'')+(waiting?waiting+' changes are waiting.':missing?'No waiting changes were found at the sites that could be read.':'No changes are waiting.')+(missing?' '+missing+' of '+list.length+' sites could not be read.':'')
+ el('estate-status').textContent=(names?names+(names===1?' domain problem is open. ':' domain problems are open. '):'')+(waiting?waiting+(waiting===1?' change is waiting.':' changes are waiting.'):missing?'No waiting changes were found at the sites that could be read.':'No changes are waiting.')+(missing?' '+missing+' of '+list.length+' sites could not be read.':'')
  if(work.length){
   table('estate-work',['Site','Device','Waiting for','Action','Open'],work.map(({s,a})=>[s.Site,a.Name+'\n'+a.Address,a.Role+(a.Role===s.Role?' (you)':''),a.Action+(a.Due?'\nRetire on '+a.Due:''),'']))
   openButtons('estate-work',work.map(x=>x.s))
@@ -242,10 +248,8 @@ async function loadSites(){
    choice.append(option)
   }
   el('site-choice').hidden=list.length<2
-  if(list.length>1){
-   site=list[0].ID
-   await drawEstate()
-  }
+  if(list.length>1)site=list[0].ID
+  await drawEstate()
   await loadInventoryReport()
  }catch(e){message(String(e))}
 }
@@ -367,6 +371,28 @@ el('observer').onsubmit=async e=>{
  }catch(err){message(String(err))}
 }
 setInterval(render,5000)
+type HistoryEvent={Kind:string,Actor:string,Occurred:string,Body:Record<string,any>}
+const kinds:Record<string,string>={proposed:'Requested',approved:'Approved',reserving:'Started the reservation',persisting:'Reservation confirmed, saving it permanently',readback:'Read both services again',dispatch:'Sent to the service',accepted:'The service accepted it',
+ uncertain:'The service gave no clear answer',conflict:'Stopped by a difference','publishing-A':'Started the forward record','publishing-PTR':'Started the reverse record','awaiting-observation':'Published, waiting for a client check',verified:'Verified with a real client',observation:'Client report checked',
+ 'retire-proposed':'Retirement requested','retire-approved':'Retirement approved','withdrawing-A':'Started removing the forward record','withdrawing-PTR':'Started removing the reverse record',unreserving:'Started removing the reservation','persisting-retirement':'Reservation removed, saving that permanently',
+ removed:'Removed from both services','on-hold':'Address on hold',hold:'Checked for safe release',retired:'Released',cancelled:'Cancelled',cancellation:'Reason for the cancellation',scheduled:'Scheduled',unscheduled:'Schedule cancelled','schedule-run':'Schedule started an attempt','schedule-result':'Schedule result'}
+const actions:Record<string,string>={'config-set':'reservation','config-write':'permanent reservation',A:'forward record',PTR:'reverse record','remove-A':'removal of the forward record','remove-PTR':'removal of the reverse record','remove-reservation':'removal of the reservation','persist-removal':'permanent removal'}
+function drawHistory(place:HTMLElement,events:HistoryEvent[]){
+ const t=document.createElement('table')
+ const head=t.createTHead().insertRow()
+ for(const v of ['Time','Who','What','Details']){const th=document.createElement('th');th.scope='col';th.textContent=v;head.append(th)}
+ const body=t.createTBody()
+ for(const e of events){
+  const b=e.Body??{},r=body.insertRow()
+  const detail=[b.Action?actions[b.Action]??b.Action:'',b.Reason??'',b.Result??'',...(Array.isArray(b.Reasons)?b.Reasons:[]),...(Array.isArray(b.Notes)?b.Notes:[])].filter(Boolean).join('. ')
+  for(const v of [e.Occurred,e.Actor,kinds[e.Kind]??e.Kind,detail])r.insertCell().textContent=v
+ }
+ const raw=document.createElement('details'),title=document.createElement('summary'),pre=document.createElement('pre')
+ title.textContent='Raw history'
+ pre.textContent=JSON.stringify(events,null,2)
+ raw.append(title,pre)
+ place.replaceChildren(t,raw)
+}
 type Work = {
  State:string, Revision:string,
  Plan:{ID:string,Requester:string,Reason:string,RetireOn:string,Claim:Assignment,
@@ -597,14 +623,14 @@ async function changes(){
   dest.append(panel)
   table(steps.id,['Service','Target','Before','After','Recovery'],p.Steps.map(s=>[s.Provider,s.Target,s.Before,s.After,s.Recovery]))
   const evidence=document.createElement('details')
-  const log=document.createElement('pre')
+  const log=document.createElement('div')
   const title=document.createElement('summary')
   title.textContent='View change history and observations'
   evidence.append(title,log)
   panel.append(evidence)
   evidence.ontoggle=async()=>{
    if(evidence.open){
-    try{log.textContent=JSON.stringify(await api('evidence?id='+p.ID),null,2)}
+    try{drawHistory(log,await api('evidence?id='+p.ID) as HistoryEvent[])}
     catch(err){log.textContent=String(err)}
    }
   }
@@ -637,9 +663,10 @@ async function changes(){
    const stamp=(epoch:number)=>epoch?new Date(epoch*1000).toISOString():'No active lease observed'
    if(hold)summary.textContent='Lease expiry '+stamp(hold.LeaseUntil)+' · Cache deadline '+stamp(hold.CacheUntil)+' · Earliest release '+stamp(hold.HoldUntil)
    panel.append(summary)
-   if(hold?.Reasons?.length){
+   const lines=[...(hold?.Reasons??[]),...(hold?.Notes??[])]
+   if(lines.length){
     const list=document.createElement('ul')
-    for(const reason of hold.Reasons){
+    for(const reason of lines){
      const item=document.createElement('li')
      item.textContent=reason
      list.append(item)
@@ -729,6 +756,7 @@ async function changes(){
   }
  }
  refocus()
+ if(!el('estate').hidden)await drawEstate()
 }
 
 type InventoryEntry=Assignment & {Kind:string,Detail:string,Matched:boolean,ChangeID?:string}

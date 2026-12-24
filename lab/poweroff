@@ -4,10 +4,9 @@ cd "$(dirname "$0")/.."
 ./lab/run verify
 # Simulate device power-off. Do not release its lease to accelerate the test.
 docker exec zonectl-ddi-device sh -ec '
- pid=$(cat /run/client.pid)
- if test -f "/proc/$pid/comm";then
-  test "$(cat "/proc/$pid/comm")" = dhclient
-  kill -KILL "$pid"
- fi
+ # This guest runs one simulated device. Stop every DHCP client in it.
+ for f in $(grep -lsx dhclient /proc/[0-9]*/comm); do pid=${f#/proc/}; kill -KILL "${pid%/comm}" || true; done
+ sleep 1
+ if grep -qsx dhclient /proc/[0-9]*/comm; then echo "the device did not stop" >&2; exit 1; fi
  ip -4 addr flush dev ddi0
 '

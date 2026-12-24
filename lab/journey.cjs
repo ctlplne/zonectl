@@ -54,6 +54,8 @@ async function run(){
    await msg(/Verified the client/)
    const panel=await expand(num,'verified')
    await panel.getByText('View change history and observations').click()
+   await panel.getByRole('cell',{name:'Verified with a real client'}).waitFor()
+   await panel.getByText('Raw history').click()
    await panel.locator('pre').filter({hasText:'Renewed'}).waitFor()
    const events=JSON.parse(await panel.locator('pre').textContent())
    assert.ok(events.some(e=>e.Kind==='observation'&&e.Body.Client.Renewed>e.Body.Client.Bound))

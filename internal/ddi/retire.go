@@ -24,6 +24,8 @@ type Hold struct {
 	Reasons                           []string
 	ID                                string
 	CacheUntil, LeaseUntil, HoldUntil int64
+	// Notes do not delay the release.
+	Notes []string `json:",omitempty"`
 }
 
 var ErrDrift = errors.New("ownership or provider state changed, reconcile before retirement")
@@ -181,7 +183,7 @@ func sameValues(a, b []string) bool {
 }
 
 func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
-	h.Reasons = []string{}
+	h.Reasons, h.Notes = []string{}, nil
 	block := func(msg string) {
 		if !slices.Contains(h.Reasons, msg) {
 			h.Reasons = append(h.Reasons, msg)
@@ -205,6 +207,9 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 		block("Repeat both lookups at the authority and resolver for this view.")
 	}
 	for _, l := range s.Network.Leases {
+		if l.Device == p.Claim.Device && l.State == 0 && l.End > now.Unix() {
+			h.Notes = append(h.Notes, "The old device was still connected, at "+l.Address+", when this was checked. Turn it off, or request it again if it stays.")
+		}
 		if l.Address != p.Claim.Address {
 			continue
 		}

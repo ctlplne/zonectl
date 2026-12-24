@@ -28,7 +28,7 @@ stop(){
 }
 client(){
  docker exec "$leaf" sh -ec '
-  test ! -f /run/station.pid || ! kill -0 "$(cat /run/station.pid)" 2>/dev/null
+  if [ -f /run/station.pid ] && kill -0 "$(cat /run/station.pid)" 2>/dev/null; then echo 'a station is still running' >&2; exit 1; fi
   ip -4 address flush dev lan0
   ip link set lan0 down
   ip link set lan0 address "$1"

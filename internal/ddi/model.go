@@ -94,6 +94,9 @@ type Snapshot struct {
 	Records     []Record
 	Network     DHCP
 	Answers     []Answer
+	// InUse holds reverse names of addresses that planned devices use instead of
+	// their own. They inform people. No approval or release depends on them.
+	InUse []Answer `json:",omitempty"`
 }
 type Finding struct{ Address, Name, Source, Problem, Action string }
 
@@ -205,6 +208,22 @@ func (s Source) Fresh(now time.Time) bool {
 	return s.Problem == "" && !now.Before(s.Observed) && now.Before(s.Expires)
 }
 
+// reverseOf reports the reverse name of the address a device uses instead of
+// its planned one.
+func (s Snapshot) reverseOf(a Assignment, address string, now time.Time, add func(Assignment, string, string, string)) {
+	name, _ := dns.ReverseAddr(address)
+	for _, ans := range s.InUse {
+		if ans.Name != name || ans.Type != "PTR" || !ans.Source.Fresh(now) {
+			continue
+		}
+		got := strings.Join(ans.Values, ", ")
+		if got == "" {
+			got = "no name (" + ans.Status + ")"
+		}
+		add(a, ans.Server, "The reverse name of "+address+", which the device uses, is "+got, "Decide whether the plan or the device is right, then correct the other.")
+	}
+}
+
 // Read returns when the last source of this snapshot answered. Sources answer
 // one after another, so a saved snapshot must be judged at this time. At any
 // earlier time some of its sources would seem to come from the future. If the
@@ -219,7 +238,7 @@ func (s Snapshot) Read() time.Time {
 	for _, src := range s.Sources {
 		see(src)
 	}
-	for _, a := range s.Answers {
+	for _, a := range append(slices.Clone(s.Answers), s.InUse...) {
 		see(a.Source)
 	}
 	if s.IPAM != nil {
@@ -321,6 +340,9 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 				}
 				if l.Address != a.Address || l.Device != a.Device || l.State != 0 {
 					add(a, "Kea", "Lease conflict at "+l.Address, "Confirm the client and wait for lease authority.")
+					if l.Device == a.Device {
+						s.reverseOf(a, l.Address, now, add)
+					}
 				}
 			}
 		}

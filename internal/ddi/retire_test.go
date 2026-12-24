@@ -1,6 +1,7 @@
 package ddi
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -94,5 +95,36 @@ func TestHoldFailsClosed(t *testing.T) {
 	s.Network.Leases = []Lease{{Address: p.Claim.Address, End: 1050, State: 1}}
 	if h, ready = p.UpdateHold(h, s, time.Unix(1036, 0)); ready || h.HoldUntil != 1055 {
 		t.Fatal("late decline did not extend hold")
+	}
+}
+
+func TestOldDeviceIsReportedWithoutBlocking(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	scope := Scope{Site: "bench", View: "internal", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa."}
+	a := Assignment{Address: "192.0.2.50", Name: "printer-07.lab.test.", Device: "02:00:00:00:00:07"}
+	src := func(system string) Source {
+		return Source{System: system, Location: "bench/internal", Observed: now, Expires: now.Add(time.Minute)}
+	}
+	reverse := "50.2.0.192.in-addr.arpa."
+	s := Snapshot{Scope: scope, Plan: []Assignment{a}, Sources: []Source{src("PowerDNS lab.test."), src("PowerDNS 2.0.192.in-addr.arpa."), src("Kea subnet"), src("Kea leases")},
+		Network: DHCP{Prefix: scope.Prefix, Leases: []Lease{{Address: "192.0.2.100", Device: a.Device, End: now.Unix() + 20}}},
+		// The device's new address has a name. That is no reason to hold .50.
+		InUse: []Answer{{Server: "resolver 192.0.2.10:53", Name: "100.2.0.192.in-addr.arpa.", Type: "PTR", Values: []string{"pool-100.lab.test."}, Status: "NOERROR", Source: src("resolver")}}}
+	for _, server := range []string{"authority", "resolver"} {
+		for _, q := range [][2]string{{a.Name, "A"}, {reverse, "PTR"}} {
+			s.Answers = append(s.Answers, Answer{Server: server, Name: q[0], Type: q[1], Status: "NXDOMAIN", Source: src(server)})
+		}
+	}
+	p := Plan{ID: "printer-07-001", Scope: scope, Claim: a, Retirement: &Retirement{HoldSeconds: 5, Reverse: Removal{Before: Record{Name: reverse}}}}
+	h, free := p.UpdateHold(Hold{ID: p.ID, CacheUntil: now.Unix() - 60}, s, now)
+	if !free || len(h.Reasons) != 0 || len(h.Notes) != 1 || !strings.Contains(h.Notes[0], "192.0.2.100") {
+		t.Fatal(free, h)
+	}
+	found := false
+	for _, f := range s.Findings(now) {
+		found = found || strings.Contains(f.Problem, "reverse name of 192.0.2.100, which the device uses, is pool-100.lab.test.")
+	}
+	if !found {
+		t.Fatal("the reverse name of the address in use is missing", s.Findings(now))
 	}
 }

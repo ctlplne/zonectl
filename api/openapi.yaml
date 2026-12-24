@@ -1247,6 +1247,7 @@ components:
         Records: {type: [array, 'null'], items: {$ref: '#/components/schemas/RRSet'}}
         Network: {$ref: '#/components/schemas/Kea'}
         Answers: {type: [array, 'null'], items: {$ref: '#/components/schemas/Answer'}}
+        InUse: {type: array, items: {$ref: '#/components/schemas/Answer'}, description: Reverse names of addresses that planned devices use instead of their own}
         Peer:
           type: object
           required: [Source, Network]
@@ -1343,6 +1344,7 @@ components:
             CacheUntil: {type: integer}
             HoldUntil: {type: integer}
             Reasons: {type: [array, 'null'], items: {type: string}}
+            Notes: {type: array, items: {type: string}, description: Facts that do not delay the release}
   responses:
     Move:
       description: Both providers as they are now, and the current move

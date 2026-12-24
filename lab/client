@@ -13,7 +13,7 @@ case "${1:-}" in
 esac
 docker cp lab/lease-hook "$client:/run/lease-hook"
 docker exec "$client" sh -ec '
- test ! -f /run/dhcp.pid || ! kill -0 "$(cat /run/dhcp.pid)" 2>/dev/null
+ if grep -qsx dhclient /proc/[0-9]*/comm; then echo "A device is still connected. Turn it off first (station off, or ./lab/poweroff)." >&2; exit 1; fi
  ip -4 addr flush dev ddi0
  ip link set ddi0 down
  ip link set ddi0 address "$1"

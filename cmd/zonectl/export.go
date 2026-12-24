@@ -52,6 +52,17 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 				"Provider credentials, signing material, server defaults, hook settings and transfer policy are not portable.",
 				"The DHCP profile includes IPv4 subnet, pools, MAC reservations, timers and local domain and resolver options only.",
 			}}
+		// Say what is unfinished, so nobody has to find it in the history.
+		for _, j := range jobs {
+			switch j.State {
+			case "verified", "retired", "cancelled":
+			default:
+				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("Change %s for %s is %s. It is not verified as finished.", j.Plan.ID, j.Plan.Claim.Name, j.State))
+			}
+		}
+		if n := len(snap.Findings(snap.Read())); n > 0 {
+			bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%d findings were open when this was exported. Compare the plan with the providers to list them.", n))
+		}
 		if snap.DNS == ddi.BIND9 {
 			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from one BIND 9 view by signed transfer. named.conf, other views, ACLs, TSIG keys, DNSSEC and zone options are not exported. Reconstruction produces PowerDNS zones only.")
 		}
