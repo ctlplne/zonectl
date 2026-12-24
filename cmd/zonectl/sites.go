@@ -80,7 +80,7 @@ func loadServer(path string) (*Server, error) {
 	seen := map[string]bool{}
 	for _, u := range s.Users {
 		switch u.Role {
-		case "operator", "approver", "observer", "requester", monitorRole:
+		case "operator", "approver", "observer", "requester", monitorRole, validatorRole:
 		default:
 			return nil, errors.New("invalid role")
 		}
@@ -90,6 +90,14 @@ func loadServer(path string) (*Server, error) {
 		}
 		seen["id:"+u.ID] = true
 		seen[u.Digest] = true
+	}
+	for _, g := range s.Challenges {
+		if err = g.Validate(s.Provider.Scope); err != nil {
+			return nil, err
+		}
+		if s.Execution == (provider.Grant{}) || !slices.ContainsFunc(s.Users, func(u User) bool { return u.ID == g.User && u.Role == validatorRole }) {
+			return nil, errors.New("a challenge grant needs an update grant and a user with the validator role")
+		}
 	}
 	hooks := map[string]bool{}
 	for _, h := range s.Webhooks {
@@ -218,14 +226,17 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 		e.metrics(w, r, allowed, list)
 		return
 	}
-	// A monitor token gives no other site data, not even on another site.
+	// A monitor token gives no other site data, not even on another site. A
+	// validator token has no cross-site views.
+	cross := r.URL.Path == "/v1/overview" || r.URL.Path == "/v1/find"
+	hidden := func(role string) bool { return role == monitorRole || role == validatorRole && cross }
 	allowed = slices.DeleteFunc(allowed, func(s *estateSite) bool {
 		u, _ := s.user(r)
-		return u.Role == monitorRole
+		return hidden(u.Role)
 	})
-	list = slices.DeleteFunc(list, func(x siteEntry) bool { return x.Role == monitorRole })
+	list = slices.DeleteFunc(list, func(x siteEntry) bool { return hidden(x.Role) })
 	if len(allowed) == 0 {
-		send(w, 403, "This token can only read metrics.")
+		send(w, 403, "This token cannot read that.")
 		return
 	}
 	switch r.Method + " " + r.URL.Path {

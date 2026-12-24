@@ -52,7 +52,7 @@ view "guest" {
 view "internal" {
  match-clients { !key guest-view; any; };
  allow-transfer { key internal-view; };
- zone "lab.test" { type primary; file "forward.zone"; update-policy { grant internal-update zonesub A; grant zone-owner zonesub ANY; }; };
+ zone "lab.test" { type primary; file "forward.zone"; update-policy { grant internal-update zonesub A TXT; grant zone-owner zonesub ANY; }; };
  zone "2.0.192.in-addr.arpa" { type primary; file "reverse.zone"; update-policy { grant internal-update zonesub PTR; grant zone-owner zonesub ANY; }; };
 };
 END

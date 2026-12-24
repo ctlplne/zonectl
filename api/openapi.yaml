@@ -209,6 +209,57 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Inventory'}
         default: {$ref: '#/components/responses/Error'}
+  /challenges:
+    get:
+      operationId: challenges
+      summary: List certificate validation values. A validator sees only its own.
+      responses:
+        '200':
+          description: Rebuilt from the event history
+          content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Challenge'}}}}
+        default: {$ref: '#/components/responses/Error'}
+  /challenge:
+    post:
+      operationId: challenge
+      summary: Publish one ACME dns-01 value under a standing grant
+      description: Adds the value at _acme-challenge under the host and keeps every other value. Succeeds only when the authority serves it. Repeat the same request after an uncertain result.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID, Host, Value]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+                Host: {type: string, description: Host name from the grant}
+                Value: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+      responses:
+        '200':
+          description: The authority serves the value
+          content: {application/json: {schema: {$ref: '#/components/schemas/Challenge'}}}
+        default: {$ref: '#/components/responses/Error'}
+  /unchallenge:
+    post:
+      operationId: unchallenge
+      summary: Remove one validation value and keep all others
+      description: For the identity that published it or an operator. Works after the grant ended and during a freeze.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+      responses:
+        '200':
+          description: The authority no longer serves the value
+          content: {application/json: {schema: {$ref: '#/components/schemas/Challenge'}}}
+        default: {$ref: '#/components/responses/Error'}
   /cancel:
     post:
       operationId: cancel
@@ -841,6 +892,16 @@ components:
               Start: {type: integer, description: Client last transaction time in epoch seconds}
               End: {type: integer, description: Lease or probation expiry in epoch seconds}
               State: {type: integer, description: 'Kea state. 0 active, 1 declined, 2 expired and reclaimed.'}
+    Challenge:
+      type: object
+      required: [ID, Name, Value, By, State, Updated]
+      properties:
+        ID: {$ref: '#/components/schemas/ID'}
+        Name: {type: string}
+        Value: {type: string}
+        By: {type: string}
+        State: {type: string, enum: [pending, published, removing, removed]}
+        Updated: {type: string, format: date-time}
     Freeze:
       type: object
       required: [ID, Reason, By, From, Until]

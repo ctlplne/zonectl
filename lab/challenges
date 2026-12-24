@@ -1,0 +1,55 @@
+#!/bin/sh
+# Certificate validation values. Run after ./lab/run managed, or after
+# ./lab/bind-managed start, then finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+docker cp lab/. "$server:/lab/"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+refused(){ want=$1; shift; if "$@" >/run/x 2>&1; then echo "accepted: $*"; exit 1; fi; grep -q "$want" /run/x || { cat /run/x; exit 1; }; }
+python3 - <<'PY'
+import datetime,hashlib,json,secrets
+token=secrets.token_hex(32)
+open('/run/zc/trstctl','w').write(token)
+c=json.load(open('/run/zc/config'))
+end=(datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(minutes=30)).strftime('%Y-%m-%dT%H:%M:%SZ')
+c['Users'].append(dict(ID='trstctl',Role='validator',Digest=hashlib.sha256(token.encode()).hexdigest()))
+c['Challenges']=[dict(User='trstctl',Names=['web.lab.test.'],Until=end)]
+json.dump(c,open('/run/zc/config','w'))
+for n,l in ((1,'a'),(2,'b')): json.dump(dict(ID=f'order-000{n}',Host='web.lab.test',Value=l*43),open(f'/run/order{n}','w'))
+json.dump(dict(ID='order-0009',Host='db.lab.test',Value='c'*43),open('/run/order9','w'))
+PY
+chown zonectl_runtime /run/zc/config
+restart
+answers(){ dig +short @192.0.2.10 -p "$1" _acme-challenge.web.lab.test TXT | tr -d '"' | cut -c1-7 | sort | xargs; }
+sh /lab/foreign add lab.test _acme-challenge.web TXT 30 '"foreign-value"' >/dev/null
+as trstctl challenge /run/order1 | jq -e '.State=="published"' >/dev/null
+as trstctl challenge /run/order2 >/dev/null
+test "$(answers 5300)" = 'aaaaaaa bbbbbbb foreign'
+refused 'covers this host' as trstctl challenge /run/order9
+refused 'can only publish' as trstctl inventory
+echo '{"ID":"order-0001"}' >/run/undo
+as trstctl unchallenge /run/undo | jq -e '.State=="removed"' >/dev/null
+as trstctl unchallenge /run/undo >/dev/null
+test "$(answers 5300)" = 'bbbbbbb foreign'
+echo 'PASS two validations ran side by side with a foreign value. Removing one left the others'
+jq -n --arg f "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg u "$(date -u -d '+1 hour' +%Y-%m-%dT%H:%M:%SZ)" '{ID:"freeze-tls",From:$f,Until:$u,Reason:"Holiday"}' >/run/freeze
+zonectl freeze /run/freeze >/dev/null
+jq '.ID="order-0003"|.Value=("d"*43)' /run/order1 >/run/order3
+refused 'frozen until' as trstctl challenge /run/order3
+echo '{"ID":"order-0002"}' >/run/undo
+as trstctl unchallenge /run/undo >/dev/null
+test "$(answers 5300)" = foreign
+zonectl challenges >/run/challenges
+jq -e 'length==2 and all(.[]; .State=="removed" and .By=="trstctl")' /run/challenges >/dev/null
+echo 'PASS a freeze stopped new values but not the clean-up'
+echo done >/run/challenge-phase
+INNER
+test "$(docker exec "$server" cat /run/challenge-phase)" = done
+docker exec "$server" cat /run/challenges | ruby api/response.rb challenges
+./lab/run verify

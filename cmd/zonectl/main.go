@@ -37,8 +37,9 @@ type Server struct {
 	Provider    provider.Config
 	Delegated   ddi.Range
 	Users       []User
-	Webhooks    []Webhook `json:",omitempty"`
-	DB          store.DB  `json:"-"`
+	Webhooks    []Webhook            `json:",omitempty"`
+	Challenges  []ddi.ChallengeGrant `json:",omitempty"`
+	DB          store.DB             `json:"-"`
 }
 type Report struct {
 	Snapshot ddi.Snapshot
@@ -98,6 +99,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if u.Role == validatorRole {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/challenges", "POST /v1/challenge", "POST /v1/unchallenge":
+		default:
+			send(w, 403, "This token can only publish and remove validation values.")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	var result any
@@ -111,6 +120,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "GET /v1/windows", "POST /v1/freeze", "POST /v1/unfreeze", "POST /v1/schedule", "POST /v1/unschedule":
 		s.windows(ctx, w, r, u)
+		return
+	case "GET /v1/challenges", "POST /v1/challenge", "POST /v1/unchallenge":
+		s.challenge(ctx, w, r, u)
 		return
 	case "POST /v1/cancel":
 		s.cancel(ctx, w, r, u)
@@ -322,11 +334,11 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use plan to read, or plan with a revision file to save")
 		}
-	case "ready", "sites", "overview", "metrics", "windows", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "overview", "metrics", "windows", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
-	case "cancel", "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
+	case "challenge", "unchallenge", "cancel", "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
 		if len(args) != 2 {
 			return errors.New("provide an input file path")
 		}

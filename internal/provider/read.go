@@ -442,6 +442,8 @@ func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ
 			a.Values = append(a.Values, strings.ToLower(v.Ptr))
 		case *dns.CNAME:
 			a.Values = append(a.Values, "CNAME "+v.Target)
+		case *dns.TXT:
+			a.Values = append(a.Values, strings.Join(v.Txt, ""))
 		}
 	}
 	if len(a.Values) == 0 {

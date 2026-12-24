@@ -31,7 +31,7 @@ grep -q '^zonectl_pool_addresses{.*} 50$' /run/metrics
 grep -q '^zonectl_saved_complete{.*} 1$' /run/metrics
 if grep -q 'plotter\|192\.0\.2\|02:00\|Facilities' /run/metrics; then echo 'inventory value in metrics'; exit 1; fi
 if as monitor inventory >/run/x 2>&1; then exit 1; fi
-grep -q 'only read metrics' /run/x
+grep -q 'cannot read that' /run/x
 echo 'PASS the monitor token reads counts and nothing else'
 seen(){ jq -s '[.[]|select(.code==204)]|length' /run/hooks; }
 sleep 8

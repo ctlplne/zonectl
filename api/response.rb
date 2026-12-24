@@ -67,7 +67,7 @@ if __FILE__==$0
     response = DOC.fetch('components').fetch('responses').fetch('Inventory')
   when 'export'
     response = DOC.fetch('paths').fetch('/export').fetch('get').fetch('responses').fetch('200')
-  when 'overview', 'find', 'windows', 'device'
+  when 'overview', 'find', 'windows', 'device', 'challenges'
     response = DOC.fetch('paths').fetch('/'+ARGV[0]).fetch('get').fetch('responses').fetch('200')
   when 'sites'
     response = DOC.fetch('paths').fetch('/sites').fetch('get').fetch('responses').fetch('200')
@@ -76,7 +76,7 @@ if __FILE__==$0
   when 'capacity'
     response = DOC.fetch('paths').fetch('/capacity').fetch('post').fetch('responses').fetch('200')
   else
-    abort 'Use inventory, sites, overview, find, windows, device, plan, capacity or export and pipe the response on stdin'
+    abort 'Use inventory, sites, overview, find, windows, device, challenges, plan, capacity or export and pipe the response on stdin'
   end
   begin
     value = JSON.parse(STDIN.binmode.read.force_encoding('UTF-8'))

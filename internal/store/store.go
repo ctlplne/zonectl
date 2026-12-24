@@ -140,3 +140,22 @@ func (t *Tx) Delivered(name string) (int64, bool, error) {
 	}
 	return n, err == nil, err
 }
+
+// Challenges rebuilds the validation values from the stored events.
+func (t *Tx) Challenges() ([]ddi.Challenge, error) {
+	rows, err := t.Query(t.ctx, `SELECT kind,actor,occurred,body FROM zonectl.events
+ WHERE kind IN ('challenge','challenge-published','challenge-removing','challenge-removed') ORDER BY seq`)
+	if err != nil {
+		return nil, err
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.WindowEvent])
+	if err != nil {
+		return nil, err
+	}
+	return ddi.Challenges(events)
+}
+
+// Challenge records one step. Each step of an ID can be stored only once.
+func (t *Tx) Challenge(actor, kind string, c ddi.Challenge) error {
+	return t.Append(actor, kind, kind+"/"+c.ID, map[string]string{"ID": c.ID, "Name": c.Name, "Value": c.Value})
+}

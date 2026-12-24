@@ -261,6 +261,25 @@ zonectl sends a small JSON notice when a change is proposed, approved, published
 
 Run `./lab/integrations` after a fresh `./lab/run managed` to rehearse a receiver outage and a management restart.
 
+## Validate certificates for trstctl or another ACME tool
+
+A certificate tool can publish ACME dns-01 values without a person approving each one. An administrator sets the limits in the site's server configuration.
+
+```json
+"Challenges": [{"User": "trstctl", "Names": ["web.lab.test."], "Until": "2027-06-30T00:00:00Z"}]
+```
+
+The user needs the role `validator`, and the site needs an update grant. That token can only publish and remove values for the named hosts until the end date. It cannot read inventory or change devices. Wildcards in `Names` are refused.
+
+```sh
+zonectl challenge order.json      # {"ID": "order-0001", "Host": "web.lab.test", "Value": "43 characters"}
+zonectl unchallenge order.json    # {"ID": "order-0001"}
+```
+
+The command succeeds only when the authority serves the value. After an uncertain result, send the same request again. Several values can exist at once, and removing one keeps all others, including those from other tools. A freeze stops new values unless the grant has `"DuringFreeze": true`. Removal always works.
+
+On BIND, also allow the update key to change `TXT`. Azure DNS is not supported yet. Values are not removed automatically, so list leftovers with `zonectl challenges`.
+
 ## Plan address space
 
 Open **Plan address space**. Enter a block and the prefix length of each unit to count. For example, use 64 to count /64s inside a /48. A used address anywhere in a unit blocks that whole unit. Overlapping inputs count once. Use **Calculate capacity** to see totals, the first gap and both halves of the block. A gap means the inputs did not cover that unit. The preview does not reserve it or grant permission to use it.
