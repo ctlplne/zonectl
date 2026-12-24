@@ -14,6 +14,7 @@ const (
 	maxLead         = 90 * 24 * time.Hour
 	maxWindow       = 7 * 24 * time.Hour
 	ScheduleRetries = 5
+	maxNeeds        = 10
 )
 
 // Freeze stops new changes at one site. A change that already wrote to a
@@ -28,10 +29,74 @@ type Freeze struct {
 type Schedule struct {
 	ID, Revision, By string
 	Start, Until     time.Time
+	After            []Need `json:",omitempty"`
 	State            string // waiting, running, finished, stopped, missed or cancelled
 	Attempts         int
 	Tried            *time.Time `json:",omitempty"`
 	Last             string     `json:",omitempty"`
+}
+
+// Need is a change that must reach a state before a schedule may start. A new
+// revision of that change is another change, so it never satisfies the need.
+type Need struct{ ID, Revision, State string }
+
+// NewNeed waits for a device to be verified, or for a retired one to be released.
+func NewNeed(p Plan, revision string) Need {
+	if p.Retirement != nil {
+		return Need{p.ID, revision, "retired"}
+	}
+	return Need{p.ID, revision, "verified"}
+}
+
+// Unmet says what the need still waits for. A broken need can never be met.
+func (n Need) Unmet(revision, state string) (waits string, broken bool) {
+	switch {
+	case state == "cancelled":
+		return n.ID + " was cancelled", true
+	case revision != n.Revision:
+		return n.ID + " was changed after this schedule was made", true
+	case state == n.State:
+		return "", false
+	}
+	return n.ID + " is " + state + " and must be " + n.State, false
+}
+
+// Open reports a schedule that can still run.
+func (s Schedule) Open() bool { return s.State == "waiting" || s.State == "running" }
+
+// CheckNeeds refuses repeated changes and schedules that wait for each other.
+func CheckNeeds(id string, after []string, open []Schedule) error {
+	if len(after) > maxNeeds {
+		return errors.New("a schedule can wait for at most 10 other changes")
+	}
+	seen := map[string]bool{}
+	for _, a := range after {
+		if seen[a] {
+			return errors.New("name each change only once")
+		}
+		seen[a] = true
+	}
+	next := slices.Clone(after)
+	visited := map[string]bool{}
+	for len(next) > 0 {
+		at := next[0]
+		next = next[1:]
+		if at == id {
+			return errors.New("these changes would wait for each other")
+		}
+		if visited[at] {
+			continue
+		}
+		visited[at] = true
+		for _, s := range open {
+			if s.ID == at && s.Open() {
+				for _, n := range s.After {
+					next = append(next, n.ID)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // WindowEvent is one stored event about freezes and schedules.
@@ -83,12 +148,12 @@ func (s Schedule) Due(now time.Time) bool {
 	if s.Tried != nil && now.Before(s.Tried.Add(5*time.Second<<min(s.Attempts, 10))) {
 		return false
 	}
-	return (s.State == "waiting" || s.State == "running") && !now.Before(s.Start) && now.Before(s.Until)
+	return s.Open() && !now.Before(s.Start) && now.Before(s.Until)
 }
 
 // Expired reports a schedule whose window closed before it finished.
 func (s Schedule) Expired(now time.Time) bool {
-	return (s.State == "waiting" || s.State == "running") && !now.Before(s.Until)
+	return s.Open() && !now.Before(s.Until)
 }
 
 // Windows rebuilds freezes and schedules from history in stored order. The
@@ -101,6 +166,7 @@ func Windows(events []WindowEvent) ([]Freeze, []Schedule, error) {
 			Freeze
 			Revision, Result string
 			Start            time.Time
+			After            []Need
 		}
 		if json.Unmarshal(e.Body, &b) != nil || b.ID == "" {
 			return nil, nil, bad
@@ -119,7 +185,7 @@ func Windows(events []WindowEvent) ([]Freeze, []Schedule, error) {
 			}
 			f.LiftedBy, f.LiftedCause = e.Actor, b.Reason
 		case "scheduled":
-			schedules[b.ID] = &Schedule{ID: b.ID, Revision: b.Revision, Start: b.Start, Until: b.Until, By: e.Actor, State: "waiting"}
+			schedules[b.ID] = &Schedule{ID: b.ID, Revision: b.Revision, Start: b.Start, Until: b.Until, After: b.After, By: e.Actor, State: "waiting"}
 		case "schedule-run":
 			if !same {
 				return nil, nil, bad

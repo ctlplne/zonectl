@@ -82,7 +82,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			}
 			// Nothing was written yet, so a freeze can still stop this change.
 			if n == 0 {
-				if hold, err = blocked(t, time.Now()); err != nil || hold != "" {
+				if hold, err = startable(t, id, time.Now()); err != nil || hold != "" {
 					return err
 				}
 			}

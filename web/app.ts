@@ -571,7 +571,7 @@ el('domains-form').onsubmit=async e=>{
  catch(e){message((e as Error).message)}
 }
 type FreezeEntry={ID:string,Reason:string,By:string,From:string,Until:string,LiftedBy?:string,LiftedCause?:string}
-type ScheduleEntry={ID:string,Revision:string,By:string,Start:string,Until:string,State:string,Attempts:number,Last?:string}
+type ScheduleEntry={ID:string,Revision:string,By:string,Start:string,Until:string,After?:{ID:string,State:string}[],State:string,Attempts:number,Last?:string}
 type WindowReport={Now:string,Active:FreezeEntry|null,Freezes:FreezeEntry[],Schedules:ScheduleEntry[]}
 // Accept minutes or seconds, always with an explicit UTC marker.
 function utc(value:string){
@@ -652,7 +652,7 @@ async function drawWindows(role:string){
  refocus()
  el('schedule-list').replaceChildren()
  const plans=w.Schedules.slice(-20)
- if(plans.length)table('schedule-list',['Scheduled change','Window','Set by','Status'],plans.map(s=>[s.ID,s.Start+'\n'+s.Until,s.By,s.State+(s.Attempts?', attempt '+s.Attempts:'')+(s.Last?'\n'+s.Last:'')]))
+ if(plans.length)table('schedule-list',['Scheduled change','Window','Set by','Status'],plans.map(s=>[s.ID,s.Start+'\n'+s.Until,s.By,s.State+(s.After?.length?', after '+s.After.map(n=>n.ID+' is '+n.State).join(', '):'')+(s.Attempts?', attempt '+s.Attempts:'')+(s.Last?'\n'+s.Last:'')]))
  return w
 }
 el('freeze-form').onsubmit=async e=>{
@@ -817,21 +817,23 @@ async function changes(){
    }
    panel.append(button,result)
   }
-  if(actionRole==='operator'&&state==='approved'&&!planned){
-   const start=textField('Start (UTC)','start/'+p.ID),until=textField('Latest finish (UTC)','until/'+p.ID)
+  if(actionRole==='operator'&&['approved','retire-approved'].includes(state)&&!planned){
+   const start=textField('Start (UTC)','start/'+p.ID),until=textField('Latest finish (UTC)','until/'+p.ID),after=textField('Only after these changes (IDs, optional)','after/'+p.ID)
+   after.field.required=false
    const button=document.createElement('button')
    button.textContent='Schedule this change'
    button.onclick=async()=>{
     if(!start.field.reportValidity()||!until.field.reportValidity())return
     try{
-     await api('schedule',JSON.stringify({ID:p.ID,Revision,Start:utc(start.field.value),Until:utc(until.field.value)}))
+     await api('schedule',JSON.stringify({ID:p.ID,Revision,Start:utc(start.field.value),Until:utc(until.field.value),After:after.field.value.split(/[\s,]+/).filter(Boolean)}))
+     drafts.delete('after/'+p.ID)
      drafts.delete('start/'+p.ID)
      drafts.delete('until/'+p.ID)
      await changes()
      message('Scheduled. It runs inside this window or not at all.')
     }catch(err){message(err instanceof Error?err.message:String(err))}
    }
-   panel.append(start.wrap,until.wrap,button)
+   panel.append(start.wrap,until.wrap,after.wrap,button)
   }
   if(actionRole==='operator'&&['approved','reserving','persisting','publishing-A','publishing-PTR'].includes(state)){
    const apply=document.createElement('button')

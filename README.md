@@ -487,14 +487,20 @@ zonectl schedule schedule.json
 ```
 
 ```json
-{"ID": "printer-07-001", "Revision": "THE_APPROVED_REVISION", "Start": "2027-01-04T21:00:00Z", "Until": "2027-01-04T22:00:00Z"}
+{"ID": "printer-07-001", "Revision": "THE_APPROVED_REVISION", "Start": "2027-01-04T21:00:00Z", "Until": "2027-01-04T22:00:00Z", "After": ["switch-03-001"]}
 ```
 
 An operator or approver can freeze a site for up to 90 days. During a freeze, no change or retirement can make its first write. A change that already wrote something can finish, because a half-finished change is worse. Requests and approvals still work. Only an approver can lift a freeze early, with `zonectl unfreeze` and a reason.
 
-An operator can schedule an approved change. It starts inside its window or not at all, and runs with that operator's authority. If the operator loses the role, the schedule stops. A failed attempt is repeated up to five times with growing pauses. A freeze only makes a waiting schedule wait. If management is down for the whole window, the change is marked **missed** and never runs late. Cancel a schedule with `zonectl unschedule`.
+An operator can schedule an approved change or retirement. It starts inside its window or not at all, and runs with that operator's authority. If the operator loses the role, the schedule stops. A failed attempt is repeated up to five times with growing pauses. A freeze only makes a waiting schedule wait. If management is down for the whole window, the change is marked **missed** and never runs late. Cancel a schedule with `zonectl unschedule`.
 
-Freezes and schedules belong to one site. Schedules cover new devices, not retirements. Run `./lab/windows` after a fresh `./lab/run managed` to rehearse all of this.
+`After` is optional. It names up to 10 other changes at the site that must be done first: a device must be verified by a real client, a retired one must be released. If one of them is cancelled or replaced, the schedule stops and says why. Changes that would wait for each other are refused. While a schedule waits for others, applying that change by hand is refused too. Cancel the schedule to go ahead without them.
+
+A scheduled retirement withdraws the approved values and puts the address on hold. Releasing it stays a separate step for an operator.
+
+Versions before this one ignore `After`. Cancel such schedules before you go back to one.
+
+Freezes and schedules belong to one site. Run `./lab/windows` after a fresh `./lab/run managed` to rehearse all of this.
 
 ## Cancel a request and check one device
 

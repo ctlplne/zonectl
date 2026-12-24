@@ -50,6 +50,18 @@ async function run(){
   await panel.getByRole('button',{name:'Schedule this change'}).click()
   await message(/Scheduled/)
   await page.locator('#schedule-list').filter({hasText:/printer-08-001[\s\S]*waiting/}).waitFor()
+  // Retire the old printer only after a client has verified the new one.
+  const old=page.locator('#change-printer-07-001')
+  await old.locator('summary').first().click()
+  await old.getByLabel('Start (UTC)').fill(at(0))
+  await old.getByLabel('Latest finish (UTC)').fill(at(30))
+  await old.getByLabel('Only after these changes (IDs, optional)').fill('printer-07-001')
+  await old.getByRole('button',{name:'Schedule this change'}).click()
+  await message(/wait for each other/)
+  await old.getByLabel('Only after these changes (IDs, optional)').fill('printer-08-001')
+  await old.getByRole('button',{name:'Schedule this change'}).click()
+  await message(/Scheduled/)
+  await page.locator('#schedule-list').filter({hasText:/printer-07-001[\s\S]*after printer-08-001 is verified/}).waitFor()
   // The page follows the clock without a reload, and typed text stays.
   await login('reviewer')
   await page.getByLabel('Reason to lift').fill('Rehearsal over')
@@ -62,11 +74,11 @@ async function run(){
   await message(/Freeze lifted/)
   await page.locator('#freeze-now').filter({hasText:'No freeze is in force.'}).waitFor()
   await page.locator('#change-printer-08-001 > summary').click()
-  await page.getByLabel('Reason to cancel the schedule').fill('Not needed')
-  await page.getByRole('button',{name:'Cancel schedule'}).click()
+  await panel.getByLabel('Reason to cancel the schedule').fill('Not needed')
+  await panel.getByRole('button',{name:'Cancel schedule'}).click()
   await message(/Schedule cancelled/)
   assert.deepEqual(errors,[])
-  console.log('PASS Chromium '+browser.version()+' freeze, refused apply, schedule, lift and cancel by role')
+  console.log('PASS Chromium '+browser.version()+' freeze, refused apply, schedule, order, lift and cancel by role')
  }finally{await browser.close()}
 }
 run().catch(e=>{console.error(e);process.exit(1)})

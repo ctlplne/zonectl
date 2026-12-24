@@ -40,11 +40,14 @@ raise 'open worksheet' unless capacity['additionalProperties']==false
 plan = body(paths.fetch('/plan').fetch('post'))
 exact_fields(plan,%w[Revision])
 raise 'open plan revision' unless plan['additionalProperties']==false
-{'bulk'=>%w[Action Batch Rows Revision],'sighting'=>%w[Location Server Name Type Status Values Observed],'move'=>%w[Action Revision Reason],'session'=>%w[ID Verifier],'delegation'=>%w[Check],'freeze'=>%w[ID From Until Reason],'unfreeze'=>%w[ID Reason],'schedule'=>%w[ID Revision Start Until],'unschedule'=>%w[ID Revision Reason],'cancel'=>%w[ID Revision Reason],'challenge'=>%w[ID Host Value],'unchallenge'=>%w[ID]}.each do |name, expected|
+{'bulk'=>%w[Action Batch Rows Revision],'sighting'=>%w[Location Server Name Type Status Values Observed],'move'=>%w[Action Revision Reason],'session'=>%w[ID Verifier],'delegation'=>%w[Check],'freeze'=>%w[ID From Until Reason],'unfreeze'=>%w[ID Reason],'unschedule'=>%w[ID Revision Reason],'cancel'=>%w[ID Revision Reason],'challenge'=>%w[ID Host Value],'unchallenge'=>%w[ID]}.each do |name, expected|
   window = body(paths.fetch('/'+name).fetch('post'))
   exact_fields(window,expected)
   raise name unless window['additionalProperties']==false
 end
+schedule = body(paths.fetch('/schedule').fetch('post'))
+exact_fields(schedule.merge('properties'=>schedule.fetch('properties').reject{|k,_| k=='After'}),%w[ID Revision Start Until])
+raise 'open schedule' unless schedule['additionalProperties']==false && schedule['properties']['After']['type']=='array'
 proposal = body(paths.fetch('/request').fetch('post'))
 request = proposal.fetch('properties').fetch('Request')
 exact_fields(proposal,%w[ID Request])

@@ -13,7 +13,7 @@ import (
 var validRevision = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Each mutating action accepts exactly one object. The small request shapes
-// contain only required strings, integers and nested objects. Match decoded
+// contain only required strings, integers and nested objects, and optional lists. Match decoded
 // keys exactly once, including when they use JSON escapes.
 type fields map[string]any
 
@@ -66,8 +66,28 @@ func object(d *json.Decoder, want fields) bool {
 				return false
 			}
 			*target = value
+		case *[]string:
+			if first, e := d.Token(); e != nil || first != json.Delim('[') {
+				return false
+			}
+			for d.More() {
+				token, e := d.Token()
+				v, ok := token.(string)
+				if e != nil || !ok || len(*target) == 100 {
+					return false
+				}
+				*target = append(*target, v)
+			}
+			if _, e := d.Token(); e != nil {
+				return false
+			}
 		default:
 			return false
+		}
+	}
+	for key, field := range want {
+		if _, list := field.(*[]string); list {
+			delete(want, key) // Only lists may be left out.
 		}
 	}
 	end, e := d.Token()

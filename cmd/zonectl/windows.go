@@ -38,6 +38,41 @@ func blocked(t *store.Tx, now time.Time) (string, error) {
 	return "", nil
 }
 
+// needs reports what a schedule still waits for, and whether that can happen.
+func needs(t *store.Tx, x ddi.Schedule) (waits string, broken bool, err error) {
+	for _, n := range x.After {
+		job, err := t.Work(n.ID)
+		if err != nil {
+			return "", false, err
+		}
+		if waits, broken = n.Unmet(job.Revision, job.State); waits != "" {
+			return waits, broken, nil
+		}
+	}
+	return "", false, nil
+}
+
+// startable returns the reason a change may not make its first write now. That
+// is a freeze, or a schedule of this change that waits for other changes.
+func startable(t *store.Tx, id string, now time.Time) (string, error) {
+	freezes, schedules, err := t.Windows()
+	if err != nil {
+		return "", err
+	}
+	if f := ddi.Active(freezes, now); f != nil {
+		return frozen(f), nil
+	}
+	for _, x := range schedules {
+		if x.ID != id || !x.Open() || x.Attempts > 0 {
+			continue
+		}
+		if waits, _, err := needs(t, x); err != nil || waits != "" {
+			return "This change is scheduled after others: " + waits + ". Cancel its schedule to go ahead without them.", err
+		}
+	}
+	return "", nil
+}
+
 func (s *Server) windows(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
 	now := time.Now().UTC()
 	if r.Method == http.MethodGet {
@@ -55,6 +90,7 @@ func (s *Server) windows(ctx context.Context, w http.ResponseWriter, r *http.Req
 		return
 	}
 	var id, revision, from, until, reason string
+	var after []string
 	var want fields
 	var allowed []string
 	switch r.URL.Path {
@@ -64,7 +100,7 @@ func (s *Server) windows(ctx context.Context, w http.ResponseWriter, r *http.Req
 		// A separate person from the operator who applies changes.
 		want, allowed = fields{"ID": &id, "Reason": &reason}, []string{"approver"}
 	case "/v1/schedule":
-		want, allowed = fields{"ID": &id, "Revision": &revision, "Start": &from, "Until": &until}, []string{"operator"}
+		want, allowed = fields{"ID": &id, "Revision": &revision, "Start": &from, "Until": &until, "After": &after}, []string{"operator"}
 	case "/v1/unschedule":
 		want, allowed = fields{"ID": &id, "Revision": &revision, "Reason": &reason}, []string{"operator", "approver"}
 	}
@@ -87,7 +123,7 @@ func (s *Server) windows(ctx context.Context, w http.ResponseWriter, r *http.Req
 		}
 		fi := slices.IndexFunc(freezes, func(f ddi.Freeze) bool { return f.ID == id })
 		si := slices.IndexFunc(schedules, func(x ddi.Schedule) bool { return x.ID == id && x.Revision == revision })
-		open := si >= 0 && (schedules[si].State == "waiting" || schedules[si].State == "running")
+		open := si >= 0 && schedules[si].Open()
 		switch r.URL.Path {
 		case "/v1/freeze":
 			f, e := ddi.NewFreeze(id, from, until, reason, u.ID, now)
@@ -127,14 +163,34 @@ func (s *Server) windows(ctx context.Context, w http.ResponseWriter, r *http.Req
 				problem = e.Error()
 				return nil
 			}
+			if e = ddi.CheckNeeds(id, after, schedules); e != nil {
+				problem = e.Error()
+				return nil
+			}
+			for _, a := range after {
+				first, e := t.Work(a)
+				if errors.Is(e, pgx.ErrNoRows) {
+					problem = "No change " + a + " to wait for."
+					return nil
+				}
+				if e != nil {
+					return e
+				}
+				n := ddi.NewNeed(first.Plan, first.Revision)
+				if waits, broken := n.Unmet(first.Revision, first.State); broken {
+					problem = waits + "."
+					return nil
+				}
+				x.After = append(x.After, n)
+			}
 			if open {
-				if schedules[si].Start != x.Start || schedules[si].Until != x.Until {
+				if schedules[si].Start != x.Start || schedules[si].Until != x.Until || !slices.Equal(schedules[si].After, x.After) {
 					problem = "This change already has a schedule. Cancel it first."
 				}
 				result = schedules[si]
 				return nil
 			}
-			if job.Revision != revision || job.State != "approved" {
+			if job.Revision != revision || (job.State != "approved" && job.State != "retire-approved") {
 				problem = "Only the exact approved revision can be scheduled."
 				return nil
 			}
@@ -213,6 +269,14 @@ func (s *Server) runDue(ctx context.Context, now time.Time) error {
 			result, reason := "missed", "The window closed before this change started. It will not run late."
 			if x.Attempts > 0 {
 				result, reason = "stopped", "The window closed before this change finished. Check its state."
+			} else {
+				var waits string
+				if err := s.DB.Do(ctx, false, func(t *store.Tx) (e error) { waits, _, e = needs(t, x); return e }); err != nil {
+					return err
+				}
+				if waits != "" {
+					reason += " At the end, " + waits + "."
+				}
 			}
 			if err := note(result, reason); err != nil {
 				return err
@@ -242,15 +306,47 @@ func (s *Server) runDue(ctx context.Context, now time.Time) error {
 		if hold != "" && x.Attempts == 0 {
 			continue
 		}
-		// Count the attempt before any provider call.
-		if err := s.DB.Do(ctx, true, func(t *store.Tx) error {
+		// Check the needs and count the attempt before any provider call.
+		var job store.Work
+		var waits, result, ended string
+		var broken bool
+		if err := s.DB.Do(ctx, true, func(t *store.Tx) (e error) {
+			if job, e = t.Work(x.ID); e != nil {
+				return e
+			}
+			if x.Attempts == 0 {
+				if waits, broken, e = needs(t, x); e != nil {
+					return e
+				}
+			}
+			switch {
+			case job.Revision != x.Revision:
+				result, ended = "stopped", "This change was replaced after it was scheduled."
+			case job.State == "retired":
+				result, ended = "finished", "State retired"
+			case broken:
+				result, ended = "stopped", "It can no longer start, because "+waits+"."
+			case waits != "":
+				return nil
+			}
+			if result != "" {
+				return t.Append(x.By, "schedule-result", rand.Text(), map[string]string{"ID": x.ID, "Revision": x.Revision, "Result": result, "Reason": ended})
+			}
 			return t.Append(x.By, "schedule-run", rand.Text(), map[string]string{"ID": x.ID, "Revision": x.Revision})
 		}); err != nil {
 			return err
 		}
-		job, code, reason := s.execute(ctx, x.ID, x.Revision, x.By)
+		if waits != "" || result != "" {
+			continue
+		}
+		var code int
+		var reason string
+		if job.Plan.Retirement != nil {
+			job, _, code, reason = s.removal(ctx, "/v1/withdraw", x.ID, x.Revision, "", x.By)
+		} else {
+			job, code, reason = s.execute(ctx, x.ID, x.Revision, x.By)
+		}
 		slog.Info("scheduled change", "site", s.Provider.Scope.Site, "change", x.ID, "attempt", x.Attempts+1, "status", code)
-		result := ""
 		if code == 200 {
 			result, reason = "finished", "State "+job.State
 		}

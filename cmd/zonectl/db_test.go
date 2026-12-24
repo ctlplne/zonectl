@@ -423,6 +423,110 @@ func TestFreezeAndSchedule(t *testing.T) {
 	}
 }
 
+// The old printer goes only after a real client has verified the new one.
+func TestScheduledRetirementWaits(t *testing.T) {
+	b := newBench(t)
+	ctx := context.Background()
+	verify := func(id, mac, address string) store.Work {
+		t.Helper()
+		var w store.Work
+		var all []store.Work
+		b.do("netops", "changes", nil, 200, &all)
+		for _, x := range all {
+			if x.Plan.ID == id {
+				w = x
+			}
+		}
+		now := time.Now().Unix()
+		b.mu.Lock()
+		b.leases = append(b.leases, obj{"ip-address": address, "hw-address": "02:00:00:00:00:" + mac, "cltt": now - 5, "valid-lft": 30, "state": 0, "subnet-id": 7})
+		b.mu.Unlock()
+		b.do("client", "observe", obj{"ID": id, "Revision": w.Revision, "Device": "02:00:00:00:00:" + mac, "Address": address, "DNS": "192.0.2.10", "Domain": "lab.test", "Forward": address, "Reverse": "printer-" + mac + ".lab.test.",
+			"Location": "bench/internal", "Bound": now - 20, "Renewed": now - 5, "Queried": now, "Lifetime": 30}, 200, &w)
+		if w.State != "verified" {
+			t.Fatal(w.State)
+		}
+		return w
+	}
+	run := func(at time.Time) {
+		t.Helper()
+		if err := b.runDue(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := func(id string) ddi.Schedule {
+		t.Helper()
+		var win windowReport
+		b.do("netops", "windows", nil, 200, &win)
+		for _, s := range win.Schedules {
+			if s.ID == id {
+				return s
+			}
+		}
+		t.Fatal("no schedule", id)
+		return ddi.Schedule{}
+	}
+	old := b.approved("printer-07-001", "07")
+	b.do("netops", "apply", obj{"ID": old.Plan.ID, "Revision": old.Revision}, 200, nil)
+	old = verify(old.Plan.ID, "07", "192.0.2.50")
+	next := b.approved("printer-08-001", "08")
+	b.do("developer", "retire", obj{"ID": old.Plan.ID, "Revision": old.Revision, "Reason": "replaced"}, 200, &old)
+	plan := func(w store.Work, after ...string) obj {
+		return obj{"ID": w.Plan.ID, "Revision": w.Revision, "Start": stamp(0), "Until": stamp(time.Hour), "After": after}
+	}
+	b.do("netops", "schedule", plan(old, next.Plan.ID), 409, nil) // Not approved yet.
+	b.do("reviewer", "review", obj{"ID": old.Plan.ID, "Revision": old.Revision}, 200, &old)
+	b.do("netops", "schedule", plan(old, "missing-01"), 409, nil)
+	b.do("netops", "schedule", plan(old, old.Plan.ID), 409, nil)
+	b.do("netops", "schedule", obj{"ID": old.Plan.ID, "Revision": old.Revision, "Start": stamp(0), "Until": stamp(time.Hour), "After": "printer-08-001"}, 400, nil)
+	b.do("netops", "schedule", plan(old, next.Plan.ID), 200, nil)
+	if got := b.do("netops", "schedule", plan(next, old.Plan.ID), 409, nil); !strings.Contains(got, "wait for each other") {
+		t.Fatal(got)
+	}
+	writes := b.cloud.Writes
+	run(time.Now().Add(time.Second))
+	if got := b.do("netops", "withdraw", obj{"ID": old.Plan.ID, "Revision": old.Revision}, 409, nil); !strings.Contains(got, "printer-08-001 is approved and must be verified") {
+		t.Fatal(got)
+	}
+	if s := last(old.Plan.ID); s.State != "waiting" || s.Attempts != 0 || b.state(old.Plan.ID) != "retire-approved" || b.cloud.Writes != writes {
+		t.Fatal("did not wait", s, b.state(old.Plan.ID))
+	}
+	b.do("netops", "apply", obj{"ID": next.Plan.ID, "Revision": next.Revision}, 200, nil)
+	run(time.Now().Add(time.Second)) // Published is not verified.
+	if s := last(old.Plan.ID); s.Attempts != 0 {
+		t.Fatal("started before a client was seen", s)
+	}
+	next = verify(next.Plan.ID, "08", next.Plan.Claim.Address)
+	writes = b.cloud.Writes
+	run(time.Now().Add(time.Second))
+	if s := last(old.Plan.ID); s.State != "finished" || s.Attempts != 1 || b.state(old.Plan.ID) != "on-hold" || b.cloud.Writes != writes+2 {
+		t.Fatal(s, b.state(old.Plan.ID), b.cloud.Writes-writes)
+	}
+	if b.state(next.Plan.ID) != "verified" {
+		t.Fatal("the new printer changed")
+	}
+
+	// A cancelled or replaced change can never release the one behind it.
+	third, fourth, fifth := b.approved("printer-09-001", "09"), b.approved("printer-10-001", "10"), b.approved("printer-11-001", "11")
+	b.do("netops", "schedule", plan(fourth, third.Plan.ID), 200, nil)
+	b.do("netops", "schedule", plan(fifth, next.Plan.ID, old.Plan.ID), 200, nil)
+	b.do("developer", "cancel", obj{"ID": third.Plan.ID, "Revision": third.Revision, "Reason": "not needed"}, 200, nil)
+	b.do("developer", "retire", obj{"ID": next.Plan.ID, "Revision": next.Revision, "Reason": "leaving"}, 200, nil)
+	run(time.Now().Add(time.Second))
+	if s := last(fourth.Plan.ID); s.State != "stopped" || !strings.Contains(s.Last, "printer-09-001 was cancelled") {
+		t.Fatal(s)
+	}
+	if s := last(fifth.Plan.ID); s.State != "stopped" || !strings.Contains(s.Last, "printer-08-001 was changed") {
+		t.Fatal(s)
+	}
+	b.do("netops", "schedule", plan(fourth, third.Plan.ID), 409, nil)
+	b.do("netops", "schedule", plan(fourth, old.Plan.ID), 200, nil)
+	run(time.Now().Add(2 * time.Hour))
+	if s := last(fourth.Plan.ID); s.State != "missed" || !strings.Contains(s.Last, "printer-07-001 is on-hold and must be retired") || b.state(fourth.Plan.ID) != "approved" {
+		t.Fatal(s)
+	}
+}
+
 func TestWebhookSurvivesOutages(t *testing.T) {
 	b := newBench(t)
 	var mu sync.Mutex

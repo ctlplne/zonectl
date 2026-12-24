@@ -596,8 +596,8 @@ paths:
   /schedule:
     post:
       operationId: schedule
-      summary: Operator schedules one approved revision
-      description: The change starts inside the window or not at all. The window is at most 7 days long and starts within 90 days.
+      summary: Operator schedules one approved change or retirement
+      description: The change starts inside the window or not at all. It also waits until every change in After is verified, or released if that one is a retirement. The window is at most 7 days long and starts within 90 days.
       requestBody:
         required: true
         content:
@@ -611,6 +611,7 @@ paths:
                 Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
                 Start: {type: string, format: date-time}
                 Until: {type: string, format: date-time}
+                After: {type: array, maxItems: 10, uniqueItems: true, items: {$ref: '#/components/schemas/ID'}}
       responses:
         '200':
           description: The recorded schedule
@@ -1231,6 +1232,16 @@ components:
         By: {type: string, description: Operator whose authority the change runs with}
         Start: {type: string, format: date-time}
         Until: {type: string, format: date-time}
+        After:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [ID, Revision, State]
+            properties:
+              ID: {$ref: '#/components/schemas/ID'}
+              Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+              State: {type: string, enum: [verified, retired], description: State the other change must reach first}
         State: {type: string, enum: [waiting, running, finished, stopped, missed, cancelled]}
         Attempts: {type: integer, minimum: 0}
         Tried: {type: string, format: date-time}

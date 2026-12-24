@@ -86,4 +86,32 @@ for role in netops developer reviewer; do
  docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
 done
 docker exec "$browser" node /tmp/windows.cjs
+phase ordered <<'INNER'
+. /run/window-lib.sh
+cp /run/approve8 /run/approve
+refused 'printer-08-001 is approved and must be verified' zonectl withdraw /run/removal
+zonectl apply /run/approve8 >/run/x
+sleep 12
+test "$(state printer-08-001)" = awaiting-observation
+test "$(state printer-07-001)" = retire-approved
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+zonectl windows | jq -e '.Schedules[]|select(.ID=="printer-07-001")|.State=="waiting" and .Attempts==0' >/dev/null
+echo 'PASS the retirement waits although the new printer is published, and nobody can start it by hand'
+INNER
+./lab/poweroff
+./lab/client pinned serving
+./lab/attest
+phase replaced <<'INNER'
+. /run/window-lib.sh
+until_is state printer-07-001 on-hold 60
+until_is sched printer-07-001 finished 10
+test -z "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)"
+test -z "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.50)"
+test "$(dig +short @192.0.2.10 -p 5300 printer-08.lab.test A)" = 192.0.2.51
+test "$(state printer-08-001)" = verified
+zonectl evidence printer-07-001 | jq -e '[.[]|select(.Kind=="dispatch" and (.Body.Action|startswith("remove") or .=="persist-removal"))]|length==4 and all(.[]; .Actor=="netops")' >/dev/null
+zonectl windows >/run/windows
+echo 'PASS after a real client verified the new printer, the old one was withdrawn without anyone at the keyboard'
+INNER
+docker exec "$server" cat /run/windows | ruby api/response.rb windows
 ./lab/run verify

@@ -29,31 +29,41 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		send(w, 400, "Supply ID, Revision and a Reason only when requesting retirement.")
 		return
 	}
+	job, hold, code, problem := s.removal(ctx, action, in.ID, in.Revision, in.Reason, u.ID)
+	if code != 200 {
+		send(w, code, problem)
+		return
+	}
+	send(w, 200, struct {
+		store.Work
+		Hold ddi.Hold
+	}{job, hold})
+}
+
+// removal takes one retirement step for a person, or for their schedule.
+func (s *Server) removal(ctx context.Context, action, id, revision, reason, actor string) (store.Work, ddi.Hold, int, string) {
+	var job store.Work
+	var hold ddi.Hold
 	writer, e := s.Provider.Writer(s.Execution)
 	if e != nil || s.HoldSeconds < 1 {
-		send(w, 403, "Retirement policy and exclusive authority required.")
-		return
+		return job, hold, 403, "Retirement policy and exclusive authority required."
 	}
 	file, e := os.OpenFile(s.Execution.Lock, os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
-		send(w, 503, "Writer lock unavailable.")
-		return
+		return job, hold, 503, "Writer lock unavailable."
 	}
 	defer file.Close()
 	if syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		send(w, 409, "Writer busy.")
-		return
+		return job, hold, 409, "Writer busy."
 	}
-	var job store.Work
-	var hold ddi.Hold
 	for range 10 {
 		var snap ddi.Snapshot
 		var dispatch, frozen string
 		done := false
 		e = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			var err error
-			job, err = t.Work(in.ID)
-			if err != nil || job.Revision != in.Revision || job.Revision != ddi.Fingerprint(job.Plan) {
+			job, err = t.Work(id)
+			if err != nil || job.Revision != revision || job.Revision != ddi.Fingerprint(job.Plan) {
 				return ddi.ErrDrift
 			}
 			p := job.Plan
@@ -64,19 +74,19 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			now := time.Now()
 			switch action {
 			case "/v1/retire":
-				if job.State != "verified" || !same(p.Requester, u.ID) {
+				if job.State != "verified" || !same(p.Requester, actor) {
 					return ddi.ErrDrift
 				}
 				network, err := t.VerifiedNetwork(p.ID)
 				if err != nil {
 					return err
 				}
-				newPlan, err := ddi.Retire(p, snap, network, in.Reason, s.HoldSeconds, now)
+				newPlan, err := ddi.Retire(p, snap, network, reason, s.HoldSeconds, now)
 				if err != nil {
 					return err
 				}
 				done = true
-				return t.Retire(&job, newPlan, u.ID)
+				return t.Retire(&job, newPlan, actor)
 			}
 			n, err := p.Removed(snap, now)
 			if err != nil {
@@ -84,11 +94,11 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			}
 			switch action {
 			case "/v1/review":
-				if same(p.Requester, u.ID) || job.State != "retire-proposed" || n != 0 {
+				if same(p.Requester, actor) || job.State != "retire-proposed" || n != 0 {
 					return ddi.ErrDrift
 				}
 				done = true
-				return t.Transition(&job, u.ID, "retire-approved")
+				return t.Transition(&job, actor, "retire-approved")
 			case "/v1/release":
 				if n != 3 || job.State != "on-hold" {
 					return ddi.ErrDrift
@@ -99,20 +109,20 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				}
 				var ready bool
 				hold, ready = p.UpdateHold(hold, snap, now)
-				if err = t.Append(u.ID, "hold", rand.Text(), hold); err != nil {
+				if err = t.Append(actor, "hold", rand.Text(), hold); err != nil {
 					return err
 				}
-				if err = t.Append(u.ID, "reuse-check", rand.Text(), map[string]any{"ID": p.ID, "Snapshot": snap}); err != nil {
+				if err = t.Append(actor, "reuse-check", rand.Text(), map[string]any{"ID": p.ID, "Snapshot": snap}); err != nil {
 					return err
 				}
 				done = true
 				if ready {
-					return t.Release(&job, u.ID)
+					return t.Release(&job, actor)
 				}
 				return nil
 			}
 			if n == 0 {
-				if frozen, err = blocked(t, now); err != nil || frozen != "" {
+				if frozen, err = startable(t, id, now); err != nil || frozen != "" {
 					return err
 				}
 			}
@@ -149,7 +159,7 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 					return ddi.ErrDrift
 				}
 				hold, _ = p.UpdateHold(ddi.Hold{}, snap, now)
-				if err = t.Append(u.ID, "hold", rand.Text(), hold); err != nil {
+				if err = t.Append(actor, "hold", rand.Text(), hold); err != nil {
 					return err
 				}
 				next = "on-hold"
@@ -160,30 +170,24 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				return err
 			}
 			if next != "" {
-				if err = t.Append(u.ID, "retirement-readback", rand.Text(), map[string]any{"ID": p.ID, "Snapshot": snap}); err != nil {
+				if err = t.Append(actor, "retirement-readback", rand.Text(), map[string]any{"ID": p.ID, "Snapshot": snap}); err != nil {
 					return err
 				}
-				return t.Transition(&job, u.ID, next)
+				return t.Transition(&job, actor, next)
 			}
 			if dispatch == "" {
 				return errors.New("unexpected retirement step")
 			}
-			return t.Append(u.ID, "dispatch", rand.Text(), map[string]string{"ID": in.ID, "Revision": in.Revision, "Action": dispatch, "Key": in.Revision + "/" + dispatch})
+			return t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch})
 		})
 		if e != nil {
-			send(w, 409, "Retirement stopped. Check the approval, reservation, DNS sets and observer coverage.")
-			return
+			return job, hold, 409, "Retirement stopped. Check the approval, reservation, DNS sets and observer coverage."
 		}
 		if frozen != "" {
-			send(w, 409, frozen)
-			return
+			return job, hold, 409, frozen
 		}
 		if done {
-			send(w, 200, struct {
-				store.Work
-				Hold ddi.Hold
-			}{job, hold})
-			return
+			return job, hold, 200, ""
 		}
 		switch dispatch {
 		case "remove-A":
@@ -202,18 +206,17 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			event = "uncertain"
 		}
 		recordErr := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			if err := t.Append(u.ID, event, rand.Text(), map[string]string{"ID": in.ID, "Action": dispatch}); err != nil {
+			if err := t.Append(actor, event, rand.Text(), map[string]string{"ID": id, "Action": dispatch}); err != nil {
 				return err
 			}
 			if dispatch == "persist-removal" && event == "accepted" {
-				return t.Transition(&job, u.ID, "removed")
+				return t.Transition(&job, actor, "removed")
 			}
 			return nil
 		})
 		if e != nil || recordErr != nil {
-			send(w, 409, "Uncertain "+dispatch+" result. Check live state and retry.")
-			return
+			return job, hold, 409, "Uncertain " + dispatch + " result. Check live state and retry."
 		}
 	}
-	send(w, 409, "Retirement pending. Reconcile the live data.")
+	return job, hold, 409, "Retirement pending. Reconcile the live data."
 }
