@@ -6,3 +6,13 @@ image:
 siteSecret: ""
 # Label app.kubernetes.io/instance of the database in this namespace.
 postgresInstance: ""
+# Further keys of the Secret to place in /etc/zonectl, such as the client secret
+# of an organization sign-in, webhook secrets or their CA certificates.
+files: []
+# Exact addresses that management may reach besides the database, for example
+# {cidr: 192.0.2.80/32, port: 443} for the sign-in provider. Everything else
+# stays blocked, including DNS.
+destinations: []
+# Names for those addresses, because the pod cannot ask a DNS server, for
+# example {name: id.example.com, address: 192.0.2.80}.
+hosts: []

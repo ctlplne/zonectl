@@ -20,6 +20,16 @@ Create the site with `zonectl init` using the blank evaluation profile. Retain p
 
 Do not put credentials in Helm values. Make a private values file outside the checkout with the non-sensitive fields `image.repository`, `image.digest` (sha256 plus its colon and 64 lower-case hex digits), `siteSecret` and `postgresInstance`. The image reference must omit a tag. The schema rejects missing values and unknown options.
 
+Three optional lists cover organization sign-in and webhooks. `files` names further keys of the Secret to place in `/etc/zonectl`, such as `login-secret`. `destinations` names single addresses and ports that management may reach. `hosts` gives them names, because the pod cannot ask a DNS server. Everything not listed stays blocked:
+
+```yaml
+files: [login-secret]
+destinations: [{cidr: 192.0.2.80/32, port: 443}]
+hosts: [{name: id.example.com, address: 192.0.2.80}]
+```
+
+For sites in other places, run management here with `"Remote": true` for each site and a worker beside each site's servers. The chart itself does not run workers.
+
 ## Exercise and removal
 
 Only inside the verified guest, set CONTEXT and NS to its dedicated context and namespace, CHART to the verified archive path and VALUES to the settings file. Inspect the rendered resources and confirm that writes are fenced before installation.

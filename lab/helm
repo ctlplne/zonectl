@@ -152,6 +152,22 @@ for x in "inside $decoy 5432" "inside 10.96.0.1 443" "outside $inside 8080"; do
 done
 k exec inside -- nc -z -w 4 127.0.0.1 8080
 echo 'PASS the policy let the pod reach only its database and blocked all incoming traffic. The same connections worked without it'
+# One listed destination opens. Its other ports and everything else stay shut.
+printf 'destinations: [{cidr: %s/32, port: 5432}]\nhosts: [{name: id.example.test, address: %s}]\n' "$decoy" "$decoy" >>"$work/values.yaml"
+helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
+sleep 5
+reach inside "$decoy" 5432
+for x in "inside 10.96.0.1 443" "inside $decoy 5433" "outside $inside 8080"; do
+ set -- $x
+ if reach "$1" "$2" "$3"; then echo "the wider policy allowed $x"; exit 1; fi
+done
+test "$(k get deployment bench-zonectl -o jsonpath='{.spec.template.spec.hostAliases[0].hostnames[0]}')" = id.example.test
+test "$(history)" = "$before"
+values "$old" site-v1
+helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
+sleep 5
+if reach inside "$decoy" 5432; then echo 'the destination stayed open'; exit 1; fi
+echo 'PASS one listed destination opened, nothing else did, and it closed again when it was removed'
 k delete -f lab/helm-policy.yaml --wait=true >/dev/null
 secret site-v2
 values "$new" site-v2

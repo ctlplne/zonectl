@@ -19,6 +19,14 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
+{{- range .Values.destinations }}
+    - to:
+        - ipBlock:
+            cidr: {{ .cidr | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .port }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -44,6 +52,13 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+{{- with .Values.hosts }}
+      hostAliases:
+{{- range . }}
+        - ip: {{ .address | quote }}
+          hostnames: [{{ .name | quote }}]
+{{- end }}
+{{- end }}
       containers:
         - name: management
           image: {{ printf "%s@%s" .Values.image.repository .Values.image.digest | quote }}
@@ -79,3 +94,7 @@ spec:
                 path: server.json
               - key: db-ca.crt
                 path: db-ca.crt
+{{- range .Values.files }}
+              - key: {{ . | quote }}
+                path: {{ . | quote }}
+{{- end }}
