@@ -85,3 +85,29 @@ func TestHeldAddressSurvivesUnrelatedRelease(t *testing.T) {
 		t.Error("accepted a lease on the held address")
 	}
 }
+
+func TestBINDSnapshotIsCompleteButNotManaged(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	req := Request{"printer-07.lab.test", "02:00:00:00:00:07", "facilities", "print", "2027-01-01"}
+	s := Snapshot{DNS: BIND9, Scope: scope, Plan: []Assignment{{Address: "192.0.2.45", Device: "other"}}, Network: DHCP{Prefix: scope.Prefix, Pools: []string{"192.0.2.100 - 192.0.2.149"}, Leases: []Lease{}}}
+	for _, src := range []string{"BIND 9 " + scope.Zone, "BIND 9 " + scope.Reverse, "Kea subnet", "Kea leases"} {
+		s.Sources = append(s.Sources, Source{src, "lab/internal", now, now.Add(time.Minute), ""})
+	}
+	if !s.Complete(now) || s.Managed() {
+		t.Fatal("fresh BIND observations should be complete for reading and never managed")
+	}
+	if _, err := Propose(s, Range{"192.0.2.50", "192.0.2.59"}, nil, req, "dev", "request-1", now); err != ErrReadOnlyZones {
+		t.Fatal("request accepted on read-only zones", err)
+	}
+	mixed := s
+	mixed.DNS = ""
+	if mixed.Complete(now) {
+		t.Fatal("BIND sources accepted as PowerDNS observations")
+	}
+	s.Records = []Record{{Name: "opaque.lab.test.", Type: "TYPE65280", Values: []string{`\# 1 00`}}}
+	for _, f := range s.Findings(now) {
+		if f.Source == PowerDNS {
+			t.Fatal("finding mislabelled as PowerDNS on a BIND site")
+		}
+	}
+}

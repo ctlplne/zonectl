@@ -28,7 +28,7 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 	if s.Network.DDNS {
 		return errors.New("Kea has dynamic DNS enabled. Check ownership of the published records")
 	}
-	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || !s.HasDNSPaths(a, now) {
+	if !s.Managed() || s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || !s.HasDNSPaths(a, now) {
 		return errors.New("incomplete observation coverage")
 	}
 	if s.Network.Options["domain-name-servers"] != client.DNS || s.Network.Options["domain-name"] != client.Domain {

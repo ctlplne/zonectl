@@ -67,7 +67,15 @@ type Answer struct {
 	Status             string
 	Source             Source
 }
+
+// Authoritative zone sources. A snapshot with an empty DNS field came from PowerDNS.
+const (
+	PowerDNS = "PowerDNS"
+	BIND9    = "BIND 9"
+)
+
 type Snapshot struct {
+	DNS         string       `json:",omitempty"`
 	Peer        *KeaPeer     `json:",omitempty"`
 	Replication *Replication `json:",omitempty"`
 	Scope       Scope
@@ -78,6 +86,14 @@ type Snapshot struct {
 	Answers     []Answer
 }
 type Finding struct{ Address, Name, Source, Problem, Action string }
+
+// ZoneSource names the authoritative system that supplied the zone records.
+func (s Snapshot) ZoneSource() string {
+	if s.DNS != "" {
+		return s.DNS
+	}
+	return PowerDNS
+}
 
 var label = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
@@ -183,7 +199,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	}
 	for _, r := range s.Records {
 		if !r.ManagedType {
-			add(Assignment{Name: r.Name}, "PowerDNS", r.Type+" is outside adapter coverage", "Retain this record at the provider.")
+			add(Assignment{Name: r.Name}, s.ZoneSource(), r.Type+" is outside adapter coverage", "Retain this record at the provider.")
 		}
 	}
 	if s.Network.DDNS {
@@ -212,12 +228,12 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 				if r.Name == pair.name && r.Type == pair.typ {
 					found = true
 					if len(r.Values) != 1 || r.Values[0] != pair.want {
-						add(a, "PowerDNS", pair.typ+" differs: "+strings.Join(r.Values, ", "), "Review "+pair.name+" and intended "+pair.want+" with the zone owner.")
+						add(a, s.ZoneSource(), pair.typ+" differs: "+strings.Join(r.Values, ", "), "Review "+pair.name+" and intended "+pair.want+" with the zone owner.")
 					}
 				}
 			}
 			if !found {
-				add(a, "PowerDNS", "No "+pair.typ+" observed", "Confirm coverage before proposing "+pair.want+".")
+				add(a, s.ZoneSource(), "No "+pair.typ+" observed", "Confirm coverage before proposing "+pair.want+".")
 			}
 			for _, ans := range s.Answers {
 				if ans.Name != pair.name || ans.Type != pair.typ {

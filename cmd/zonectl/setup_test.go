@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"zonectl/internal/provider"
 )
 
 func TestInitializeOnceWithPrivateIdentities(t *testing.T) {
@@ -62,5 +65,40 @@ func TestInitializeOnceWithPrivateIdentities(t *testing.T) {
 		if !ok || u.Role != role {
 			t.Fatal("role mismatch")
 		}
+	}
+}
+
+func TestExampleProfilesInitialize(t *testing.T) {
+	for _, name := range []string{"site.json", "site-bind9.json"} {
+		dir := filepath.Join(t.TempDir(), "site")
+		if err := setup([]string{"init", filepath.Join("..", "..", "examples", name), dir}); err != nil {
+			t.Fatal(name, err)
+		}
+	}
+}
+
+func TestBINDSiteRefusesWriteGrantAtStartup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "site")
+	if err := setup([]string{"init", filepath.Join("..", "..", "examples", "site-bind9.json"), dir}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "server.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s Server
+	if err = json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Execution = provider.Grant{Scope: s.Provider.Scope, API: "127.0.0.1:8083", Socket: "/no/socket", Lock: "/no/lock", Exclusive: true}
+	if raw, err = json.Marshal(s); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = run([]string{"serve", path}); !errors.Is(err, provider.ErrReadOnlyBIND) {
+		t.Fatal("server accepted a write grant for BIND zones", err)
 	}
 }

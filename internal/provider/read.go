@@ -21,6 +21,7 @@ import (
 )
 
 type Config struct {
+	BIND                                      *BIND  `json:",omitempty"`
 	PeerSocket                                string `json:",omitempty"`
 	Views                                     []View `json:",omitempty"`
 	Secondary                                 string `json:",omitempty"`
@@ -91,8 +92,14 @@ func (c Config) Validate() error {
 	if c.PeerSocket != "" && (!strings.HasPrefix(c.PeerSocket, "/") || c.PeerSocket == c.Socket) {
 		return errors.New("use a separate absolute peer socket")
 	}
-	api, e := netip.ParseAddrPort(c.API)
-	if e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
+	if c.BIND != nil {
+		if c.API != "" || c.KeyFile != "" || c.Secondary != "" || !strings.HasPrefix(c.Socket, "/") {
+			return errors.New("a BIND 9 site uses only the transfer key, an absolute Kea socket and no PowerDNS or secondary settings")
+		}
+		if e := c.BIND.validate(); e != nil {
+			return e
+		}
+	} else if api, e := netip.ParseAddrPort(c.API); e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
 		return errors.New("expected loopback API, absolute Kea socket and secret file")
 	}
 	observers := []string{c.Authority, c.Resolver}
@@ -142,7 +149,22 @@ func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
+
+// DNSSystem names the authoritative zone source shown with each observation.
+func (c Config) DNSSystem() string {
+	if c.BIND != nil {
+		return ddi.BIND9
+	}
+	return ddi.PowerDNS
+}
 func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error) {
+	if c.BIND != nil {
+		if zone != c.Scope.Zone && zone != c.Scope.Reverse {
+			return nil, errors.New("outside zone")
+		}
+		r, _, err := c.BIND.transfer(ctx, zone)
+		return r, err
+	}
 	data, err := c.power(ctx, http.MethodGet, zone, nil)
 	if err != nil {
 		return nil, err
@@ -341,10 +363,30 @@ func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ
 	m := new(dns.Msg).SetQuestion(name, typ)
 	m.RecursionDesired = !authoritative
 	client := dns.Client{Timeout: 2 * time.Second}
+	// Ask the BIND authority with the view key so its answer comes from the
+	// same view as the transfer. The resolver is asked as an ordinary client.
+	signed := authoritative && c.BIND != nil
+	sign := func() {}
+	if signed {
+		key, err := c.BIND.readKey()
+		if err != nil {
+			a.Source.Problem = "Missing TSIG key"
+			return a
+		}
+		// Sending removes the signature record, so sign again before a retry.
+		sign = func() { m.SetTsig(key.name, key.algorithm, 300, time.Now().Unix()) }
+		client.TsigSecret = map[string]string{key.name: key.secret}
+	}
+	sign()
 	r, _, err := client.ExchangeContext(ctx, m, addr)
 	if err == nil && r.Truncated {
 		client.Net = "tcp"
+		sign()
 		r, _, err = client.ExchangeContext(ctx, m, addr)
+	}
+	if err == nil && signed && r.IsTsig() == nil {
+		a.Source.Problem = "Unsigned authority response"
+		return a
 	}
 	if err != nil || r.Truncated || !r.Response || len(r.Question) != 1 || r.Question[0] != m.Question[0] || (authoritative && !r.Authoritative) || (!authoritative && !r.RecursionAvailable) || (r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError) {
 		a.Source.Problem = "No usable DNS response"
@@ -394,6 +436,9 @@ func negativeTTL(name string, response *dns.Msg) *uint32 {
 }
 func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot {
 	s := ddi.Snapshot{Scope: c.Scope, Plan: plan}
+	if c.BIND != nil {
+		s.DNS = ddi.BIND9
+	}
 	read := func(system string, f func() error) {
 		src := c.source(system)
 		if err := f(); err != nil {
@@ -402,7 +447,7 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 		s.Sources = append(s.Sources, src)
 	}
 	for _, z := range []string{c.Scope.Zone, c.Scope.Reverse} {
-		read("PowerDNS "+z, func() error { r, e := c.ReadZone(ctx, z); s.Records = append(s.Records, r...); return e })
+		read(c.DNSSystem()+" "+z, func() error { r, e := c.ReadZone(ctx, z); s.Records = append(s.Records, r...); return e })
 	}
 	read("Kea subnet", func() error { n, e := c.Network(ctx); s.Network = n; return e })
 	read("Kea leases", func() error { leases, e := c.Leases(ctx); s.Network.Leases = leases; return e })

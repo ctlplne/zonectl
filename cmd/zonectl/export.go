@@ -49,6 +49,9 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 				"Provider credentials, signing material, server defaults, hook settings and transfer policy are not portable.",
 				"The DHCP profile includes IPv4 subnet, pools, MAC reservations, timers and local domain and resolver options only.",
 			}}
+		if !snap.Managed() {
+			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from one BIND 9 view by signed transfer. named.conf, other views, ACLs, TSIG keys, DNSSEC and zone options are not exported. Reconstruction produces PowerDNS zones only.")
+		}
 		if snap.Network.DDNS {
 			bundle.Exceptions = append(bundle.Exceptions, "Kea dynamic DNS is enabled. Rebuild update policy and key references separately. Reconcile live leases and DNS before importing any lease-driven records.")
 		}

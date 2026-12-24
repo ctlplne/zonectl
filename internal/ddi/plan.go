@@ -69,6 +69,9 @@ func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now ti
 	return nil
 }
 
+// ErrReadOnlyZones rejects requests on a site whose zones zonectl only observes.
+var ErrReadOnlyZones = errors.New("this site's BIND 9 zones are read-only. Request the device on a managed PowerDNS site")
+
 func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string) (Plan, error) {
 	var plan Plan
 	if err := s.Scope.Validate(); err != nil {
@@ -83,6 +86,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	missing := errors.New("refresh the complete address plan and serving sources before allocation")
 	if len(s.Plan) == 0 || !s.Complete(now) {
 		return plan, missing
+	}
+	if !s.Managed() {
+		return plan, ErrReadOnlyZones
 	}
 	if s.Network.DDNS {
 		return plan, errors.New("Kea has dynamic DNS enabled. Reconcile DNS ownership before requesting a static device")

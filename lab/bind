@@ -1,0 +1,240 @@
+#!/bin/sh
+# Read-only BIND 9 qualification. Run after a fresh ./lab/run. Synthetic zones only.
+# BIND runs inside the service guest's network namespace on the overlay address,
+# so no member joins the internal bridge and nothing is published on the host.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+bind=zonectl-ddi-bind
+image=internetsystemsconsortium/bind9@sha256:978201d91548ec63c3b1c1befd5e6a3c9fa127f79f9058fd82d8e3493fe90ce1
+test "$(docker inspect --format '{{.Config.Image}}' "$server")" = zonectl-lab:bookworm
+if docker inspect --type container "$bind" >/dev/null 2>&1; then
+ echo "A container named $bind exists. Check its labels before running ./lab/run clean." >&2
+ exit 1
+fi
+docker exec "$server" test ! -e /run/zc/config.powerdns
+docker exec "$server" rm -f /run/bind-phase-1 /run/bind-phase-2 /run/bind-phase-3
+start=$(date +%s)
+docker run -d --rm --pull never --platform linux/amd64 --name "$bind" --label org.zonectl.lab=isolated-v1 \
+ --network "container:$server" --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
+ --entrypoint sleep "$image" 1800 >/dev/null
+cleanup(){
+ docker exec "$server" sh -c '
+  if [ -f /run/zc/config.powerdns ]; then
+   kill "$(cat /run/api.pid)" 2>/dev/null || true
+   test ! -f /run/recursor-bind.pid || kill "$(cat /run/recursor-bind.pid)" 2>/dev/null || true
+   mv /run/zc/config.powerdns /run/zc/config
+   sleep 1
+   sh /lab/api
+  fi' || true
+ docker rm -f -v "$bind" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}} {{index .Config.Labels "org.zonectl.lab"}}' "$bind")" = "container:$(docker inspect --format '{{.Id}}' "$server") 0 isolated-v1"
+docker exec "$bind" sh -ec '
+umask 027
+cd /etc/bind
+tsig-keygen -a hmac-sha256 internal-view >internal.key
+tsig-keygen -a hmac-sha256 guest-view >guest.key
+tsig-keygen -a hmac-sha256 internal-view >forged.key
+mkdir guest internal
+cat >named.conf <<END
+include "/etc/bind/internal.key";
+include "/etc/bind/guest.key";
+options {
+ directory "/var/cache/bind";
+ listen-on port 5400 { 192.0.2.10; };
+ listen-on-v6 { none; };
+ recursion no;
+ allow-recursion { none; };
+ allow-update { none; };
+ allow-transfer { none; };
+ notify no;
+ dnssec-validation no;
+};
+controls { };
+view "guest" {
+ match-clients { key guest-view; };
+ allow-transfer { key guest-view; };
+ zone "lab.test" { type primary; file "/etc/bind/guest/lab.test"; };
+ zone "2.0.192.in-addr.arpa" { type primary; file "/etc/bind/guest/reverse"; };
+};
+view "internal" {
+ match-clients { key internal-view; !key guest-view; 192.0.2.0/24; };
+ allow-transfer { key internal-view; };
+ zone "lab.test" { type primary; file "/etc/bind/internal/lab.test"; };
+ zone "2.0.192.in-addr.arpa" { type primary; file "/etc/bind/internal/reverse"; };
+};
+END
+soa() { printf "\$TTL 60\n@ IN SOA ns.lab.test. hostmaster.lab.test. %s 3600 600 86400 30\n@ IN NS ns.lab.test.\n" "$1"; }
+{ soa 2026122401; printf "ns IN A 192.0.2.10\nplotter 20 IN A 192.0.2.46\nowner 20 IN TXT \"preserve\"\nshared IN A 192.0.2.60\nshared IN A 192.0.2.61\nopaque IN TYPE65280 \\\\# 3 010203\nalias IN CNAME plotter\n"; } >internal/lab.test
+{ soa 2026122401; printf "45 IN PTR unexpected.lab.test.\n"; } >internal/reverse
+{ soa 2026122402; printf "ns IN A 192.0.2.10\nplotter 20 IN A 192.0.2.48\n"; } >guest/lab.test
+{ soa 2026122402; printf "45 IN PTR plotter.lab.test.\n"; } >guest/reverse
+chgrp -R bind /etc/bind
+named-checkconf -z /etc/bind/named.conf >/dev/null
+find /etc/bind -type f | sort | xargs sha256sum >/tmp/fixture.sha256
+'
+docker exec -d "$bind" named -u bind -g -c /etc/bind/named.conf
+# Hand the view keys to the zonectl runtime user without writing them on the host.
+for k in internal guest forged; do
+ docker exec "$bind" cat "/etc/bind/$k.key" | docker exec -i "$server" sh -c 'umask 077; cat >"/run/zc/bind-$1.key"; chown zonectl_runtime "/run/zc/bind-$1.key"' sh "$k"
+done
+docker exec -i -e START="$start" "$server" sh -es <<'INNER'
+umask 077
+for i in $(seq 1 30); do
+ if dig +tries=1 +time=1 -p 5400 @192.0.2.10 lab.test SOA +short | grep -q 2026122401; then break; fi
+ sleep 1
+done
+# BIND listens only on the overlay address. The service guest already had no default route.
+test "$(ss -Hltn 'sport = :5400' | awk '{print $4}' | sort -u)" = 192.0.2.10:5400
+test -z "$(ip -4 route show default; ip -6 route show default)"
+# Unsigned transfer is refused. Unsigned queries reach the internal view.
+dig +tries=1 +time=2 -p 5400 @192.0.2.10 lab.test AXFR | grep -q 'Transfer failed'
+test "$(dig +short +tries=1 -p 5400 @192.0.2.10 plotter.lab.test A)" = 192.0.2.46
+mkdir -p /run/pdns-recursor-bind
+cat >/run/pdns-recursor-bind/recursor.conf <<END
+local-address=192.0.2.10
+local-port=5301
+socket-dir=/run/pdns-recursor-bind
+allow-from=192.0.2.0/24
+forward-zones=lab.test=192.0.2.10:5400,2.0.192.in-addr.arpa=192.0.2.10:5400,.=192.0.2.10:5400
+dnssec=process-no-validate
+hint-file=no
+dont-query=
+security-poll-suffix=
+max-negative-ttl=5
+END
+pdns_recursor --config-dir=/run/pdns-recursor-bind --daemon=no >/run/recursor-bind.log 2>&1 &
+echo $! >/run/recursor-bind.pid
+for i in $(seq 1 15); do
+ if test "$(dig +short +tries=1 +time=1 -p 5301 @192.0.2.10 plotter.lab.test A)" = 192.0.2.46; then break; fi
+ sleep 1
+done
+# Replace the PowerDNS site with a BIND 9 site on the same Kea subnet.
+cp -p /run/zc/config /run/zc/config.powerdns
+cat >/run/bind-lib.sh <<'LIB'
+site(){
+ jq --arg key "/run/zc/bind-$1.key" '.Provider |= (.BIND={Transfer:"192.0.2.10:5400",KeyFile:$key} | .API="" | .KeyFile="" | .Authority="192.0.2.10:5400" | .Resolver="192.0.2.10:5301" | .Scope.Site="bind-bench")' /run/zc/config.powerdns >/run/zc/config.next
+ chown zonectl_runtime /run/zc/config.next
+ mv /run/zc/config.next /run/zc/config
+ kill "$(cat /run/api.pid)"
+ sleep 1
+ sh /lab/api
+ for i in $(seq 1 15); do
+  if zonectl identity >/dev/null 2>&1; then return; fi
+  sleep 1
+ done
+ cat /run/api.log; exit 1
+}
+observed(){ dig +short +tries=1 -p 5400 @192.0.2.10 lab.test SOA; dig +short +tries=1 -p 5400 @192.0.2.10 2.0.192.in-addr.arpa SOA; }
+LIB
+. /run/bind-lib.sh
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+site internal
+observed >/run/bind-before
+zonectl history >/run/bind-h0
+zonectl preview /lab/plan.csv >/run/bind-preview
+zonectl history | cmp /run/bind-h0 -
+zonectl refresh /lab/plan.csv >/dev/null
+zonectl inventory >/run/bind-inventory
+first=$(($(date +%s)-START))
+jq -e '
+ .Snapshot.DNS=="BIND 9" and
+ ([.Snapshot.Sources[].System]==["BIND 9 lab.test.","BIND 9 2.0.192.in-addr.arpa.","Kea subnet","Kea leases"]) and
+ all(.Snapshot.Sources[]; .Problem=="") and
+ ([.Snapshot.Records[]|select(.Name=="shared.lab.test." and .Type=="A")|.Values|sort]==[["192.0.2.60","192.0.2.61"]]) and
+ ([.Snapshot.Records[]|select(.Type=="TYPE65280")|.Values]==[["\\# 3 010203"]]) and
+ ([.Snapshot.Records[]|select(.Type=="CNAME")|.Values]==[["plotter.lab.test."]]) and
+ (.Snapshot.Answers|length)==4 and
+ all(.Snapshot.Answers[]; .Source.Problem=="" and .Status=="NOERROR" and
+  ((.Type=="A" and .Values==["192.0.2.46"]) or (.Type=="PTR" and .Values==["unexpected.lab.test."]))) and
+ any(.Findings[]; .Source=="BIND 9" and (.Problem|contains("A differs"))) and
+ any(.Findings[]; .Source=="BIND 9" and (.Problem|contains("PTR differs"))) and
+ any(.Findings[]; .Source=="BIND 9" and (.Problem|contains("TYPE65280"))) and
+ any(.Findings[]; .Problem|contains("Reservation differs")) and
+ all(.Findings[]; .Source!="PowerDNS")
+' /run/bind-inventory >/dev/null
+echo "PASS internal view by signed transfer, shared, alias and unknown records, both lookups and labelled findings. First discrepancy ${first}s from guest start"
+zonectl search plotter | jq -e 'any(.Entries[]; .Kind=="BIND 9")' >/dev/null
+echo '{"Block":"site","Bits":32,"Used":"","Excluded":"","Target":"","TargetUsed":""}' | zonectl capacity - | jq -e '.Mode=="site" and .Blocked!="0"' >/dev/null
+zonectl export >/run/bind-export.json
+jq -e '.Inventory.DNS=="BIND 9" and any(.Exceptions[]; contains("BIND 9 view")) and any(.Exceptions[]; contains("TYPE65280"))' /run/bind-export.json >/dev/null
+echo 'PASS search, capacity and export from read-only zones'
+h1=$(zonectl history | jq length)
+request='{"ID":"bind-printer","Request":{"Name":"printer-07.lab.test","Device":"02:00:00:00:00:07","Owner":"Facilities","Reason":"new device","RetireOn":"2099-01-01"}}'
+if echo "$request" | ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request - >/run/bind-request 2>&1; then echo 'request accepted on BIND zones'; exit 1; fi
+grep -q 'read-only' /run/bind-request
+test "$(zonectl changes | jq length)" = 0
+test "$(zonectl history | jq length)" = "$h1"
+echo 'PASS device request refused before any claim on read-only zones'
+# A key with the right name and a different secret must not read the view.
+cp /run/zc/bind-internal.key /run/zc/bind-good.key
+cp /run/zc/bind-forged.key /run/zc/bind-internal.key
+zonectl refresh /lab/plan.csv >/dev/null
+zonectl inventory >/run/bind-forged
+jq -e '[.Snapshot.Sources[0,1].Problem]==["zone transfer signature rejected","zone transfer signature rejected"] and any(.Findings[]; .Problem|startswith("Unavailable"))' /run/bind-forged >/dev/null
+if zonectl export >/dev/null 2>&1; then echo 'export during forged key'; exit 1; fi
+if echo "$request" | ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request - >/dev/null 2>&1; then exit 1; fi
+cp /run/zc/bind-good.key /run/zc/bind-internal.key
+echo 'PASS forged key rejected without treating the view as empty'
+echo "$(date +%s)" >/run/bind-outage
+touch /run/bind-phase-1
+INNER
+docker exec "$server" test -f /run/bind-phase-1
+docker exec "$bind" pkill -x named
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+for i in $(seq 1 10); do
+ if ! dig +tries=1 +time=1 -p 5400 @192.0.2.10 lab.test SOA >/dev/null 2>&1; then break; fi
+ sleep 1
+done
+zonectl refresh /lab/plan.csv >/dev/null
+zonectl inventory | jq -e '[.Snapshot.Sources[0,1].Problem]==["BIND 9 unavailable","BIND 9 unavailable"] and any(.Snapshot.Answers[]; .Source.Problem!="")' >/dev/null
+if zonectl export >/dev/null 2>&1; then echo 'export during outage'; exit 1; fi
+# Kea and the PowerDNS site's services are untouched.
+test "$(dig +short +tries=1 @192.0.2.10 plotter.lab.test A)" = 192.0.2.46
+echo 'PASS BIND outage reported as unavailable, export refused and other services kept serving'
+touch /run/bind-phase-2
+INNER
+docker exec "$server" test -f /run/bind-phase-2
+docker exec -d "$bind" named -u bind -g -c /etc/bind/named.conf
+docker exec -i -e START="$start" "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+for i in $(seq 1 30); do
+ if dig +tries=1 +time=1 -p 5400 @192.0.2.10 lab.test SOA +short | grep -q 2026122401; then break; fi
+ sleep 1
+done
+zonectl refresh /lab/plan.csv >/dev/null
+zonectl inventory | jq -e 'all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
+echo "PASS recovered $(($(date +%s)-$(cat /run/bind-outage)))s after the BIND outage began"
+. /run/bind-lib.sh
+# The guest key selects the other view for both transfer and authority lookups.
+site guest
+zonectl refresh /lab/plan.csv >/dev/null
+zonectl inventory >/run/bind-guest
+jq -e '
+ all(.Snapshot.Sources[]; .Problem=="") and
+ ([.Snapshot.Records[]|select(.Name=="plotter.lab.test." and .Type=="A")|.Values]==[["192.0.2.48"]]) and
+ ([.Snapshot.Records[]|select(.Type=="TXT" or .Type=="TYPE65280")]|length)==0 and
+ any(.Snapshot.Answers[]; (.Server|startswith("authority")) and .Type=="A" and .Values==["192.0.2.48"]) and
+ any(.Snapshot.Answers[]; (.Server|startswith("resolver")) and .Type=="A" and .Values==["192.0.2.46"])
+' /run/bind-guest >/dev/null
+echo 'PASS guest key reads only the guest view and the resolver still shows the internal answer'
+observed | cmp /run/bind-before -
+touch /run/bind-phase-3
+INNER
+docker exec "$server" test -f /run/bind-phase-3
+docker exec "$bind" sh -c 'find /etc/bind -type f | sort | xargs sha256sum | cmp /tmp/fixture.sha256 -'
+for file in bind-inventory bind-export.json; do
+ kind=inventory
+ if [ "$file" = bind-export.json ]; then kind=export; fi
+ docker exec "$server" cat "/run/$file" | ruby api/response.rb "$kind"
+done
+echo 'PASS BIND serials and fixture files unchanged'
+cleanup
+trap - EXIT
+./lab/run verify
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -ec 'for i in $(seq 1 15); do zonectl inventory >/dev/null 2>&1 && exit; sleep 1; done; exit 1'
+echo 'PASS original PowerDNS site restored and BIND guest removed'

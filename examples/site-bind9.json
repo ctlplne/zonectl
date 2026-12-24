@@ -1,0 +1,10 @@
+{
+  "Scope": {
+    "Tenant": "example", "Site": "bind-bench", "Domain": "default", "View": "internal",
+    "Prefix": "192.0.2.0/24", "Zone": "lab.test.", "Reverse": "2.0.192.in-addr.arpa.", "SubnetID": 7
+  },
+  "BIND": {"Transfer": "127.0.0.1:5400", "KeyFile": "/run/zonectl/internal-view.key"},
+  "Socket": "/run/zonectl/kea-readonly.sock",
+  "Authority": "127.0.0.1:5400",
+  "Resolver": "127.0.0.1:5301"
+}

@@ -89,11 +89,15 @@ func ReservationDigest(n DHCP, a Assignment) (string, error) {
 	}
 	return digest, nil
 }
+
+// Complete requires fresh forward and reverse zones from the snapshot's zone
+// source, the Kea subnet and its leases. Use Managed before any change.
 func (s Snapshot) Complete(now time.Time) bool {
 	if s.PeerProblem(now) != "" || s.ReplicaProblem(now) != "" || len(s.Sources) != 4 || s.Network.Prefix != s.Scope.Prefix || s.Network.Leases == nil {
 		return false
 	}
-	expected := []string{"PowerDNS " + s.Scope.Zone, "PowerDNS " + s.Scope.Reverse, "Kea subnet", "Kea leases"}
+	zones := s.ZoneSource()
+	expected := []string{zones + " " + s.Scope.Zone, zones + " " + s.Scope.Reverse, "Kea subnet", "Kea leases"}
 	for i, src := range s.Sources {
 		if !src.Fresh(now) || src.System != expected[i] || src.Location != s.Scope.Site+"/"+s.Scope.View {
 			return false
@@ -101,9 +105,14 @@ func (s Snapshot) Complete(now time.Time) bool {
 	}
 	return true
 }
+
+// Managed reports whether zonectl can write this snapshot's zones.
+// BIND 9 zones are observed only, so no change can be planned or verified.
+func (s Snapshot) Managed() bool { return s.DNS == "" }
+
 func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
 	a := p.Claim
-	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || s.Network.DDNS || verified.DDNS || seconds < 1 || strings.TrimSpace(reason) == "" || p.Retirement != nil {
+	if !s.Managed() || s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) || s.Network.DDNS || verified.DDNS || seconds < 1 || strings.TrimSpace(reason) == "" || p.Retirement != nil {
 		return Plan{}, ErrDrift
 	}
 	digest, err := ReservationDigest(verified, a)

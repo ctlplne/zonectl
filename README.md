@@ -65,6 +65,16 @@ To add tags, append a fifth column called `tags` to the CSV. Use up to 32 space-
 
 Run `./lab/search` after `./lab/browser journey` to check direct and related results, preview isolation, keyboard navigation and disconnect. Follow with `./lab/export`, `./lab/proof`, `./lab/run clean` and `./lab/restore` to compare the tagged plan after a clean reconstruction.
 
+## Read zones from an existing BIND 9 server
+
+A BIND 9 site reads the forward and reverse zones of one view, compares them with the Kea subnet and the address plan, and never writes to BIND. Use [the BIND example profile](examples/site-bind9.json) with `zonectl init`. Replace `API` and `KeyFile` with a `BIND` object. Set `Transfer` to the server's literal address and port. Set `KeyFile` to an owner-only key written by `tsig-keygen`. The key selects the view. Only `hmac-sha256`, `hmac-sha384` and `hmac-sha512` are accepted. Point `Authority` at the same server and `Resolver` at the resolver your clients use.
+
+On the BIND server, allow transfers of both zones to that key only. Put the key first in the view's `match-clients`. zonectl reads each zone with a full transfer (AXFR). Every message must carry a valid signature, and the zone must begin and end with the same SOA serial. It signs its authority lookups with the same key, so both come from one view. Resolver lookups are unsigned, like a normal client's. A missing key, refused transfer, forged signature or unreachable server marks the source unavailable. It never treats the view as empty.
+
+Search, capacity planning and export work on a BIND site. Device requests are refused before any address is claimed, and a write grant is rejected at startup. Export records that named.conf, other views, ACLs, keys, DNSSEC settings and zone options are not included. Records of other types, including unknown types in RFC 3597 form, appear as findings and are preserved at the provider.
+
+Run `./lab/bind` after a fresh `./lab/run`. It starts the pinned ISC BIND 9.20 image with no capabilities except those needed to drop privileges. It shares the service guest's network namespace and listens only on the overlay address. The test checks both views, a forged key, a BIND outage, recovery, the refused request and unchanged zone serials. It then restores the PowerDNS site and removes the BIND guest.
+
 ## Plan address space
 
 Open **Plan address space**. Enter a block and the prefix length of each unit to count. For example, use 64 to count /64s inside a /48. A used address anywhere in a unit blocks that whole unit. Overlapping inputs count once. Use **Calculate capacity** to see totals, the first gap and both halves of the block. A gap means the inputs did not cover that unit. The preview does not reserve it or grant permission to use it.

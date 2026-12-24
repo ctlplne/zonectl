@@ -18,6 +18,9 @@ type Grant struct {
 }
 
 func (c Config) Writer(g Grant) (Config, error) {
+	if c.BIND != nil {
+		return Config{}, ErrReadOnlyBIND
+	}
 	if c.PeerSocket != "" {
 		return Config{}, errors.New("redundant DHCP is read-only")
 	}

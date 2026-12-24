@@ -133,7 +133,7 @@ func inventorySearch(s ddi.Snapshot, jobs []store.Work, query string, now time.T
 	for _, r := range s.Records {
 		detail := fmt.Sprintf("%s · TTL %d", r.Type, r.TTL)
 		if r.Type != "A" && r.Type != "AAAA" && r.Type != "PTR" {
-			add("PowerDNS", detail, "", ddi.Assignment{Name: r.Name})
+			add(s.ZoneSource(), detail, "", ddi.Assignment{Name: r.Name})
 			continue
 		}
 		for group, values := range [][]string{r.Values, r.Disabled} {
@@ -148,7 +148,7 @@ func inventorySearch(s ddi.Snapshot, jobs []store.Work, query string, now time.T
 				if group == 1 {
 					d += " · disabled"
 				}
-				add("PowerDNS", d, "", a)
+				add(s.ZoneSource(), d, "", a)
 			}
 		}
 	}
