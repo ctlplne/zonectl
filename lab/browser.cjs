@@ -68,7 +68,10 @@ async function main() {
     await page.locator('#proposals > details > summary').filter({hasText:'proposed'}).click()
     assert.equal(await page.locator('#request-panel').isVisible(),false)
     assert.equal(await page.locator('#observer').isVisible(),false)
-    assert.equal(await page.locator('#proposals button').count(),0)
+    // Nothing may be approved or applied here. Giving up a claim writes nothing.
+    const may={developer:['Cancel this request'],reviewer:['Reject this request'],client:[]}[role]
+    assert.deepEqual(await page.locator('#proposals button').allInnerTexts(),may)
+    assert.equal(await page.locator('#bulk-panel').isVisible(),false)
     assert.equal(await page.locator('#proposals tbody tr').count(),4)
    }
    console.log('PASS dynamic ownership warning, visible history and no competing role controls')
