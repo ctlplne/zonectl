@@ -96,6 +96,7 @@ async function run(){
     const field=page.locator(selector)
     if(!await field.isVisible()||!fs.existsSync('/tmp/'+name))return {error:'The file or its visible upload field is missing.'}
     await field.setInputFiles('/tmp/'+name)
+    return {text:(line==='plan'?'Attached the address plan. Select Preview or Save observations.':'Attached the client report. Select Verify observations to submit it.')+'\n'+await status()}
    }else if(line!=='status')return {error:'Unknown command. Type help.'}
    return {text:await status(),file}
   }

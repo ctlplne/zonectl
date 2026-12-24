@@ -47,7 +47,7 @@ paths:
                 type: array
                 items:
                   type: object
-                  required: [ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role, Problem, Saved, Current, Devices, Held, Findings, Changes, Attention, Next]
+                  required: [ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role, Problem, Saved, Current, Devices, Held, Findings, Changes, Attention, Frozen, Next]
                   properties:
                     ID: {type: string, pattern: '^[0-9a-f]{12}$'}
                     Tenant: {type: string}
@@ -66,6 +66,7 @@ paths:
                     Findings: {type: integer, minimum: 0, description: Findings at the time of the saved observation}
                     Changes: {type: object, additionalProperties: {type: integer, minimum: 1}, description: Number of changes in each state}
                     Next: {type: string}
+                    Frozen: {type: string, description: Reason that no new change may start or an empty string}
                     Attention:
                       type: array
                       items:
@@ -195,6 +196,113 @@ paths:
                 Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
       responses:
         '200': {$ref: '#/components/responses/Inventory'}
+        default: {$ref: '#/components/responses/Error'}
+  /windows:
+    get:
+      operationId: windows
+      summary: List change freezes and scheduled changes
+      responses:
+        '200':
+          description: Rebuilt from the event history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Now, Active, Freezes, Schedules]
+                properties:
+                  Now: {type: string, format: date-time}
+                  Active:
+                    description: Freeze in force or null
+                    anyOf: [{$ref: '#/components/schemas/Freeze'}, {type: 'null'}]
+                  Freezes: {type: array, items: {$ref: '#/components/schemas/Freeze'}}
+                  Schedules: {type: array, items: {$ref: '#/components/schemas/Schedule'}}
+        default: {$ref: '#/components/responses/Error'}
+  /freeze:
+    post:
+      operationId: freeze
+      summary: Operator or approver stops new changes at this site for up to 90 days
+      description: A change that already wrote to a provider may finish. Repeating the same request is safe.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID, From, Until, Reason]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+                From: {type: string, format: date-time}
+                Until: {type: string, format: date-time}
+                Reason: {type: string, minLength: 1, maxLength: 500}
+      responses:
+        '200':
+          description: The recorded freeze
+          content: {application/json: {schema: {$ref: '#/components/schemas/Freeze'}}}
+        default: {$ref: '#/components/responses/Error'}
+  /unfreeze:
+    post:
+      operationId: unfreeze
+      summary: Approver lifts a freeze early and records why
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID, Reason]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+                Reason: {type: string, minLength: 1, maxLength: 500}
+      responses:
+        '200':
+          description: The lifted freeze
+          content: {application/json: {schema: {$ref: '#/components/schemas/Freeze'}}}
+        default: {$ref: '#/components/responses/Error'}
+  /schedule:
+    post:
+      operationId: schedule
+      summary: Operator schedules one approved revision
+      description: The change starts inside the window or not at all. The window is at most 7 days long and starts within 90 days.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID, Revision, Start, Until]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+                Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                Start: {type: string, format: date-time}
+                Until: {type: string, format: date-time}
+      responses:
+        '200':
+          description: The recorded schedule
+          content: {application/json: {schema: {$ref: '#/components/schemas/Schedule'}}}
+        default: {$ref: '#/components/responses/Error'}
+  /unschedule:
+    post:
+      operationId: unschedule
+      summary: Operator or approver cancels an open schedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID, Revision, Reason]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+                Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                Reason: {type: string, minLength: 1, maxLength: 500}
+      responses:
+        '200':
+          description: The cancelled schedule
+          content: {application/json: {schema: {$ref: '#/components/schemas/Schedule'}}}
         default: {$ref: '#/components/responses/Error'}
   /capacity:
     post:
@@ -672,6 +780,30 @@ components:
               Start: {type: integer, description: Client last transaction time in epoch seconds}
               End: {type: integer, description: Lease or probation expiry in epoch seconds}
               State: {type: integer, description: 'Kea state. 0 active, 1 declined, 2 expired and reclaimed.'}
+    Freeze:
+      type: object
+      required: [ID, Reason, By, From, Until]
+      properties:
+        ID: {$ref: '#/components/schemas/ID'}
+        Reason: {type: string}
+        By: {type: string}
+        From: {type: string, format: date-time}
+        Until: {type: string, format: date-time}
+        LiftedBy: {type: string}
+        LiftedCause: {type: string}
+    Schedule:
+      type: object
+      required: [ID, Revision, By, Start, Until, State, Attempts]
+      properties:
+        ID: {$ref: '#/components/schemas/ID'}
+        Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+        By: {type: string, description: Operator whose authority the change runs with}
+        Start: {type: string, format: date-time}
+        Until: {type: string, format: date-time}
+        State: {type: string, enum: [waiting, running, finished, stopped, missed, cancelled]}
+        Attempts: {type: integer, minimum: 0}
+        Tried: {type: string, format: date-time}
+        Last: {type: string, description: Result of the last attempt or the reason it ended}
     IPAM:
       type: object
       description: One complete read of an external address plan. Occupied space is never allocated.

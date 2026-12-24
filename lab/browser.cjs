@@ -60,6 +60,8 @@ async function main() {
    assert.match(await page.locator('#findings').innerText(),/Kea DDNS/)
    for(const role of ['developer','reviewer','client']){
     await page.goto('http://127.0.0.1:8771/')
+    const leave=page.getByRole('button',{name:'Disconnect',exact:true})
+    if(await leave.isVisible())await leave.click()
     await page.getByLabel('Access token').fill(readFileSync('/tmp/'+role,'utf8').trim())
     await page.getByRole('button',{name:'Connect',exact:true}).click()
     await page.locator('#message').filter({hasText:'findings at last check'}).waitFor()
@@ -142,6 +144,8 @@ async function main() {
   }
   if(process.argv[2]==='proposals'){
    const login=async name=>{
+    const leave=page.getByRole('button',{name:'Disconnect',exact:true})
+    if(await leave.isVisible())await leave.click()
     await page.getByLabel('Access token').fill(readFileSync('/tmp/'+name,'utf8').trim())
     await page.getByRole('button',{name:'Connect',exact:true}).click()
    }

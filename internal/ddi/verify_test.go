@@ -1,15 +1,16 @@
 package ddi
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestVerificationEvidence(t *testing.T) {
-	now := time.Unix(1000, 0)
+	now := time.Unix(100000, 0)
 	a := Assignment{Address: "192.0.2.50", Name: "printer.lab.test.", Device: "02:00:00:00:00:07", Owner: "Facilities"}
 	p := Plan{ID: "printer-1", Claim: a, Scope: scope}
-	c := ClientReport{ID: p.ID, Revision: Fingerprint(p), Device: a.Device, Address: a.Address, DNS: "192.0.2.10", Domain: "lab.test", Forward: a.Address, Reverse: a.Name, Location: "lab/internal", Bound: 990, Renewed: 998, Queried: 999, Lifetime: 30}
+	c := ClientReport{ID: p.ID, Revision: Fingerprint(p), Device: a.Device, Address: a.Address, DNS: "192.0.2.10", Domain: "lab.test", Forward: a.Address, Reverse: a.Name, Location: "lab/internal", Bound: 99990, Renewed: 99998, Queried: 99999, Lifetime: 30}
 	s := Snapshot{Scope: scope, Network: DHCP{Prefix: scope.Prefix, Reservations: []Assignment{a}, ReservationDigests: []string{"reservation"}, Options: map[string]string{"domain-name": "lab.test", "domain-name-servers": "192.0.2.10"}}}
 	for _, name := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
 		s.Sources = append(s.Sources, Source{name, c.Location, now, now.Add(time.Second), ""})
@@ -24,7 +25,7 @@ func TestVerificationEvidence(t *testing.T) {
 	if verify() == nil {
 		t.Fatal("reservation alone passed")
 	}
-	s.Network.Leases = []Lease{{a.Address, a.Device, 997, 1027, 0}}
+	s.Network.Leases = []Lease{{a.Address, a.Device, 99997, 100027, 0}}
 	if err := verify(); err != nil {
 		t.Fatal(err)
 	}
@@ -56,11 +57,51 @@ func TestVerificationEvidence(t *testing.T) {
 			s = orig
 		})
 	}
-	c.Renewed = 990
-	if verify() == nil {
-		t.Fatal("no renewal")
+	// A device on a real network renews every few hours. An older renewal is
+	// fine while Kea still shows this device on this address.
+	good, lease := c, s.Network.Leases[0]
+	c.Lifetime, c.Bound, c.Renewed, c.Queried = 28800, 79000, 93400, 100000-120
+	s.Network.Leases = []Lease{{a.Address, a.Device, 93400, 122200, 0}}
+	if err := verify(); err != nil {
+		t.Fatal("refused a renewal from two hours ago on an eight hour lease", err)
 	}
-	c.Renewed = 998
+	s.Network.Leases = []Lease{{a.Address, a.Device, 99900, 128700, 0}}
+	if err := verify(); err != nil {
+		t.Fatal("refused a client that renewed again after its report", err)
+	}
+	for why, lease := range map[string]Lease{
+		"live lease differs":  {a.Address, a.Device, 90000, 118800, 0}, // older than the report
+		"live lease":          {a.Address, "02:00:00:00:00:99", 99900, 128700, 0},
+		"live lease differs ": {a.Address, a.Device, 71000, 99800, 0}, // expired
+	} {
+		s.Network.Leases = []Lease{lease}
+		if err := verify(); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(why)) {
+			t.Fatal(why, err)
+		}
+	}
+	s.Network.Leases = []Lease{lease}
+	for why, alter := range map[string]func(){
+		"121 seconds old":     func() { c.Bound, c.Renewed, c.Queried = 99800, 99870, 99879 },
+		"has not renewed":     func() { c.Renewed = 99990 },
+		"had run out":         func() { c.Bound, c.Renewed, c.Queried = 99900, 99960, 99990 },
+		"out of order":        func() { c.Queried = 100001 },
+		"received 192.0.2.77": func() { c.Address = "192.0.2.77" },
+		"another device":      func() { c.Device = "02:00:00:00:00:99" },
+		"another change":      func() { c.Revision = "old" },
+		"another site":        func() { c.Location = "annex/internal" },
+		"another DNS server":  func() { c.DNS = "192.0.2.9" },
+		"forward lookup":      func() { c.Forward = "192.0.2.77" },
+		"reverse lookup":      func() { c.Reverse = "other.lab.test." },
+		"another domain name": func() { c.Domain = "corp.test" },
+		"no lease times":      func() { c.Lifetime = 0 },
+	} {
+		c = good
+		alter()
+		if err := verify(); err == nil || !strings.Contains(err.Error(), why) {
+			t.Fatal("wanted", why, "got", err)
+		}
+	}
+	c = good
 	s.Answers[0].Source.Problem = "offline"
 	if verify() == nil {
 		t.Fatal("resolver offline")

@@ -207,6 +207,31 @@ For the full lifecycle, start from a clean site and make BIND its only authority
 
 On another clean site, `./lab/bind-managed race` adds a rival record between zonectl's read and its update. `./lab/browser journey` also works after `./lab/bind-managed start`. Finish each run with `./lab/run clean`. The labs use the pinned ISC BIND 9.20 image, which must already be present. BIND shares the service guest's network namespace and listens only on the overlay address.
 
+## Connect cloud DNS
+
+A cloud DNS site reads one forward and one reverse zone from Route 53, Azure DNS, Google Cloud DNS or Cloudflare and compares them with the Kea subnet. Put a `Cloud` object in the site profile and leave out `API` and `KeyFile`. `Authority` is still the literal address of a name server that answers for the zones.
+
+```json
+"Cloud": {"Provider": "route53", "Forward": "ZFORWARDID", "Reverse": "ZREVERSEID", "Private": true, "CredentialFile": "/run/zonectl/dns-read.json"}
+```
+
+| Provider | `Account` | `Forward` and `Reverse` | Credential file | Writes |
+| --- | --- | --- | --- | --- |
+| `route53` | Not used | Hosted zone IDs | `AccessKeyID`, `SecretAccessKey`, optional `SessionToken` | With a grant |
+| `azure` | `SUBSCRIPTION/RESOURCE_GROUP` | Zone names | `TenantID`, `ClientID`, `ClientSecret` | With a grant |
+| `google` | Project ID | Managed zone names | Service account key file | With a grant |
+| `cloudflare` | Not used | Zone IDs | `Token` | Never |
+
+Set `Private` for a private zone. zonectl stops if the zone name or visibility does not match. It reads every page and stops if the zone changes meanwhile. It repeats a read that the provider throttled, but never a write.
+
+To allow changes, set the `Execution` grant with an empty `API` and an `UpdateKeyFile` that holds a second credential. Give the first credential read access only. Each write carries a condition that the provider checks: the record set must not exist, or it must still match the approved values. If another writer was faster, the provider refuses the write and keeps their record.
+
+Cloudflare stays read-only because its API has no such condition. Aliases, routing policies, health checks and proxied records appear as findings, and zonectl never changes them.
+
+**Test status:** no live cloud account was used. The adapters were tested against imitations of the four APIs, and Route 53 also against LocalStack 3.8. LocalStack let a create replace an existing record set, which AWS is documented to refuse. Before you grant writes on a real account, try to create a record that already exists in a test zone and check that the provider refuses it.
+
+Run `./lab/localstack` for the Route 53 check. For the full lifecycle, run `./lab/cloud start route53` after a fresh `./lab/run managed`, then the lifecycle scripts from the BIND section. The imitated API stores its records in the lab's PowerDNS, so the DNS servers and the client are real.
+
 ## Plan address space
 
 Open **Plan address space**. Enter a block and the prefix length of each unit to count. For example, use 64 to count /64s inside a /48. A used address anywhere in a unit blocks that whole unit. Overlapping inputs count once. Use **Calculate capacity** to see totals, the first gap and both halves of the block. A gap means the inputs did not cover that unit. The preview does not reserve it or grant permission to use it.
@@ -235,6 +260,30 @@ In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixtur
 The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. These operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
 
 Each proposal holds its chosen address. Approval and retries recheck that exact address and the original prerequisites. A free lower address is available to future requests. If the claim is missing or disagrees with the plan, reconcile it before attempting the change.
+
+## Freeze and schedule changes
+
+Use **Change windows** in the console or these commands. All times are UTC and need a time zone marker.
+
+```sh
+zonectl windows
+zonectl freeze freeze.json
+zonectl schedule schedule.json
+```
+
+```json
+{"ID": "holiday-2026", "From": "2026-12-24T22:00:00Z", "Until": "2027-01-02T06:00:00Z", "Reason": "Holiday freeze"}
+```
+
+```json
+{"ID": "printer-07-001", "Revision": "THE_APPROVED_REVISION", "Start": "2027-01-04T21:00:00Z", "Until": "2027-01-04T22:00:00Z"}
+```
+
+An operator or approver can freeze a site for up to 90 days. During a freeze, no change or retirement can make its first write. A change that already wrote something can finish, because a half-finished change is worse. Requests and approvals still work. Only an approver can lift a freeze early, with `zonectl unfreeze` and a reason.
+
+An operator can schedule an approved change. It starts inside its window or not at all, and runs with that operator's authority. If the operator loses the role, the schedule stops. A failed attempt is repeated up to five times with growing pauses. A freeze only makes a waiting schedule wait. If management is down for the whole window, the change is marked **missed** and never runs late. Cancel a schedule with `zonectl unschedule`.
+
+Freezes and schedules belong to one site. Schedules cover new devices, not retirements. Run `./lab/windows` after a fresh `./lab/run managed` to rehearse all of this.
 
 ## Managed failure rehearsal
 

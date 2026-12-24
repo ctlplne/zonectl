@@ -59,7 +59,6 @@ station off
 """ + printer('07') + """station fault
 click Apply approved change
 station repair
-click printer-07.lab.test.
 click Check live state and retry
 role observer
 station printer
@@ -75,7 +74,6 @@ click Approve retirement
 role operator
 click printer-07.lab.test.
 click Withdraw approved values
-click printer-07.lab.test.
 text
 click Check for safe release
 station off

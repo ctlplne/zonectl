@@ -104,6 +104,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET /v1/plan", "POST /v1/plan":
 		s.externalPlan(ctx, w, r, u)
 		return
+	case "GET /v1/windows", "POST /v1/freeze", "POST /v1/unfreeze", "POST /v1/schedule", "POST /v1/unschedule":
+		s.windows(ctx, w, r, u)
+		return
 	case "POST /v1/capacity":
 		s.capacity(ctx, w, r, u)
 		return
@@ -300,11 +303,11 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use plan to read, or plan with a revision file to save")
 		}
-	case "ready", "sites", "overview", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "overview", "windows", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
-	case "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
+	case "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
 		if len(args) != 2 {
 			return errors.New("provide an input file path")
 		}

@@ -2,6 +2,7 @@ package ddi
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"time"
@@ -16,14 +17,47 @@ type ClientReport struct {
 	Bound, Renewed, Queried, Lifetime                                      int64
 }
 
-func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.Time) error {
+// ReportAge is how old the client's own DNS checks may be. The lease itself is
+// checked against Kea at the time of verification.
+const ReportAge = 2 * time.Minute
+
+// check explains the first way in which a report does not support this plan.
+func (client ClientReport) check(p Plan, resolver string, now time.Time) error {
 	a := p.Claim
 	ns, err := netip.ParseAddrPort(resolver)
-	if err != nil || client.ID != p.ID || client.Revision != Fingerprint(p) || client.Device != a.Device || client.Address != a.Address ||
-		client.DNS != ns.Addr().String() || strings.TrimSuffix(p.Scope.Zone, ".") != client.Domain || client.Forward != a.Address || client.Reverse != a.Name ||
-		client.Location != p.Scope.Site+"/"+p.Scope.View || client.Bound <= 0 || client.Bound >= client.Renewed || client.Renewed > client.Queried ||
-		client.Queried > now.Unix() || client.Renewed <= now.Unix()-30 || client.Lifetime <= 0 {
-		return errors.New("client acquisition, renewal, options and DNS must be current and match this revision")
+	age := now.Unix() - client.Queried
+	for _, x := range []struct {
+		wrong bool
+		why   string
+	}{
+		{err != nil, "this site has no usable resolver address"},
+		{client.ID != p.ID || client.Revision != Fingerprint(p), "the report belongs to another change or revision"},
+		{client.Location != p.Scope.Site+"/"+p.Scope.View, "the report comes from another site or view"},
+		{client.Device != a.Device, "the report comes from another device"},
+		{client.Address != a.Address, "the client received " + client.Address + ", not " + a.Address},
+		{err == nil && client.DNS != ns.Addr().String(), "the client received another DNS server"},
+		{client.Domain != strings.TrimSuffix(p.Scope.Zone, "."), "the client received another domain name"},
+		{client.Forward != a.Address, "the client's forward lookup returned another address"},
+		{client.Reverse != a.Name, "the client's reverse lookup returned another name"},
+		{client.Lifetime <= 0 || client.Bound <= 0, "the report has no lease times"},
+		{client.Bound >= client.Renewed, "the client has not renewed its lease yet. Wait for a renewal and collect a new report"},
+		{client.Renewed > client.Queried || age < 0, "the report times are out of order. Check the client's clock"},
+		{client.Queried-client.Renewed >= client.Lifetime, "the client's lease had run out when it checked DNS"},
+		{age > int64(ReportAge/time.Second), fmt.Sprintf("the report is %d seconds old. Collect a new one and submit it within %d seconds", age, int64(ReportAge/time.Second))},
+	} {
+		if x.wrong {
+			return errors.New(x.why)
+		}
+	}
+	return nil
+}
+
+// Verify needs a recent client report and independent proof from Kea and DNS
+// that the same device still holds the address now.
+func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.Time) error {
+	a := p.Claim
+	if err := client.check(p, resolver, now); err != nil {
+		return err
 	}
 	if s.Network.DDNS {
 		return errors.New("Kea has dynamic DNS enabled. Check ownership of the published records")

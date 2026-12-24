@@ -24,7 +24,7 @@ async function run(){
   async function expand(num,state){
    const name='printer-'+num+'.lab.test.'
    const panel=page.locator('#proposals > details').filter({has:page.locator('summary').filter({hasText:name+' · 192.0.2.50 · '+state})})
-   await panel.locator(':scope > summary').click()
+   if(await panel.getAttribute('open')===null)await panel.locator(':scope > summary').click()
    assert.equal(await panel.locator('tbody tr').count(),4)
    return panel
   }
@@ -138,7 +138,7 @@ async function run(){
    }
    assert.deepEqual(errors,[])
    console.log('PASS',phase,browser.version())
-  }catch(err){console.error(await page.getByRole('status').textContent());throw err}
+  }catch(err){console.error(await page.locator('#message').textContent());throw err}
  }finally{await browser.close()}
 }
 run().catch(e=>{console.error(e);process.exitCode=1})

@@ -48,7 +48,7 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	var hold ddi.Hold
 	for range 10 {
 		var snap ddi.Snapshot
-		var dispatch string
+		var dispatch, frozen string
 		done := false
 		e = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			var err error
@@ -111,6 +111,11 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				}
 				return nil
 			}
+			if n == 0 {
+				if frozen, err = blocked(t, now); err != nil || frozen != "" {
+					return err
+				}
+			}
 			next := ""
 			switch job.State {
 			case "retire-approved":
@@ -167,6 +172,10 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		})
 		if e != nil {
 			send(w, 409, "Retirement stopped. Check the approval, reservation, DNS sets and observer coverage.")
+			return
+		}
+		if frozen != "" {
+			send(w, 409, frozen)
 			return
 		}
 		if done {

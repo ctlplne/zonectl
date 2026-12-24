@@ -97,3 +97,17 @@ func (t *Tx) Evidence(id string) ([]Event, error) {
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
 }
+
+// Windows rebuilds change freezes and schedules from the stored events.
+func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
+	rows, err := t.Query(t.ctx, `SELECT kind,actor,occurred,body FROM zonectl.events
+ WHERE kind IN ('freeze','unfreeze','scheduled','unscheduled','schedule-run','schedule-result') ORDER BY seq`)
+	if err != nil {
+		return nil, nil, err
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.WindowEvent])
+	if err != nil {
+		return nil, nil, err
+	}
+	return ddi.Windows(events)
+}

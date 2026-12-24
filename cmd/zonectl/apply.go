@@ -16,8 +16,7 @@ import (
 // Apply advances a single-site job. A retry always re-reads the live state.
 // Each dispatch intent commits before its provider call, including persistence.
 func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
-	writer, e := s.Provider.Writer(s.Execution)
-	if u.Role != "operator" || e != nil {
+	if _, e := s.Provider.Writer(s.Execution); u.Role != "operator" || e != nil {
 		send(w, 403, "Requires an operator and exclusive execution grant.")
 		return
 	}
@@ -26,28 +25,40 @@ func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Reque
 		send(w, 400, "Expected an approved ID and revision.")
 		return
 	}
+	job, code, problem := s.execute(ctx, body.ID, body.Revision, u.ID)
+	if code != 200 {
+		send(w, code, problem)
+		return
+	}
+	send(w, 200, job)
+}
+
+// execute advances one approved change for a person or for their schedule.
+func (s *Server) execute(ctx context.Context, id, revision, actor string) (store.Work, int, string) {
+	var job store.Work
+	writer, e := s.Provider.Writer(s.Execution)
+	if e != nil {
+		return job, 403, "Requires an operator and exclusive execution grant."
+	}
 	lock, e := os.OpenFile(s.Execution.Lock, os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
-		send(w, 503, "Writer lock unavailable.")
-		return
+		return job, 503, "Writer lock unavailable."
 	}
 	defer lock.Close()
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		send(w, 409, "Another writer is active.")
-		return
+		return job, 409, "Another writer is active."
 	}
-	var job store.Work
 	for range 10 {
 		var snap ddi.Snapshot
 		var dispatch string
-		var issue string
+		var issue, hold string
 		e = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			var err error
-			job, err = t.Work(body.ID)
+			job, err = t.Work(id)
 			if err != nil {
 				return err
 			}
-			if job.Revision != body.Revision || ddi.Fingerprint(job.Plan) != body.Revision {
+			if job.Revision != revision || ddi.Fingerprint(job.Plan) != revision {
 				return errors.New("revision changed")
 			}
 			if err := t.RequireClaim(job.Plan); err != nil {
@@ -67,7 +78,13 @@ func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Reque
 			n, err := ddi.Progress(job.Plan, snap, s.Delegated, other, time.Now())
 			if err != nil {
 				issue = err.Error()
-				return t.Append(u.ID, "conflict", rand.Text(), map[string]string{"ID": body.ID, "Reason": issue})
+				return t.Append(actor, "conflict", rand.Text(), map[string]string{"ID": id, "Reason": issue})
+			}
+			// Nothing was written yet, so a freeze can still stop this change.
+			if n == 0 {
+				if hold, err = blocked(t, time.Now()); err != nil || hold != "" {
+					return err
+				}
 			}
 			next := ""
 			switch job.State {
@@ -99,27 +116,27 @@ func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Reque
 				}
 			}
 			if next != "" {
-				if err := t.Append(u.ID, "readback", rand.Text(), map[string]any{"ID": body.ID, "Completed": n, "Sources": snap.Sources, "Network": snap.Network, "Records": snap.Records}); err != nil {
+				if err := t.Append(actor, "readback", rand.Text(), map[string]any{"ID": id, "Completed": n, "Sources": snap.Sources, "Network": snap.Network, "Records": snap.Records}); err != nil {
 					return err
 				}
-				return t.Transition(&job, u.ID, next)
+				return t.Transition(&job, actor, next)
 			}
 			if dispatch == "" {
 				return errors.New("unexpected provider state")
 			}
-			return t.Append(u.ID, "dispatch", rand.Text(), map[string]string{"ID": body.ID, "Revision": body.Revision, "Action": dispatch, "Key": body.Revision + "/" + dispatch})
+			return t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch})
 		})
 		if e != nil {
-			send(w, 409, "Check the approved revision and provider state before retrying.")
-			return
+			return job, 409, "Check the approved revision and provider state before retrying."
+		}
+		if hold != "" {
+			return job, 409, hold
 		}
 		if issue != "" {
-			send(w, 409, issue)
-			return
+			return job, 409, issue
 		}
 		if job.State == "awaiting-observation" || job.State == "verified" {
-			send(w, 200, job)
-			return
+			return job, 200, ""
 		}
 		a := job.Plan.Claim
 		switch dispatch {
@@ -137,18 +154,17 @@ func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Reque
 			result = "uncertain"
 		}
 		recordErr := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			if er := t.Append(u.ID, result, rand.Text(), map[string]string{"ID": body.ID, "Action": dispatch}); er != nil {
+			if er := t.Append(actor, result, rand.Text(), map[string]string{"ID": id, "Action": dispatch}); er != nil {
 				return er
 			}
 			if result == "accepted" && dispatch == "config-write" {
-				return t.Transition(&job, u.ID, "publishing-A")
+				return t.Transition(&job, actor, "publishing-A")
 			}
 			return nil
 		})
 		if e != nil || recordErr != nil {
-			send(w, 409, "Uncertain "+dispatch+" result. Retry this revision to reconcile live state.")
-			return
+			return job, 409, "Uncertain " + dispatch + " result. Retry this revision to reconcile live state."
 		}
 	}
-	send(w, 409, "Execution limit reached. Inspect the latest readback.")
+	return job, 409, "Execution limit reached. Inspect the latest readback."
 }

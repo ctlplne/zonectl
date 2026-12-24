@@ -127,6 +127,13 @@ async function loadInventoryReport(path='inventory',body?:BodyInit){
   el('mode').textContent=path==='preview'?'Preview only. No changes saved.':'Read-only comparison. Missing observations do not establish availability.'
  }catch(e){message(String(e))}
 }
+// Show who is signed in instead of an empty token field.
+function signedIn(text:string){
+ el('signed-in').textContent=text
+ el('signed-in').hidden=!text
+ el('sign-in').hidden=!!text
+ el('disconnect').hidden=!text
+}
 function resetSite(){
  session++
  resetCapacity()
@@ -146,7 +153,7 @@ function resetSite(){
  el('workspace').hidden=true
 }
 type Waiting={ID:string,Name:string,Address:string,Owner:string,State:string,Role:string,Action:string,Due?:string}
-type Summary=SiteEntry&{Problem:string,Saved:string|null,Current:boolean,Devices:number,Held:number,Findings:number,Attention:Waiting[],Next:string}
+type Summary=SiteEntry&{Problem:string,Saved:string|null,Current:boolean,Devices:number,Held:number,Findings:number,Attention:Waiting[],Frozen:string,Next:string}
 type SiteMatches=SiteEntry&{Problem:string,Current:boolean,Matches:number,Truncated:boolean,Entries:InventoryEntry[]}
 let findSequence=0
 function clearFind(){
@@ -182,7 +189,7 @@ async function drawEstate(){
  const list=await api('overview') as Summary[]
  const age=(s:Summary)=>s.Problem||(s.Saved?s.Saved+(s.Current?'\nCurrent':'\nExpired'):'Never saved')
  table('estate-sites',['Site','Your role','Last saved','Devices','Findings','Next step','Open'],
-  list.map(s=>[s.Site+'\n'+s.Prefix+' '+s.View,s.Role,age(s),s.Problem?'Unknown':s.Devices+(s.Held?' and '+s.Held+' held':''),s.Problem?'Unknown':String(s.Findings),s.Next,'']))
+  list.map(s=>[s.Site+'\n'+s.Prefix+' '+s.View,s.Role,age(s),s.Problem?'Unknown':s.Devices+(s.Held?' and '+s.Held+' held':''),s.Problem?'Unknown':String(s.Findings),(s.Frozen?s.Frozen+'\n':'')+s.Next,'']))
  openButtons('estate-sites',list)
  const work=list.flatMap(s=>s.Attention.map(a=>({s,a})))
  const missing=list.filter(s=>s.Problem).length
@@ -222,7 +229,7 @@ async function loadSites(){
  const choice=el('site') as HTMLSelectElement
  choice.replaceChildren()
  try{
-  const list=await api('sites') as SiteEntry[]
+  const list=await api('sites').catch(e=>{signedIn('');throw e}) as SiteEntry[]
   const many=new Set(list.map(s=>s.Tenant)).size>1
   for(const s of list){
    const option=document.createElement('option')
@@ -246,7 +253,7 @@ el('site').onchange=()=>{
 el('login').onsubmit=e=>{
  e.preventDefault()
  resetSite()
- el('disconnect').hidden=false
+ signedIn('Signing in')
  token=input('token').value
  input('token').value=''
  void loadSites()
@@ -331,10 +338,67 @@ el('request').onsubmit=async e=>{
   message('Claim held. A second operator must approve the displayed revision.')
  }catch(err){message(String(err))}
 }
+type FreezeEntry={ID:string,Reason:string,By:string,From:string,Until:string,LiftedBy?:string,LiftedCause?:string}
+type ScheduleEntry={ID:string,Revision:string,By:string,Start:string,Until:string,State:string,Attempts:number,Last?:string}
+type WindowReport={Now:string,Active:FreezeEntry|null,Freezes:FreezeEntry[],Schedules:ScheduleEntry[]}
+// Accept minutes or seconds, always with an explicit UTC marker.
+function utc(value:string){
+ const match=/^(\d{4}-\d\d-\d\dT\d\d:\d\d)(:\d\d)?Z$/.exec(value.trim())
+ if(!match||Number.isNaN(Date.parse(value.trim())))throw Error('Enter UTC times such as 2026-12-24T22:00Z.')
+ return match[1]+(match[2]??':00')+'Z'
+}
+function textField(label:string){
+ const field=document.createElement('input')
+ field.required=true
+ field.autocomplete='off'
+ const wrap=document.createElement('label')
+ wrap.textContent=label+' '
+ wrap.append(field)
+ return {field,wrap}
+}
+async function drawWindows(role:string){
+ const w=await api('windows') as WindowReport
+ el('freeze-now').textContent=w.Active?'New changes are frozen until '+w.Active.Until+'. '+w.Active.Reason:'No freeze is in force.'
+ el('freeze-panel').hidden=!['operator','approver'].includes(role)
+ const freezes=w.Freezes.filter(f=>f.LiftedBy||Date.parse(f.Until)>Date.parse(w.Now)).slice(-20)
+ el('freeze-list').replaceChildren()
+ if(freezes.length){
+  table('freeze-list',['Freeze','Reason','Set by','Status'],freezes.map(f=>[f.From+'\n'+f.Until,f.Reason,f.By,f.LiftedBy?'Lifted by '+f.LiftedBy+'\n'+f.LiftedCause:Date.parse(f.From)>Date.parse(w.Now)?'Planned':'In force']))
+  const rows=el('freeze-list').querySelectorAll<HTMLTableRowElement>('tbody tr')
+  freezes.forEach((f,i)=>{
+   if(f.LiftedBy||role!=='approver')return
+   const {field,wrap}=textField('Reason to lift')
+   const button=document.createElement('button')
+   button.textContent='Lift this freeze'
+   button.onclick=async()=>{
+    if(!field.reportValidity())return
+    try{await api('unfreeze',JSON.stringify({ID:f.ID,Reason:field.value}));await changes();message('Freeze lifted.')}
+    catch(err){message(String(err))}
+   }
+   rows[i].cells[3].append(document.createElement('br'),wrap,button)
+  })
+ }
+ el('schedule-list').replaceChildren()
+ const plans=w.Schedules.slice(-20)
+ if(plans.length)table('schedule-list',['Scheduled change','Window','Set by','Status'],plans.map(s=>[s.ID,s.Start+'\n'+s.Until,s.By,s.State+(s.Attempts?', attempt '+s.Attempts:'')+(s.Last?'\n'+s.Last:'')]))
+ return w
+}
+el('freeze-form').onsubmit=async e=>{
+ e.preventDefault()
+ const form=el('freeze-form') as HTMLFormElement
+ const data=new FormData(form)
+ try{
+  await api('freeze',JSON.stringify({ID:'freeze-'+crypto.randomUUID(),From:utc(String(data.get('From'))),Until:utc(String(data.get('Until'))),Reason:String(data.get('Reason'))}))
+  form.reset()
+  await changes()
+  message('Freeze recorded.')
+ }catch(err){message(err instanceof Error?err.message:String(err))}
+}
 async function changes(){
  resetSearch()
  clearCapacity()
  const user=await api('identity')
+ signedIn('Signed in as '+user.ID+' ('+user.Role+')')
  el('live-presets').hidden=user.Role!=='operator'
  el('pd-capacity').hidden=!user.IPv6
  el('import').hidden=user.Role!=='operator'
@@ -360,12 +424,16 @@ async function changes(){
  el('ipv6').hidden=!user.IPv6
  resetV6()
  if(user.IPv6)await loadV6()
+ const windows=await drawWindows(user.Role)
  const list:Work[]=await api('changes')
  const dest=el('proposals')
+ // Keep the reader's place when the list refreshes after an action.
+ const opened=new Set([...dest.querySelectorAll<HTMLDetailsElement>(':scope > details[open]')].map(d=>d.id))
  dest.replaceChildren()
  for(const {Plan:p,State:state,Revision} of list){
   const panel=document.createElement('details')
   panel.id='change-'+p.ID
+  panel.open=opened.has(panel.id)
   const heading=document.createElement('summary')
   heading.textContent=p.Claim.Name+' · '+p.Claim.Address+' · '+state
   const info=document.createElement('p')
@@ -431,6 +499,32 @@ async function changes(){
     panel.append(list)
    }
    if(actionRole==='operator')action('Check for safe release','release')
+  }
+  const planned=windows.Schedules.find(s=>s.ID===p.ID&&s.Revision===Revision&&['waiting','running'].includes(s.State))
+  if(planned&&['operator','approver'].includes(actionRole??'')){
+   const {field,wrap}=textField('Reason to cancel the schedule')
+   const button=document.createElement('button')
+   button.textContent='Cancel schedule'
+   button.onclick=async()=>{
+    if(!field.reportValidity())return
+    try{await api('unschedule',JSON.stringify({ID:p.ID,Revision,Reason:field.value}));await changes();message('Schedule cancelled.')}
+    catch(err){message(String(err))}
+   }
+   panel.append(wrap,button)
+  }
+  if(actionRole==='operator'&&state==='approved'&&!planned){
+   const start=textField('Start (UTC)'),until=textField('Latest finish (UTC)')
+   const button=document.createElement('button')
+   button.textContent='Schedule this change'
+   button.onclick=async()=>{
+    if(!start.field.reportValidity()||!until.field.reportValidity())return
+    try{
+     await api('schedule',JSON.stringify({ID:p.ID,Revision,Start:utc(start.field.value),Until:utc(until.field.value)}))
+     await changes()
+     message('Scheduled. It runs inside this window or not at all.')
+    }catch(err){message(err instanceof Error?err.message:String(err))}
+   }
+   panel.append(start.wrap,until.wrap,button)
   }
   if(actionRole==='operator'&&['approved','reserving','persisting','publishing-A','publishing-PTR'].includes(state)){
    const apply=document.createElement('button')

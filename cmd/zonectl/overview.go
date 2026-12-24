@@ -33,6 +33,7 @@ type siteSummary struct {
 	Findings  int
 	Changes   map[string]int
 	Attention []ddi.Attention
+	Frozen    string
 	Next      string
 }
 type siteMatches struct {
@@ -69,6 +70,9 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time) siteSu
 			}
 		}
 		ddi.SortAttention(out.Attention)
+		if out.Frozen, err = blocked(t, now); err != nil {
+			return err
+		}
 		if len(snap.Sources) == 0 {
 			out.Next = "Save an address plan for this site."
 			return nil

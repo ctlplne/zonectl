@@ -24,9 +24,10 @@ import (
 // siteSlots bounds concurrent work per site. Provider reads hold a database
 // connection, so one stalled site must not use them all.
 const (
-	siteSlots = 3
-	maxSites  = 64
-	siteWait  = 20 * time.Second
+	siteSlots     = 3
+	maxSites      = 64
+	siteWait      = 20 * time.Second
+	scheduleEvery = 5 * time.Second
 )
 
 // Estate serves several independent sites on one loopback listener. A token
@@ -244,6 +245,11 @@ func serve(paths []string) error {
 	}
 	estate.ready = func(ctx context.Context) error {
 		return servers[0].DB.Do(ctx, false, func(*store.Tx) error { return nil })
+	}
+	for _, site := range estate.sites {
+		if site.Execution.Exclusive {
+			go site.scheduler(ctx, site.slots, scheduleEvery)
+		}
 	}
 	api := http.Server{Addr: endpoint, Handler: estate, ReadTimeout: 10 * time.Second, WriteTimeout: 70 * time.Second, IdleTimeout: time.Minute}
 	return api.ListenAndServe()

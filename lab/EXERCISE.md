@@ -19,7 +19,7 @@ The site names are fixed. If they already exist, stop and check which exercise i
 
 ## Operate the page
 
-At the desk prompt, enter `role operator`, then `look`. Each role starts on a fresh page. Sign-in uses temporary role files inside the guests. Never paste credentials into the prompt. The desk can switch among synthetic roles for training. Production separation of duties requires distinct people.
+At the desk prompt, enter `role operator`, then `look`. The `role` command also signs in, so you never need **Connect**. The page header shows who is signed in. **Disconnect** signs out. Each role starts on a fresh page with every section collapsed. On the same page, an open change stays open after an action. Sign-in uses temporary role files inside the guests. Never paste credentials into the prompt. The desk can switch among synthetic roles for training. Production separation of duties requires distinct people.
 
 | Command | Effect |
 | --- | --- |
@@ -31,16 +31,16 @@ At the desk prompt, enter `role operator`, then `look`. Each role starts on a fr
 | `plan` or `report` | Attach the supplied CSV or most recently collected client JSON to the visible file field. Submission is a separate browser action. |
 | `status`, `help`, `quit` | Read the page status, list controls, or close the browser. |
 
-Try keyboard navigation alongside visual inspection. If an action is refused, check the current role, open section, field validation and page status. Use `text` to inspect history and long tables. The operator's export buttons save the browser downloads in the session directory. Treat all session files as private. The action log records the command category, UTC time, elapsed seconds and whether the desk handled that command. It does not certify an application outcome or identify the participant.
+Try keyboard navigation alongside visual inspection. Most commands take a few seconds, and connecting a client can take a minute. If you pipe commands in place of typing them, the desk stops at the first refused command. Start it again to continue on the same site. If an action is refused, check the current role, open section, field validation and page status. Use `text` to inspect history and long tables. The operator's export buttons save the browser downloads in the session directory. Treat all session files as private. The action log records the command category, UTC time, elapsed seconds and whether the desk handled that command. It does not certify an application outcome or identify the participant.
 
 ## Equipment and roles
 
 - The operator can compare the supplied [plan](plan.csv), save observations, execute an approved change, check release conditions and export. For an active comparison use `station plotter` before preview. That starts the existing device on the private link. Read the observation timestamps before interpreting results.
-- The requester submits the name, MAC, owner, purpose and future retirement date. The approver inspects the selected address, old and new values and recovery actions before approving that revision. Use `role requester` and `role approver` to switch roles.
+- The requester opens **Request a device** and fills in Hostname, MAC address, Owner, Reason and Retire on, which is the future retirement date. The approver inspects the selected address, old and new values and recovery actions before approving that revision. Use `role requester` and `role approver` to switch roles.
 - The operator applies the approved revision. To rehearse a reverse update outage, run `station fault` before applying. Use `station repair` to restore that path. Recheck the change before recovering. Neither command approves or retries a change.
 - One client can be connected at a time. Use `station off` to turn off the current device without releasing its lease. Use `station printer` for printer-07.lab.test with MAC 02:00:00:00:00:07 and `station reuse` for printer-08.lab.test with MAC 02:00:00:00:00:08. The printer fixture expects a published reservation at 192.0.2.50. The station checks acquisition, renewal, client options and DNS, then collects a fresh report.
-- Use `role observer` to attach and verify the client report. If the last observed renewal is 30 seconds old, run `station collect` and attach the new report. Read the change history after verification.
-- Retirement starts with the original requester, requires its own approval and leaves a hold after withdrawal. Check why the claim is held and when to look again. A device can still have a valid lease after removal. Check live evidence before reuse.
+- Use `role observer` to attach and verify the client report. Submit the report within two minutes. If it is refused, the page says why. For an old report, run `station collect` and attach the new one. Read the change history after verification.
+- Retirement starts with the original requester, requires its own approval and leaves a hold after withdrawal. Check why the claim is held and when to look again. If you check before the earliest release time, the page lists what is still missing. A device that keeps running moves to another address, because its reservation is gone. A device can still have a valid lease after removal. Check live evidence before reuse.
 - To preserve observations, save screenshots and export through the operator page before quitting. Record the source revision, tool versions, elapsed times, problems and any help received separately.
 
 ## Finish

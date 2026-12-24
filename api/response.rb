@@ -9,6 +9,10 @@ DOC = YAML.safe_load(File.read(File.join(__dir__, 'openapi.yaml'), encoding: 'UT
 TYPES = {'boolean'=>[TrueClass,FalseClass], 'array'=>[Array], 'string'=>[String],
          'object'=>[Hash], 'integer'=>[Integer], 'null'=>[NilClass]}
 def check_schema(schema, value, path)
+  if schema.key?('anyOf')
+    return if value.nil? && schema['anyOf'].any?{|s| s['type']=='null'}
+    return check_schema(schema['anyOf'].find{|s| s['type']!='null'}, value, path)
+  end
   if schema.key?('$ref')
     schema = schema.fetch('$ref').split('/').drop(1).reduce(DOC){|root,k| root.fetch(k)}
   end
@@ -63,7 +67,7 @@ if __FILE__==$0
     response = DOC.fetch('components').fetch('responses').fetch('Inventory')
   when 'export'
     response = DOC.fetch('paths').fetch('/export').fetch('get').fetch('responses').fetch('200')
-  when 'overview', 'find'
+  when 'overview', 'find', 'windows'
     response = DOC.fetch('paths').fetch('/'+ARGV[0]).fetch('get').fetch('responses').fetch('200')
   when 'sites'
     response = DOC.fetch('paths').fetch('/sites').fetch('get').fetch('responses').fetch('200')
@@ -72,7 +76,7 @@ if __FILE__==$0
   when 'capacity'
     response = DOC.fetch('paths').fetch('/capacity').fetch('post').fetch('responses').fetch('200')
   else
-    abort 'Use inventory, sites, overview, find, plan, capacity or export and pipe the response on stdin'
+    abort 'Use inventory, sites, overview, find, windows, plan, capacity or export and pipe the response on stdin'
   end
   begin
     value = JSON.parse(STDIN.binmode.read.force_encoding('UTF-8'))

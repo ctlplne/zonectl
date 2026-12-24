@@ -1,0 +1,89 @@
+#!/bin/sh
+# Freeze windows and scheduled changes. Run after ./lab/run managed, then finish
+# with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+phase(){
+ { cat; echo "echo $1 >/run/window-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es
+ test "$(docker exec "$server" cat /run/window-phase)" = "$1"
+}
+phase scheduled <<'INNER'
+cat >/run/window-lib.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+at(){ date -u -d "$1" +%Y-%m-%dT%H:%M:%SZ; }
+refused(){ want=$1; shift; if "$@" >/run/x 2>&1; then echo "accepted: $*"; exit 1; fi; grep -q "$want" /run/x || { cat /run/x; exit 1; }; }
+freeze(){ jq -n --arg i "$1" --arg f "$(at now)" --arg u "$(at '+1 hour')" '{ID:$i,From:$f,Until:$u,Reason:"Synthetic holiday"}' >/run/freeze; as "$2" freeze /run/freeze; }
+lift(){ jq -n --arg i "$1" '{ID:$i,Reason:"Rehearsed exception"}' >/run/lift; as "$2" unfreeze /run/lift; }
+plan(){ jq --arg s "$(at "$2")" --arg u "$(at "$3")" '.+{Start:$s,Until:$u}' "$1" >/run/plan; zonectl schedule /run/plan; }
+state(){ zonectl changes | jq -r --arg i "$1" '.[]|select(.Plan.ID==$i)|.State'; }
+sched(){ zonectl windows | jq -r --arg i "$1" '.Schedules[]|select(.ID==$i)|.State'; }
+until_is(){ for i in $(seq 1 "$4"); do if [ "$("$1" "$2")" = "$3" ]; then return 0; fi; sleep 1; done; zonectl windows; return 1; }
+LIB
+. /run/window-lib.sh
+as developer request /lab/request.json >/run/proposed
+jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
+refused 'exact approved revision' plan /run/approve '+1 minute' '+5 minutes'
+as reviewer approve /run/approve >/dev/null
+refused 'role cannot' freeze freeze-one developer
+freeze freeze-one netops >/dev/null
+refused 'frozen until' zonectl apply /run/approve
+test "$(state printer-07-001)" = approved
+zonectl evidence printer-07-001 | jq -e 'all(.[]; .Kind!="dispatch")' >/dev/null
+# A schedule waits for the freeze and does not use up attempts.
+plan /run/approve '+1 second' '+10 minutes' >/dev/null
+sleep 12
+zonectl windows >/run/windows
+jq -e '.Active.ID=="freeze-one" and .Schedules[0].State=="waiting" and .Schedules[0].Attempts==0' /run/windows >/dev/null
+refused 'role cannot' lift freeze-one netops
+echo 'PASS a freeze stopped a manual and a scheduled change before any write. The operator could not lift it'
+touch /run/fail-ptr
+lift freeze-one reviewer >/dev/null
+until_is state printer-07-001 publishing-PTR 40
+# A new freeze must not strand the half-finished change.
+freeze freeze-two reviewer >/dev/null
+rm /run/fail-ptr
+until_is state printer-07-001 awaiting-observation 60
+until_is sched printer-07-001 finished 10
+test "$(grep -cx 'accepted A' /run/read-trace)" = 1
+test "$(grep -cx 'accepted PTR' /run/read-trace)" = 1
+zonectl evidence printer-07-001 | jq -e '([.[]|select(.Kind=="schedule-run")]|length)>=2 and all(.[]|select(.Kind=="dispatch"); .Actor=="netops")' >/dev/null
+echo 'PASS the scheduled change survived a failed PTR write and a new freeze, without repeating a write'
+INNER
+./lab/client printer serving
+./lab/attest
+phase missed <<'INNER'
+. /run/window-lib.sh
+jq '.Reason="Printer replaced"' /run/approve >/run/retire-request
+as developer retire /run/retire-request | jq '{ID:.Plan.ID,Revision}' >/run/removal
+as reviewer review /run/removal >/dev/null
+refused 'frozen until' zonectl withdraw /run/removal
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+lift freeze-two reviewer >/dev/null
+echo 'PASS a freeze also stopped an approved retirement'
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+as developer request /run/next | jq '{ID:.Plan.ID,Revision}' >/run/approve8
+as reviewer approve /run/approve8 >/dev/null
+plan /run/approve8 '+6 seconds' '+14 seconds' >/dev/null
+kill "$(cat /run/api.pid)"
+sleep 18
+sh /lab/api
+for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+until_is sched printer-08-001 missed 15
+sleep 6
+test "$(state printer-08-001)" = approved
+zonectl evidence printer-08-001 | jq -e 'all(.[]; .Kind!="dispatch" and .Kind!="schedule-run")' >/dev/null
+zonectl windows >/run/windows
+echo 'PASS management was down for a whole window, so the change was marked missed and did not run late'
+INNER
+docker exec "$server" cat /run/windows | ruby api/response.rb windows
+browser=$(docker run -d --pull never --rm --name zonectl-windows-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/windows.cjs "$browser:/tmp/windows.cjs"
+for role in netops developer reviewer; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/windows.cjs
+./lab/run verify

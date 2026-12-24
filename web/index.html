@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inventory · zonectl</title><link rel="stylesheet" href="/style.css"><script defer src="/dist/app.js"></script></head>
 <body><header><div><strong>zonectl</strong><span id="scope">Local workspace</span></div>
-<form id="login"><label>Access token <input type="password" id="token" required autocomplete="off"></label><button>Connect</button><button id="disconnect" type="button" hidden>Disconnect</button></form></header>
+<form id="login"><span id="sign-in"><label>Access token <input type="password" id="token" required autocomplete="off"></label> <button id="connect">Connect</button></span><span id="signed-in" hidden></span><button id="disconnect" type="button" hidden>Disconnect</button></form></header>
 <main><p role="status" id="message">Connect with a local operator token to view inventory.</p>
 <p id="site-choice" hidden><label for="site">Site</label> <select id="site"></select></p>
 <section id="estate" hidden aria-labelledby="estate-title">
@@ -66,6 +66,20 @@
 <div id="netbox-rows"></div>
 <ul id="netbox-notes"></ul>
 </div>
+</section>
+<section id="windows" aria-labelledby="windows-title">
+<h2 id="windows-title">Change windows</h2>
+<p id="freeze-now"></p>
+<div id="freeze-list"></div>
+<div id="schedule-list"></div>
+<details id="freeze-panel" hidden><summary>Freeze changes</summary>
+<form id="freeze-form">
+<label>From (UTC) <input name="From" required placeholder="2026-12-24T22:00Z" autocomplete="off"></label>
+<label>Until (UTC) <input name="Until" required placeholder="2027-01-02T06:00Z" autocomplete="off"></label>
+<label>Reason for the freeze <input name="Reason" required maxlength="500" autocomplete="off"></label>
+<button>Freeze new changes</button></form>
+<p>New changes cannot start during a freeze. A change that is already in progress can finish. Only an approver can lift a freeze early.</p>
+</details>
 </section>
 <h2>Compare an address plan</h2>
 <form id="import"><label>Address plan <input required id="csv" type="file" accept=".csv"></label>

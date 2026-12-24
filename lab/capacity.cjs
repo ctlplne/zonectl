@@ -10,6 +10,8 @@ async function main(){
   page.on('pageerror',e=>errors.push(e.message))
   await page.goto('http://127.0.0.1:8771/')
   const login=async role=>{
+   const leave=page.getByRole('button',{name:'Disconnect',exact:true})
+   if(await leave.isVisible())await leave.click()
    await page.getByLabel('Access token').fill(readFileSync('/tmp/'+role,'utf8').trim())
    await page.getByRole('button',{name:'Connect',exact:true}).click()
    await page.locator('#mode').filter({hasText:'Read-only comparison'}).waitFor()
