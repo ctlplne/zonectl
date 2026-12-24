@@ -117,7 +117,7 @@ func TestOldDeviceIsReportedWithoutBlocking(t *testing.T) {
 	}
 	p := Plan{ID: "printer-07-001", Scope: scope, Claim: a, Retirement: &Retirement{HoldSeconds: 5, Reverse: Removal{Before: Record{Name: reverse}}}}
 	h, free := p.UpdateHold(Hold{ID: p.ID, CacheUntil: now.Unix() - 60}, s, now)
-	if !free || len(h.Reasons) != 0 || len(h.Notes) != 1 || !strings.Contains(h.Notes[0], "moved to 192.0.2.100. That does not affect 192.0.2.50") {
+	if !free || len(h.Reasons) != 0 || len(h.Notes) != 1 || !strings.Contains(h.Notes[0], "moved to 192.0.2.100 and holds a lease there until ") {
 		t.Fatal(free, h)
 	}
 	found := false

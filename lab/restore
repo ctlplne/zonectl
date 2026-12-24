@@ -1,7 +1,13 @@
 #!/bin/sh
-# Requires an empty lab namespace. Never tears down existing containers.
+# Requires an empty lab namespace. Never tears down existing containers. Give it
+# a configuration export saved by the browser, or run it after ./lab/export.
 set -eu
+if [ -n "${1:-}" ]; then from=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); fi
 cd "$(dirname "$0")/.."
+if [ -n "${from:-}" ]; then
+ python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); assert b["Format"]=="zonectl.local/v1" and b["Inventory"]["Records"]' "$from" || { echo 'This is not a configuration export. Use the file from Export configuration.' >&2; exit 1; }
+ (umask 077; mkdir -p build; cp "$from" build/exit.json; shasum -a 256 build/exit.json >build/exit.sha256)
+fi
 shasum -a 256 -c build/exit.sha256
 ./lab/run restore
 docker exec -i zonectl-ddi-service python3 - <<'PY'

@@ -55,7 +55,7 @@ assert_isolated(){
   test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{len .HostConfig.PortBindings}} {{index .Config.Labels "org.zonectl.lab"}}' "$c")" = "$net 1 0 $owner"
   docker exec "$c" sh -ec 'test -z "$(ip -4 route show default; ip -6 route show default)"; test "$(ip -o link show up | cut -d: -f2 | cut -d@ -f1 | sort | xargs)" = "$1"' sh "$interfaces"
  done
- echo "Isolated internal bridge, $count lab members, no published ports or default routes"
+ echo "PASS isolated internal bridge, $count lab members, no published ports or default routes"
 }
 if [ "${1:-}" = verify ];then assert_isolated; exit;fi
 if [ "${1:-}" = replay ];then

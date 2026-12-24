@@ -659,7 +659,7 @@ The three private guests are a server, a router running dhcrelay and a station. 
 
 A client in the LabPrint class receives its MAC reservation, subnet router and DNS options and a class-specific NTP address. With the relay stopped, this client still has a route for unicast renewal. A second client on the same segment must wait for the relay before it can discover a server. Its dynamic lease lacks the NTP option. These results describe the two observed clients. An option in configuration cannot prove that other clients received it.
 
-Review **DHCP relay and client policy** or the Relays, Classes and Options fields in the saved network snapshot. The connector shows selected options, with subnet values replacing inherited global ones. It omits classification expressions and unrelated option contents. Client classes disable device changes, because a class can drop a client or change what it receives. A relay address alone does not. Configuration export flags both for manual migration, and the synthetic restore refuses these profiles. Shared network support and pool, class and host option precedence are pending.
+Review **DHCP relay and client policy** or the Relays, Classes and Options fields in the saved network snapshot. The connector shows selected options, with subnet values replacing inherited global ones. It omits classification expressions and unrelated option contents. Client classes disable device changes, because a class can drop a client or change what it receives. A relay address alone does not. Configuration export flags both for manual migration, and the synthetic restore refuses these profiles. Class and host option precedence are pending.
 
 ### Change a relayed subnet
 

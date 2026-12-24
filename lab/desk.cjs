@@ -10,6 +10,14 @@ const files=new Map([['plan',['#csv','plan.csv']],['report',['#report','client-r
 const buttons=new Map([['Export configuration','export.json'],['Export history','history.json']])
 const send=result=>console.log(JSON.stringify(result))
 
+// Say which section to open if the control exists but its section is closed.
+async function closed(control){
+ for(const one of await control.all()){
+  const section=await one.evaluate(x=>x.closest('details:not([open])')?.querySelector('summary')?.textContent?.trim()??'')
+  if(section)return 'That control is in the closed section "'+section+'". Open it first with: click '+section
+ }
+ return ''
+}
 async function run(){
  const browser=await chromium.launch({timeout:90000})
  try{
@@ -75,7 +83,7 @@ async function run(){
     const control=page.getByRole('button',{name:arg,exact:true})
      .or(page.getByRole('link',{name:arg,exact:true}))
      .or(page.locator('summary:visible').filter({hasText:arg}))
-    if(await control.count()!==1)return {error:'Choose one visible button, link or unique summary. Use look to see the labels.'}
+    if(await control.count()!==1)return {error:await closed(page.locator('button').filter({hasText:arg}))||'Choose one visible button, link or unique summary. Use look to see the labels.'}
     if(buttons.has(arg)){
      const download=page.waitForEvent('download',{timeout:18000}).catch(()=>null)
      await control.click()
@@ -87,7 +95,7 @@ async function run(){
    }else if(op==='fill'&&arg.includes('=')){
     const idx=arg.indexOf('=')
     const field=page.getByLabel(arg.slice(0,idx).trim(),{exact:true}).and(page.locator('input:visible:not([type=password]):not([type=file]),textarea:visible'))
-    if(await field.count()!==1)return {error:'Choose one visible input by its label.'}
+    if(await field.count()!==1)return {error:await closed(page.getByLabel(arg.slice(0,idx).trim(),{exact:true}))||'Choose one visible input by its label. Use look to see the labels.'}
     await field.fill(arg.slice(idx+1).trim())
    }else if(op==='key'&&['Tab','Shift+Tab','Enter','Space','Escape','ArrowDown','ArrowUp'].includes(arg)){
     await page.keyboard.press(arg)

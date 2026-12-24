@@ -45,4 +45,15 @@ Try keyboard navigation alongside visual inspection. Most commands take a few se
 
 ## Finish
 
-After `quit`, run `./lab/run verify` then `make clean-lab` to dispose of this site's guests and network. This deletes the site's live database and serving state. It leaves your local session directories in place. If the terminal closes unexpectedly, verify the site before continuing. Do not publish ports or join this lab to an existing network.
+After `quit`, run `./lab/run verify` then `make clean-lab` to dispose of this site's guests and network. This deletes the site's live database and serving state. It leaves your local session directories in place.
+
+To see whether your export is portable, rebuild the site from it. This starts an empty lab, recreates the zones, subnet and reservations from the file, and connects printer-08 to it. It compares everything it can represent and lists the rest. Printer-08 must be verified before you export.
+
+```sh
+./lab/restore build/desk-YOURSESSION/NNN-export.json
+make clean-lab
+```
+
+The control history stays in your files. The rebuilt site starts with an empty zonectl database.
+
+If the terminal closes unexpectedly, verify the site before continuing. Do not publish ports or join this lab to an existing network.

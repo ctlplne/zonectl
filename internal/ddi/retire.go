@@ -208,10 +208,12 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 	}
 	for _, l := range s.Network.Leases {
 		if l.Device == p.Claim.Device && l.State == 0 && l.End > now.Unix() {
+			// A lease shows what Kea granted, not that the device is still on.
+			end := time.Unix(l.End, 0).UTC().Format(time.RFC3339)
 			if l.Address == p.Claim.Address {
-				h.Notes = append(h.Notes, "The old device still uses this address. Turn it off, or request it again if it stays.")
+				h.Notes = append(h.Notes, "The old device holds a lease for this address until "+end+". Turn it off, or request it again if it stays.")
 			} else {
-				h.Notes = append(h.Notes, "The old device is still online and has moved to "+l.Address+". That does not affect "+p.Claim.Address+". Request the device again if it stays.")
+				h.Notes = append(h.Notes, "The old device moved to "+l.Address+" and holds a lease there until "+end+". That does not affect "+p.Claim.Address+". Request the device again if it stays.")
 			}
 		}
 		if l.Address != p.Claim.Address {

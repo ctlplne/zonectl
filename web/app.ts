@@ -123,7 +123,9 @@ async function loadInventoryReport(path='inventory',body?:BodyInit){
   el('workspace').hidden=false
   render()
   await changes()
-  message(current.Snapshot.Plan?.length?current.Findings.length+' findings at last check.':'No plan yet. Preview a CSV file to compare it with the connected services.')
+  // An expired observation is a finding too, so the number grows with time.
+  const old=current.Findings.filter(f=>f.Problem.includes('expired')).length
+  message((path==='refresh'||path==='plan'?'Observations saved. ':'')+(current.Snapshot.Plan?.length?current.Findings.length+' findings at last check.'+(old?' '+old+' of them only say that an observation has expired. Compare the plan again for current ones.':''):'No plan yet. Preview a CSV file to compare it with the connected services.'))
   el('mode').textContent=path==='preview'?'Preview only. No changes saved.':'Read-only comparison. Missing observations do not establish availability.'
  }catch(e){message(String(e))}
 }
