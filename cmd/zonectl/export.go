@@ -55,6 +55,9 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if snap.DNS == ddi.BIND9 {
 			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from one BIND 9 view by signed transfer. named.conf, other views, ACLs, TSIG keys, DNSSEC and zone options are not exported. Reconstruction produces PowerDNS zones only.")
 		}
+		if snap.DNS != "" && snap.DNS != ddi.BIND9 {
+			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from "+snap.DNS+". Zone settings, access policy, signing, health checks, tags and the account are not exported.")
+		}
 		if snap.IPAM != nil {
 			bundle.Exceptions = append(bundle.Exceptions, "The address plan is the last saved NetBox read and may be older than the provider data. NetBox remains its owner.")
 			for _, o := range snap.IPAM.Occupied {
@@ -78,6 +81,10 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		for _, r := range snap.Records {
 			if r.HasComments || len(r.Disabled) > 0 {
 				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s has comments or disabled records requiring manual review", r.Name, r.Type))
+			}
+			if r.Policy != "" {
+				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s is decided by a provider feature (%s) and is not portable", r.Name, r.Type, r.Policy))
+				continue
 			}
 			switch r.Type {
 			case "SOA", "NS", "A", "PTR", "TXT":

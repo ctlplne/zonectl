@@ -36,6 +36,9 @@ type Record struct {
 	TTL              uint32
 	Values, Disabled []string
 	ManagedType      bool
+	// Policy names a provider feature, such as an alias or a proxy, that
+	// decides the answer. zonectl never changes such a set.
+	Policy string `json:",omitempty"`
 }
 type Lease struct {
 	Address, Device string
@@ -71,8 +74,12 @@ type Answer struct {
 
 // Authoritative zone sources. A snapshot with an empty DNS field came from PowerDNS.
 const (
-	PowerDNS = "PowerDNS"
-	BIND9    = "BIND 9"
+	PowerDNS   = "PowerDNS"
+	BIND9      = "BIND 9"
+	Route53    = "Route 53"
+	AzureDNS   = "Azure DNS"
+	GoogleDNS  = "Google Cloud DNS"
+	Cloudflare = "Cloudflare"
 )
 
 type Snapshot struct {
@@ -218,6 +225,10 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	}
 	s.IPAM.findings(now, add)
 	for _, r := range s.Records {
+		if r.Policy != "" {
+			add(Assignment{Name: r.Name}, s.ZoneSource(), r.Type+" is decided by a provider feature: "+r.Policy, "Check the answer from the intended network. Change it only at the provider.")
+			continue
+		}
 		if !r.ManagedType {
 			add(Assignment{Name: r.Name}, s.ZoneSource(), r.Type+" is outside adapter coverage", "Retain this record at the provider.")
 		}

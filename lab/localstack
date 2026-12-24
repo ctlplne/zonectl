@@ -1,0 +1,17 @@
+#!/bin/sh
+# Route 53 adapter against LocalStack 3.8, an independent implementation of the
+# API. The guest has no network. The test binary runs inside it.
+set -eu
+cd "$(dirname "$0")/.."
+image=localstack/localstack:3.8
+docker image inspect "$image" >/dev/null
+GOCACHE="$PWD/build/cache" GOPROXY=off CGO_ENABLED=0 GOOS=linux go test -c -tags localstack -trimpath -o build/localstack.test ./internal/provider
+guest=$(docker run -d --rm --pull never --network none --label org.zonectl.lab=localstack -e SERVICES=route53 -e DISABLE_EVENTS=1 -e SKIP_SSL_CERT_DOWNLOAD=1 "$image")
+trap 'docker rm -f -v "$guest" >/dev/null 2>&1' EXIT
+for i in $(seq 1 90); do
+ if docker exec "$guest" curl -s --max-time 5 http://127.0.0.1:4566/_localstack/health 2>/dev/null | grep -q '"route53": "\(available\|running\)"'; then break; fi
+ sleep 2
+done
+docker cp build/localstack.test "$guest:/tmp/localstack.test"
+docker exec "$guest" /tmp/localstack.test -test.run LocalStack -test.v
+docker image inspect --format '{{index .RepoDigests 0}}' "$image"

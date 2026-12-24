@@ -60,7 +60,7 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 			if r.Zone != target.zone || r.Name != target.name {
 				continue
 			}
-			if found || r.Type != target.typ || r.TTL != PublishTTL || len(r.Values) != 1 || r.Values[0] != target.value || len(r.Disabled) > 0 || r.HasComments {
+			if found || r.Type != target.typ || r.TTL != PublishTTL || len(r.Values) != 1 || r.Values[0] != target.value || len(r.Disabled) > 0 || r.HasComments || r.Policy != "" {
 				return errors.New("published record changed before verification")
 			}
 			found = true

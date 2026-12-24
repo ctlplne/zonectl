@@ -65,7 +65,7 @@ func removal(records []Record, name, typ, value string) (Removal, error) {
 		if r.Name != name || r.Type != typ {
 			continue
 		}
-		if len(r.Disabled) > 0 || r.HasComments || r.TTL != PublishTTL || !slices.Contains(r.Values, value) {
+		if len(r.Disabled) > 0 || r.HasComments || r.Policy != "" || r.TTL != PublishTTL || !slices.Contains(r.Values, value) {
 			return Removal{}, ErrDrift
 		}
 		after := slices.DeleteFunc(slices.Clone(r.Values), func(v string) bool { return v == value })
@@ -107,7 +107,7 @@ func (s Snapshot) Complete(now time.Time) bool {
 }
 
 // Managed reports whether zonectl can write this snapshot's zones.
-// BIND 9 zones are observed only until the site has a validated update grant.
+// Other providers are observed only until the site has a validated update grant.
 func (s Snapshot) Managed() bool { return s.DNS == "" || s.ZoneUpdates }
 
 func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
@@ -169,6 +169,10 @@ func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 		return 0, nil
 	}
 }
+
+// SameSet compares two record sets, which have no order.
+func SameSet(a, b []string) bool { return sameValues(a, b) }
+
 func sameValues(a, b []string) bool {
 	left, right := slices.Clone(a), slices.Clone(b)
 	slices.Sort(left)

@@ -624,6 +624,7 @@ components:
         Values: {$ref: '#/components/schemas/Strings'}
         Disabled: {$ref: '#/components/schemas/Strings'}
         ManagedType: {type: boolean, description: Recognized record type only. A separate grant and approval are required to change it.}
+        Policy: {type: string, description: 'Provider feature that decides the answer, such as an alias, routing policy or proxy. Never changed by zonectl.'}
     Kea:
       type: object
       required: [Lifetime, Renew, Rebind, Options, ConfigDigest, SettingsDigest, ReservationDigests, Prefix, Pools, Reservations, Leases]
@@ -730,8 +731,8 @@ components:
       required: [Scope, Plan, Sources, Records, Network, Answers]
       properties:
         IPAM: {$ref: '#/components/schemas/IPAM'}
-        DNS: {type: string, enum: ['BIND 9'], description: Present only when zones were read by signed transfer from one BIND 9 view. Absent means PowerDNS.}
-        ZoneUpdates: {type: boolean, description: True only when a BIND 9 site has a validated update grant}
+        DNS: {type: string, enum: ['BIND 9', 'Route 53', 'Azure DNS', 'Google Cloud DNS', 'Cloudflare'], description: System that supplied the zones. Absent means PowerDNS.}
+        ZoneUpdates: {type: boolean, description: True only when a site that is not PowerDNS has a validated update grant}
         Scope: {$ref: '#/components/schemas/Site'}
         Plan: {type: [array, 'null'], items: {$ref: '#/components/schemas/Assignment'}}
         Sources: {type: [array, 'null'], items: {$ref: '#/components/schemas/Source'}}

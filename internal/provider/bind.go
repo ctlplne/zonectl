@@ -178,9 +178,9 @@ func group(zone string, rrs []dns.RR) ([]ddi.Record, uint32, error) {
 	return out, head.Serial, nil
 }
 
-// ErrPrerequisite means BIND refused the update because the name or record set
-// was not what the approved plan expects. BIND changed nothing.
-var ErrPrerequisite = errors.New("BIND 9 state differs from the approved prerequisites")
+// ErrPrerequisite means the provider refused the update because the name or
+// record set was not what the approved plan expects. It changed nothing.
+var ErrPrerequisite = errors.New("provider state differs from the approved prerequisites")
 
 // writer returns a copy that can send updates. The grant is checked again here.
 func (b BIND) writer(g Grant) (*BIND, error) {
@@ -201,6 +201,11 @@ func (c *Config) Manage(g Grant) error {
 		b := *c.BIND
 		b.managed = true
 		c.BIND = &b
+	}
+	if c.Cloud != nil {
+		x := *c.Cloud
+		x.managed = true
+		c.Cloud = &x
 	}
 	return nil
 }

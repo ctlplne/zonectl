@@ -78,7 +78,7 @@ func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now ti
 }
 
 // ErrReadOnlyZones rejects requests on a site whose zones zonectl only observes.
-var ErrReadOnlyZones = errors.New("this site's BIND 9 zones are read-only. An operator must grant updates before a device request")
+var ErrReadOnlyZones = errors.New("this site's DNS zones are read-only. An operator must grant updates before a device request")
 
 func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string, rules int) (Plan, error) {
 	var plan Plan
@@ -230,11 +230,11 @@ func (s Snapshot) prerequisites(delegated Range, name, reverse string, rules int
 	return Fingerprint([]any{rules, s.Scope, delegated, name, reverse, policy, s.Network.Prefix, s.Network.Pools, s.Network.SettingsDigest})
 }
 
-// stableRecords drops the SOA serial for BIND 9. Its dynamic updates raise the
-// serial, so an approved change would otherwise invalidate itself. Every other
+// stableRecords drops the SOA serial except for PowerDNS. Other providers raise
+// the serial on each update, so an approved change would otherwise invalidate itself. Every other
 // zone difference still changes the prerequisites.
 func (s Snapshot) stableRecords() []Record {
-	if s.DNS != BIND9 {
+	if s.DNS == "" {
 		return s.Records
 	}
 	out := slices.Clone(s.Records)

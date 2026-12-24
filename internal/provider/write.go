@@ -18,7 +18,8 @@ type Grant struct {
 	Scope             ddi.Scope
 	API, Socket, Lock string
 	Exclusive         bool
-	// UpdateKeyFile is the TSIG key for BIND 9 updates. API is then the update address.
+	// UpdateKeyFile is the TSIG key for BIND 9 updates, when API is the update
+	// address, or the write credential of a cloud DNS site, when API is empty.
 	UpdateKeyFile string `json:",omitempty"`
 }
 
@@ -37,8 +38,16 @@ func (c Config) Writer(g Grant) (Config, error) {
 		c.BIND, c.Socket = b, g.Socket
 		return c, c.Validate()
 	}
+	if c.Cloud != nil {
+		w, err := c.Cloud.writer(g)
+		if err != nil {
+			return Config{}, err
+		}
+		c.Cloud, c.Socket = w, g.Socket
+		return c, c.Validate()
+	}
 	if g.UpdateKeyFile != "" {
-		return Config{}, errors.New("an update key applies only to a BIND 9 site")
+		return Config{}, errors.New("an update key applies only to a BIND 9 or cloud DNS site")
 	}
 	c.API, c.Socket = g.API, g.Socket
 	return c, c.Validate()
@@ -179,6 +188,13 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) err
 	if c.BIND != nil {
 		return c.BIND.publish(ctx, zone, name, typ, content, ddi.PublishTTL)
 	}
+	if c.Cloud != nil {
+		z, e := c.Cloud.zone(c.Scope, zone)
+		if e != nil {
+			return e
+		}
+		return c.Cloud.publish(ctx, z, name, typ, content, ddi.PublishTTL)
+	}
 	r, e := c.ReadZone(ctx, zone)
 	if e != nil {
 		return e
@@ -212,6 +228,13 @@ func (c Config) Withdraw(ctx context.Context, m ddi.Removal) error {
 	}
 	if c.BIND != nil {
 		return c.BIND.withdraw(ctx, m)
+	}
+	if c.Cloud != nil {
+		z, e := c.Cloud.zone(c.Scope, zone)
+		if e != nil {
+			return e
+		}
+		return c.Cloud.withdraw(ctx, z, m)
 	}
 	rr := map[string]any{"name": m.Before.Name, "type": m.Before.Type, "changetype": "DELETE"}
 	if len(m.After) > 0 {

@@ -45,16 +45,7 @@ var netboxTag = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 func (n NetBox) validate() error {
 	bad := errors.New("NetBox needs an https URL, or http on a literal loopback address, and an absolute token file")
-	u, err := url.Parse(n.URL)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || !strings.HasPrefix(n.TokenFile, "/") || n.VRF < 0 || (n.CAFile != "" && !strings.HasPrefix(n.CAFile, "/")) {
-		return bad
-	}
-	if u.Scheme == "http" {
-		ip, err := netip.ParseAddr(u.Hostname())
-		if err != nil || !ip.IsLoopback() {
-			return bad
-		}
-	} else if u.Scheme != "https" {
+	if !restrictedURL(n.URL) || !strings.HasPrefix(n.TokenFile, "/") || n.VRF < 0 || (n.CAFile != "" && !strings.HasPrefix(n.CAFile, "/")) {
 		return bad
 	}
 	return nil

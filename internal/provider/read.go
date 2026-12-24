@@ -25,6 +25,7 @@ import (
 type Config struct {
 	BIND                                      *BIND   `json:",omitempty"`
 	NetBox                                    *NetBox `json:",omitempty"`
+	Cloud                                     *Cloud  `json:",omitempty"`
 	PeerSocket                                string  `json:",omitempty"`
 	Views                                     []View  `json:",omitempty"`
 	Secondary                                 string  `json:",omitempty"`
@@ -96,7 +97,14 @@ func (c Config) Validate() error {
 	if c.PeerSocket != "" && (!strings.HasPrefix(c.PeerSocket, "/") || c.PeerSocket == c.Socket) {
 		return errors.New("use a separate absolute peer socket")
 	}
-	if c.BIND != nil {
+	if c.Cloud != nil {
+		if c.BIND != nil || c.API != "" || c.KeyFile != "" || c.Secondary != "" || !strings.HasPrefix(c.Socket, "/") {
+			return errors.New("a cloud DNS site uses only its cloud account, an absolute Kea socket and no PowerDNS, BIND or secondary settings")
+		}
+		if e := c.Cloud.validate(); e != nil {
+			return e
+		}
+	} else if c.BIND != nil {
 		if c.API != "" || c.KeyFile != "" || c.Secondary != "" || !strings.HasPrefix(c.Socket, "/") {
 			return errors.New("a BIND 9 site uses only the transfer key, an absolute Kea socket and no PowerDNS or secondary settings")
 		}
@@ -164,6 +172,9 @@ func (c Config) DNSSystem() string {
 	if c.BIND != nil {
 		return ddi.BIND9
 	}
+	if c.Cloud != nil {
+		return c.Cloud.system()
+	}
 	return ddi.PowerDNS
 }
 func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error) {
@@ -173,6 +184,13 @@ func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error)
 		}
 		r, _, err := c.BIND.transfer(ctx, zone)
 		return r, err
+	}
+	if c.Cloud != nil {
+		z, err := c.Cloud.zone(c.Scope, zone)
+		if err != nil {
+			return nil, err
+		}
+		return c.Cloud.read(ctx, z)
 	}
 	data, err := c.power(ctx, http.MethodGet, zone, nil)
 	if err != nil {
@@ -447,6 +465,9 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 	if c.BIND != nil {
 		s.DNS = ddi.BIND9
 		s.ZoneUpdates = c.BIND.managed
+	}
+	if c.Cloud != nil {
+		s.DNS, s.ZoneUpdates = c.Cloud.system(), c.Cloud.managed
 	}
 	read := func(system string, f func() error) {
 		src := c.source(system)

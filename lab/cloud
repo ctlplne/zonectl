@@ -1,0 +1,89 @@
+#!/bin/sh
+# Put an imitation cloud DNS API in front of a fresh ./lab/run managed site.
+# cloud start PROVIDER | race. Then run the lifecycle scripts and ./lab/run clean.
+# This proves adapter logic, never the behaviour of the real service.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+case "${1:-}" in
+start)
+ provider=$2
+ case "$provider" in route53|azure|google|cloudflare) ;; *) exit 1 ;; esac
+ GOCACHE="$PWD/build/cache" GOPROXY=off CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/standin-linux ./lab/standin
+ docker cp build/standin-linux "$server:/usr/local/bin/standin"
+ docker cp lab/. "$server:/lab/"
+ docker exec -i -e PROVIDER="$provider" "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+jq -e '.Execution.Exclusive==true and .Provider.Cloud==null' /run/zc/config >/dev/null
+python3 - "$PROVIDER" <<'PY'
+import json,secrets,subprocess,sys
+p=sys.argv[1]
+for role in ('read','write'):
+    if p=='route53': c=dict(AccessKeyID='AKIA'+secrets.token_hex(8).upper(),SecretAccessKey=secrets.token_hex(20))
+    elif p=='azure': c=dict(TenantID='tenant-1',ClientID='zonectl-'+role,ClientSecret=secrets.token_hex(20))
+    elif p=='google':
+        key=subprocess.run(['openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:2048'],check=True,capture_output=True,text=True).stdout
+        c=dict(type='service_account',client_email=role+'@project-1.example',private_key=key,private_key_id=role)
+    else: c=dict(Token=secrets.token_hex(20))
+    json.dump(c,open(f'/run/zc/cloud-{role}.json','w'))
+ids=dict(route53=('ZLABFORWARD','ZLABREVERSE',{}),azure=('lab.test','2.0.192.in-addr.arpa',dict(Account='sub-1/dns-rg',TokenURL='http://127.0.0.1:8090/signin')),
+ google=('lab-forward','lab-reverse',dict(Account='project-1',TokenURL='http://127.0.0.1:8090/signin/token')),cloudflare=('cf-forward','cf-reverse',{}))[p]
+c=json.load(open('/run/zc/config'))
+c['Provider'].update(API='',KeyFile='',Cloud=dict(Provider=p,Forward=ids[0],Reverse=ids[1],Endpoint='http://127.0.0.1:8090',CredentialFile='/run/zc/cloud-read.json',**ids[2]))
+c['Execution'].update(API='',UpdateKeyFile='/run/zc/cloud-write.json')
+json.dump(c,open('/run/zc/config.cloud','w'))
+if p=='cloudflare':
+    c['Execution']={}
+    json.dump(c,open('/run/zc/config.readonly','w'))
+PY
+chown zonectl_runtime /run/zc/cloud-read.json /run/zc/cloud-write.json /run/zc/config.cloud
+standin "$PROVIDER" /run/zc >/run/standin.log 2>&1 &
+sleep 1
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+mv /run/zc/config.cloud /run/zc/config
+if [ "$PROVIDER" = cloudflare ]; then
+ if restart; then echo 'started with a Cloudflare write grant'; exit 1; fi
+ grep -q 'read-only' /run/api.log
+ mv /run/zc/config.readonly /run/zc/config
+ chown zonectl_runtime /run/zc/config
+fi
+restart
+zonectl refresh /lab/plan.csv >/run/cloud-ready
+jq -e --arg p "$PROVIDER" '.Snapshot.DNS==({route53:"Route 53",azure:"Azure DNS",google:"Google Cloud DNS",cloudflare:"Cloudflare"}[$p]) and all(.Snapshot.Sources[]; .Problem=="") and
+ ((.Snapshot.ZoneUpdates==true)==($p!="cloudflare")) and any(.Findings[]; .Problem|contains("PTR differs"))' /run/cloud-ready >/dev/null
+if [ "$PROVIDER" = cloudflare ]; then
+ if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/x 2>&1; then exit 1; fi
+ grep -q 'read-only' /run/x
+ zonectl export | jq -e 'any(.Exceptions[]; contains("Cloudflare"))' >/dev/null
+ echo 'PASS Cloudflare is read-only at startup and on request, and export works'
+fi
+: >/run/read-trace
+echo "PASS $PROVIDER stand-in in front of the real authority, separate read and write credentials"
+echo ready >/run/cloud-phase
+INNER
+ test "$(docker exec "$server" cat /run/cloud-phase)" = ready
+ docker exec "$server" cat /run/cloud-ready | ruby api/response.rb inventory
+ ;;
+race)
+ docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/proposed
+jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/dev/null
+touch /run/race-A
+if zonectl apply /run/approve >/dev/null 2>&1; then echo 'overwrote a rival record'; exit 1; fi
+test ! -e /run/race-A
+if grep -q accepted /run/read-trace; then exit 1; fi
+if zonectl apply /run/approve >/run/raced 2>&1; then exit 1; fi
+grep -q 'reconcile before continuing' /run/raced
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.77
+echo 'PASS the provider condition stopped a change that a rival writer had beaten, and the rival record stayed'
+echo raced >/run/cloud-phase
+INNER
+ test "$(docker exec "$server" cat /run/cloud-phase)" = raced
+ ;;
+*) echo 'use start PROVIDER or race' >&2; exit 1 ;;
+esac
+./lab/run verify
