@@ -512,6 +512,33 @@ async function changes(){
    }
    panel.append(wrap,button)
   }
+  const role=user.Role
+  if(['proposed','approved'].includes(state)&&(role==='approver'||role==='requester'&&user.ID===p.Requester)){
+   const {field,wrap}=textField(role==='approver'?'Reason to reject':'Reason to cancel the request')
+   const button=document.createElement('button')
+   button.textContent=role==='approver'?'Reject this request':'Cancel this request'
+   button.onclick=async()=>{
+    if(!field.reportValidity())return
+    try{await api('cancel',JSON.stringify({ID:p.ID,Revision,Reason:field.value}));await changes();message(p.Claim.Name+' · cancelled. The address is free again.')}
+    catch(err){message(String(err))}
+   }
+   panel.append(wrap,button)
+  }
+  if(!['proposed','approved','retired','cancelled'].includes(state)){
+   const result=document.createElement('p')
+   const button=document.createElement('button')
+   button.textContent='Compare with live systems'
+   button.onclick=async()=>{
+    button.disabled=true
+    result.textContent='Checking.'
+    try{
+     const c=await api('device?id='+p.ID) as {Complete:boolean,Expected:boolean,Checked:string,Drift:string[]}
+     result.textContent=c.Checked+'\n'+(!c.Complete?'A source did not answer. This check proves nothing.':!c.Expected?'This change is in progress, so it cannot be compared yet.':c.Drift.length?'Differences: '+c.Drift.join('. ')+'.':'The reservation, both records and all answers match.')
+    }catch(err){result.textContent=String(err)}
+    button.disabled=false
+   }
+   panel.append(button,result)
+  }
   if(actionRole==='operator'&&state==='approved'&&!planned){
    const start=textField('Start (UTC)'),until=textField('Latest finish (UTC)')
    const button=document.createElement('button')

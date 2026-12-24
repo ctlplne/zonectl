@@ -18,9 +18,9 @@ import (
 
 const maxReply = 8 << 20
 
-// restrictedURL accepts https, or http on a literal loopback address, with no
+// RestrictedURL accepts https, or http on a literal loopback address, with no
 // credentials, query or fragment.
-func restrictedURL(s string) bool {
+func RestrictedURL(s string) bool {
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 		return false
@@ -32,9 +32,9 @@ func restrictedURL(s string) bool {
 	return u.Scheme == "https"
 }
 
-// restrictedClient uses no proxy and follows no redirect, so credentials only
+// RestrictedClient uses no proxy and follows no redirect, so credentials only
 // reach the configured server.
-func restrictedClient(caFile string) (*http.Client, error) {
+func RestrictedClient(caFile string) (*http.Client, error) {
 	conf := &tls.Config{MinVersion: tls.VersionTLS12}
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)

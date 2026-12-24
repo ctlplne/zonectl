@@ -37,7 +37,8 @@ type Server struct {
 	Provider    provider.Config
 	Delegated   ddi.Range
 	Users       []User
-	DB          store.DB `json:"-"`
+	Webhooks    []Webhook `json:",omitempty"`
+	DB          store.DB  `json:"-"`
 }
 type Report struct {
 	Snapshot ddi.Snapshot
@@ -92,6 +93,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, "Sign in with a valid token.")
 		return
 	}
+	if u.Role == monitorRole {
+		send(w, 403, "This token can only read metrics.")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
@@ -106,6 +111,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "GET /v1/windows", "POST /v1/freeze", "POST /v1/unfreeze", "POST /v1/schedule", "POST /v1/unschedule":
 		s.windows(ctx, w, r, u)
+		return
+	case "POST /v1/cancel":
+		s.cancel(ctx, w, r, u)
 		return
 	case "POST /v1/capacity":
 		s.capacity(ctx, w, r, u)
@@ -151,6 +159,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.List(); return e })
+	case "GET /v1/device":
+		id := r.URL.Query().Get("id")
+		if !validID.MatchString(id) {
+			send(w, 400, "Supply the device change ID.")
+			return
+		}
+		result, err = s.device(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			send(w, 404, "No matching change in this scope.")
+			return
+		}
 	case "GET /v1/evidence":
 		id := r.URL.Query().Get("id")
 		if !validID.MatchString(id) {
@@ -282,7 +301,7 @@ func run(args []string) error {
 			return errors.New("provide one search term")
 		}
 		args[0] += "?q=" + url.QueryEscape(args[1])
-	case "evidence":
+	case "evidence", "device":
 		if len(args) != 2 || !validID.MatchString(args[1]) {
 			return errors.New("provide a change ID")
 		}
@@ -303,11 +322,11 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use plan to read, or plan with a revision file to save")
 		}
-	case "ready", "sites", "overview", "windows", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "overview", "metrics", "windows", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
-	case "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
+	case "cancel", "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
 		if len(args) != 2 {
 			return errors.New("provide an input file path")
 		}

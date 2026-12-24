@@ -1,0 +1,65 @@
+#!/bin/sh
+# Metrics, request logs and webhooks. Run after ./lab/run managed, then finish
+# with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+docker cp lab/. "$server:/lab/"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+python3 - <<'PY'
+import hashlib,json,secrets
+token=secrets.token_hex(32)
+open('/run/zc/monitor','w').write(token)
+open('/run/zc/hook-secret','w').write(secrets.token_hex(32))
+c=json.load(open('/run/zc/config'))
+c['Users'].append(dict(ID='prometheus',Role='monitor',Digest=hashlib.sha256(token.encode()).hexdigest()))
+c['Webhooks']=[dict(Name='tickets-01',URL='http://127.0.0.1:8095/hook',SecretFile='/run/zc/hook-secret')]
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/hook-secret /run/zc/config
+: >/run/hooks
+python3 /lab/hook-receiver.py >/run/hook.log 2>&1 &
+restart
+as monitor metrics >/run/metrics
+grep -q '^zonectl_devices{tenant="demo",site="bench",view="internal"} 1$' /run/metrics
+grep -q '^zonectl_pool_addresses{.*} 50$' /run/metrics
+grep -q '^zonectl_saved_complete{.*} 1$' /run/metrics
+if grep -q 'plotter\|192\.0\.2\|02:00\|Facilities' /run/metrics; then echo 'inventory value in metrics'; exit 1; fi
+if as monitor inventory >/run/x 2>&1; then exit 1; fi
+grep -q 'only read metrics' /run/x
+echo 'PASS the monitor token reads counts and nothing else'
+seen(){ jq -s '[.[]|select(.code==204)]|length' /run/hooks; }
+sleep 8
+test "$(seen)" = 0
+as developer request /lab/request.json | jq '{ID:.Plan.ID,Revision}' >/run/approve
+as reviewer approve /run/approve >/dev/null
+for i in $(seq 1 20); do if [ "$(seen)" -ge 2 ]; then break; fi; sleep 1; done
+jq -s -e '[.[]|select(.code==204).notice|[.Kind,.ID,.State]]==[["proposed","printer-07-001","proposed"],["approved","printer-07-001","approved"]]' /run/hooks >/dev/null
+echo 'PASS signed notices arrived in order. Older history was not replayed to a new receiver'
+# The receiver fails, the change continues, and management restarts meanwhile.
+touch /run/hook-down
+begin=$(date +%s%3N)
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+test $(( $(date +%s%3N)-begin )) -lt 10000
+sleep 7
+restart
+grep -q '"webhook delivery failing"' /run/api.log || sleep 7
+rm /run/hook-down
+for i in $(seq 1 60); do if jq -s -e 'any(.[]; .code==204 and .notice.Kind=="awaiting-observation")' /run/hooks >/dev/null; then break; fi; sleep 1; done
+jq -s -e '[.[]|select(.code==204).notice.Kind]==["proposed","approved","awaiting-observation"]' /run/hooks >/dev/null
+jq -s -e 'any(.[]; .code==503) and all(.[]; .code!=400) and ([.[]|select(.code==204).notice.Seq]|.==sort and length==(unique|length))' /run/hooks >/dev/null
+if grep -q 'printer-07\.lab\|192\.0\.2\|02:00\|Facilities' /run/hooks; then echo 'inventory value in a notice'; exit 1; fi
+echo 'PASS a receiver outage and a management restart delayed notices without losing, repeating or reordering them'
+grep '"msg":"request"' /run/api.log | tail -5 | jq -e 'has("status") and has("ms") and has("user") and has("site")' >/dev/null
+if grep -f /run/zc/netops -f /run/zc/monitor -f /run/zc/hook-secret /run/api.log; then echo 'secret in the log'; exit 1; fi
+if grep -q 'printer-07\.lab\|192\.0\.2\.\|02:00:' /run/api.log; then echo 'inventory value in the log'; exit 1; fi
+echo 'PASS JSON request log without tokens, names or addresses'
+echo done >/run/integration-phase
+INNER
+test "$(docker exec "$server" cat /run/integration-phase)" = done
+./lab/run verify

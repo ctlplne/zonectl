@@ -1,0 +1,175 @@
+#!/bin/sh
+# Install, upgrade, roll back and remove the chart on a disposable Kubernetes
+# node with no route out. Needs docker, kind, helm and kubectl. The node and
+# PostgreSQL images must be present. Run make image and make chart first.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+name=zonectl-helm
+net=zonectl-helm-net
+node=$name-control-plane
+node_image=kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+pg_image=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+image=$(cat build/zonectl.iid)
+chart=build/chart/$(awk '{print $2}' build/chart/SHA256SUMS)
+(cd build/chart && shasum -a 256 -c SHA256SUMS >/dev/null)
+for i in "$node_image" "$pg_image" "$image"; do docker image inspect "$i" >/dev/null; done
+if docker inspect "$node" >/dev/null 2>&1 || docker network inspect "$net" >/dev/null 2>&1; then echo "An earlier $name run is still present." >&2; exit 1; fi
+work=$(mktemp -d build/helm-XXXXXX)
+relay=
+cleanup(){
+ if [ -n "$relay" ]; then kill "$relay" 2>/dev/null || true; fi
+ docker rm -f -v "$node" >/dev/null 2>&1 || true
+ if [ "$(docker network inspect --format '{{index .Labels "org.zonectl.lab"}}' "$net" 2>/dev/null)" = helm-v1 ]; then docker network rm "$net" >/dev/null; fi
+ docker image rm zonectl-helm-postgres:lab zonectl-helm-old:lab >/dev/null 2>&1 || true
+ rm -r "${work:?}"
+}
+trap cleanup EXIT
+export KUBECONFIG="$PWD/$work/kubeconfig" KIND_EXPERIMENTAL_DOCKER_NETWORK="$net" HELM_CACHE_HOME="$PWD/$work/cache" HELM_CONFIG_HOME="$PWD/$work/config" HELM_DATA_HOME="$PWD/$work/data"
+: >"$KUBECONFIG"
+docker network create --internal --label org.zonectl.lab=helm-v1 "$net" >/dev/null
+# The node derives a DNS address from its default route, which this network does
+# not have. Name the bridge address for it when kind starts the node.
+real=$(command -v docker)
+bridge=$(docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$net")
+mkdir "$work/bin"
+cat >"$work/bin/docker" <<END
+#!/bin/sh
+if [ "\$1" = run ]; then shift; exec "$real" run --add-host "host.docker.internal:$bridge" "\$@"; fi
+exec "$real" "\$@"
+END
+chmod +x "$work/bin/docker"
+# kind asks Docker for a host port, which an internal network never provides. It
+# can then fail after the cluster is ready, so check the cluster itself.
+PATH="$PWD/$work/bin:$PATH" kind create cluster --name "$name" --image "$node_image" --retain --wait 300s >"$work/kind.log" 2>&1 || true
+test "$(docker inspect --format '{{len .NetworkSettings.Networks}} {{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$node")" = "1 $net"
+test -z "$(docker port "$node")"
+if docker exec "$node" timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then echo 'the node can reach the internet'; exit 1; fi
+docker exec "$node" kubectl --kubeconfig /etc/kubernetes/admin.conf wait --for=condition=Ready node --all --timeout=300s >/dev/null || { tail -20 "$work/kind.log"; exit 1; }
+# Reach the API through docker exec, on a free loopback port of this machine.
+port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+python3 lab/api-relay.py "$node" "$port" 6443 & relay=$!
+docker exec "$node" cat /etc/kubernetes/admin.conf | sed "s|server: .*|server: https://127.0.0.1:$port|" >"$KUBECONFIG"
+k(){ kubectl -n zonectl "$@"; }
+for i in $(seq 1 20); do if kubectl get ns >/dev/null 2>&1; then break; fi; sleep 1; done
+test "$(kubectl get nodes -o name)" = "node/$node"
+echo "PASS Kubernetes $(kubectl version -o json | python3 -c 'import json,sys;print(json.load(sys.stdin)["serverVersion"]["gitVersion"])') on one node without a route out or a host port"
+load(){ docker save "$1" | docker exec -i "$node" ctr -n k8s.io images import --digests - >/dev/null; }
+docker tag "$pg_image" zonectl-helm-postgres:lab
+load zonectl-helm-postgres:lab
+# An older image with the same program and another digest stands in for the
+# previous release.
+printf 'FROM %s\nLABEL org.zonectl.test=previous\n' "$image" | docker build -q --network none --pull=false --provenance=false -t zonectl-helm-old:lab - >/dev/null
+docker tag "$image" zonectl-helm-new:lab
+digest(){ # Load an image and print the manifest digest the runtime resolves.
+ load "$1"
+ d=$(docker exec "$node" ctr -n k8s.io images ls "name==docker.io/library/$1" | awk 'NR==2{print $3}')
+ docker exec "$node" ctr -n k8s.io images tag "docker.io/library/$1" "docker.io/library/zonectl@$d" >/dev/null
+ echo "$d"
+}
+old=$(digest zonectl-helm-old:lab); new=$(digest zonectl-helm-new:lab)
+docker image rm zonectl-helm-new:lab >/dev/null
+test "$old" != "$new"
+kubectl create namespace zonectl >/dev/null
+db=10.96.0.50
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=lab-ca -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=db -keyout "$work/db.key" -out "$work/db.csr" 2>/dev/null
+printf 'subjectAltName=IP:%s\n' "$db" >"$work/san"
+openssl x509 -req -in "$work/db.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial -days 2 -extfile "$work/san" -out "$work/db.crt" 2>/dev/null
+openssl rand -hex 24 | tr -d '\n' >"$work/admin"; openssl rand -hex 24 | tr -d '\n' >"$work/runtime"
+k create secret generic postgres-tls --from-file=tls.crt="$work/db.crt" --from-file=tls.key="$work/db.key" --from-file=admin="$work/admin" >/dev/null
+k apply -f - >/dev/null <<END
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: postgres}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres}
+spec: {clusterIP: $db, selector: {app.kubernetes.io/name: postgresql, app.kubernetes.io/instance: bench-db}, ports: [{port: 5432}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: postgres}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app.kubernetes.io/name: postgresql, app.kubernetes.io/instance: bench-db}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: postgresql, app.kubernetes.io/instance: bench-db}}
+    spec:
+      containers:
+        - name: postgres
+          image: docker.io/library/zonectl-helm-postgres:lab
+          imagePullPolicy: Never
+          command: [sh, -ec, "install -o postgres -g postgres -m 600 /tls/tls.key /tmp/tls.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/tls.crt -c ssl_key_file=/tmp/tls.key"]
+          env: [{name: POSTGRES_PASSWORD_FILE, value: /tls/admin}, {name: POSTGRES_DB, value: zonectl}, {name: PGDATA, value: /data/pg}, {name: POSTGRES_HOST_AUTH_METHOD, value: scram-sha-256}]
+          readinessProbe: {exec: {command: [pg_isready, -q, -h, 127.0.0.1]}}
+          volumeMounts: [{name: tls, mountPath: /tls}, {name: data, mountPath: /data}]
+      volumes: [{name: tls, secret: {secretName: postgres-tls, defaultMode: 292}}, {name: data, persistentVolumeClaim: {claimName: postgres}}]
+END
+k rollout status deployment/postgres --timeout=180s >/dev/null || { k describe pods | tail -20; k logs deployment/postgres | tail; exit 1; }
+sql(){ k exec -i deployment/postgres -- psql -qtAX -v ON_ERROR_STOP=1 -U postgres -d zonectl "$@"; }
+docker run --rm --pull never --network none "$image" schema | sql >/dev/null
+{ printf "ALTER ROLE zonectl_runtime LOGIN PASSWORD '"; cat "$work/runtime"; printf "';\n"; } | sql >/dev/null
+# Plain connections must be refused, or verify-full would prove little.
+sql -c "ALTER SYSTEM SET password_encryption='scram-sha-256'" >/dev/null
+k exec deployment/postgres -- sh -ec 'sed -i "s/^host all all all .*/hostssl all all all scram-sha-256/" /data/pg/pg_hba.conf; psql -qX -U postgres -c "SELECT pg_reload_conf()" >/dev/null'
+build/zonectl init examples/site.json "$work/site" >/dev/null
+secret(){ # NAME
+ { printf 'host=%s user=zonectl_runtime dbname=zonectl sslmode=verify-full sslrootcert=/etc/zonectl/db-ca.crt password=' "$db"; cat "$work/runtime"; } >"$work/database"
+ k create secret generic "$1" --from-file=server.json="$work/site/server.json" --from-file=db-ca.crt="$work/ca.crt" --from-file=database="$work/database" >/dev/null
+}
+values(){ printf 'image: {repository: docker.io/library/zonectl, digest: "%s"}\nsiteSecret: %s\npostgresInstance: bench-db\n' "$1" "$2" >"$work/values.yaml"; }
+z(){ k exec -i deployment/bench-zonectl -- /usr/bin/zonectl "$@"; }
+running(){ k get pods -l app.kubernetes.io/name=zonectl,app.kubernetes.io/instance=bench,pod-template-hash -o jsonpath='{.items[*].spec.containers[0].image}'; }
+secret site-v1
+values "$old" site-v1
+helm install bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null || { k describe pods -l app.kubernetes.io/name=zonectl | tail -25; k logs deployment/bench-zonectl | tail; exit 1; }
+test "$(running)" = "docker.io/library/zonectl@$old"
+test "$(z ready)" = '"ready"'
+z --token-stdin inventory <"$work/site/operator.token" | python3 -c 'import json,sys;assert json.load(sys.stdin)["Snapshot"]["Plan"] is None'
+{ cat "$work/site/operator.token"; printf 'address,name,device,owner\n192.0.2.45,plotter.lab.test,02:00:00:00:00:45,Facilities\n'; } | z --token-stdin refresh - | python3 -c 'import json,sys;s=json.load(sys.stdin)["Snapshot"]["Sources"];assert len(s)==4 and all(x["Problem"] for x in s)'
+history(){ z --token-stdin history <"$work/site/operator.token" | python3 -c 'import hashlib,json,sys;h=json.load(sys.stdin);print(len(h),hashlib.sha256(json.dumps(h,sort_keys=True).encode()).hexdigest())'; }
+before=$(history)
+echo 'PASS install with PostgreSQL over verified TLS. Missing DNS and DHCP sources were reported as missing'
+k run plain --image=docker.io/library/zonectl-helm-postgres:lab --image-pull-policy=Never --restart=Never --env="PGPASSWORD=$(cat "$work/runtime")" --command -- psql "host=$db user=zonectl_runtime dbname=zonectl sslmode=disable" -c 'select 1' >/dev/null
+k wait --for=jsonpath='{.status.phase}'=Failed pod/plain --timeout=60s >/dev/null
+k logs plain 2>&1 | grep -q 'no encryption'
+k delete pod plain --wait=false >/dev/null
+k apply -f lab/helm-policy.yaml >/dev/null
+k wait --for=condition=Ready pod/decoy pod/outside pod/inside --timeout=120s >/dev/null
+decoy=$(k get pod decoy -o jsonpath='{.status.podIP}'); inside=$(k get pod inside -o jsonpath='{.status.podIP}')
+reach(){ k exec "$1" -- nc -z -w 4 "$2" "$3" >/dev/null 2>&1; }
+sleep 5
+reach outside "$decoy" 5432; reach outside 10.96.0.1 443; reach inside "$db" 5432
+for x in "inside $decoy 5432" "inside 10.96.0.1 443" "outside $inside 8080"; do
+ set -- $x
+ if reach "$1" "$2" "$3"; then echo "the policy allowed $x"; exit 1; fi
+done
+k exec inside -- nc -z -w 4 127.0.0.1 8080
+echo 'PASS the policy let the pod reach only its database and blocked all incoming traffic. The same connections worked without it'
+k delete -f lab/helm-policy.yaml --wait=true >/dev/null
+secret site-v2
+values "$new" site-v2
+helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
+test "$(running)" = "docker.io/library/zonectl@$new"
+test "$(k get deployment bench-zonectl -o jsonpath='{.spec.template.spec.volumes[0].secret.secretName}')" = site-v2
+test "$(history)" = "$before"
+echo 'PASS upgrade changed the image and Secret and kept the history'
+values "$new" site-missing
+if helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 25s >/dev/null 2>&1; then echo 'accepted a missing Secret'; exit 1; fi
+helm rollback bench 1 -n zonectl --wait --timeout 3m >/dev/null
+test "$(running)" = "docker.io/library/zonectl@$old"
+test "$(history)" = "$before"
+echo 'PASS a failed upgrade was rolled back to the first release with the same history'
+k rollout restart deployment/postgres >/dev/null; k rollout status deployment/postgres --timeout=120s >/dev/null
+for i in $(seq 1 40); do if test "$(z ready 2>/dev/null)" = '"ready"'; then break; fi; sleep 2; done
+test "$(history)" = "$before"
+echo 'PASS management recovered by itself after a database restart'
+helm uninstall bench -n zonectl --wait >/dev/null
+test -z "$(k get deployment,networkpolicy,pod -l app.kubernetes.io/name=zonectl -o name)"
+test "$(k get secret site-v1 site-v2 -o name | wc -l | tr -d ' ')" = 2
+test "$(echo 'SELECT count(*) FROM zonectl.events' | sql)" = "${before%% *}"
+echo 'PASS removal left the database, its history and the Secrets in place'

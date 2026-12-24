@@ -111,3 +111,32 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 	}
 	return ddi.Windows(events)
 }
+
+// noticeKinds are the events worth telling another system about. Reads, saved
+// observations and the delivery records themselves stay local.
+const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
+ 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result')`
+
+// After returns notable events beyond a position, in order.
+func (t *Tx) After(seq int64, limit int) ([]Event, error) {
+	rows, err := t.Query(t.ctx, "SELECT seq,actor,kind,request,body,occurred FROM zonectl.events WHERE seq>$1 AND kind IN "+noticeKinds+" ORDER BY seq LIMIT $2", seq, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
+}
+func (t *Tx) LastSeq() (int64, error) {
+	var n int64
+	err := t.QueryRow(t.ctx, "SELECT coalesce(max(seq),0) FROM zonectl.events").Scan(&n)
+	return n, err
+}
+
+// Delivered returns how far a webhook got and whether it ever started.
+func (t *Tx) Delivered(name string) (int64, bool, error) {
+	var n int64
+	err := t.QueryRow(t.ctx, "SELECT (body->>'Seq')::bigint FROM zonectl.events WHERE kind='delivered' AND body->>'Webhook'=$1 ORDER BY seq DESC LIMIT 1", name).Scan(&n)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	return n, err == nil, err
+}

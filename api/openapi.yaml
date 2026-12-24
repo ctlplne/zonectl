@@ -33,6 +33,18 @@ paths:
                     User: {type: string}
                     Role: {type: string, enum: [operator, requester, approver, observer]}
         default: {$ref: '#/components/responses/Error'}
+  /metrics:
+    get:
+      operationId: metrics
+      summary: Prometheus metrics for every site this token can use
+      description: Counts and times only. No name, address, device or owner appears. The monitor role can read this and nothing else.
+      responses:
+        '200':
+          description: Prometheus text format 0.0.4
+          content:
+            text/plain:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Error'}
   /overview:
     get:
       operationId: overview
@@ -196,6 +208,55 @@ paths:
                 Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
       responses:
         '200': {$ref: '#/components/responses/Inventory'}
+        default: {$ref: '#/components/responses/Error'}
+  /cancel:
+    post:
+      operationId: cancel
+      summary: Requester takes back, or approver rejects, a request that never reached a provider
+      description: Works in the states proposed and approved. Frees the address and ends an open schedule.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID, Revision, Reason]
+              properties:
+                ID: {$ref: '#/components/schemas/ID'}
+                Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                Reason: {type: string, minLength: 1, maxLength: 500}
+      responses:
+        '200': {$ref: '#/components/responses/Change'}
+        default: {$ref: '#/components/responses/Error'}
+  /device:
+    get:
+      operationId: device
+      summary: Compare one change with the live reservation, records and answers
+      parameters:
+        - {name: id, in: query, required: true, schema: {$ref: '#/components/schemas/ID'}}
+      responses:
+        '200':
+          description: Current comparison
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ID, State, Revision, Name, Address, Device, Checked, Complete, Expected, Drift]
+                properties:
+                  ID: {$ref: '#/components/schemas/ID'}
+                  State: {type: string}
+                  Revision: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  Name: {type: string}
+                  Address: {type: string, format: ipv4}
+                  Device: {type: string}
+                  Checked: {type: string, format: date-time}
+                  Complete: {type: boolean, description: False if a source is missing. An empty Drift then proves nothing.}
+                  Expected: {type: boolean, description: True if this change should be published in its state}
+                  Drift: {type: array, items: {type: string}}
+        '404':
+          description: No matching change in this scope
+          content: {application/json: {schema: {type: string}}}
         default: {$ref: '#/components/responses/Error'}
   /windows:
     get:

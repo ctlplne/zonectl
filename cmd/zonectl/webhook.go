@@ -1,0 +1,185 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"zonectl/internal/provider"
+	"zonectl/internal/store"
+)
+
+// Webhook receives signed notices about changes at one site. The event history
+// is the queue, so an outage or restart loses nothing.
+type Webhook struct {
+	Name, URL, SecretFile string
+	CAFile                string `json:",omitempty"`
+}
+
+// notice carries no name, address, device or owner. A receiver that needs them
+// reads the change with its own token.
+type notice struct {
+	Site, Tenant string
+	Seq          int64
+	Kind, Actor  string
+	ID           string `json:",omitempty"`
+	State        string `json:",omitempty"`
+	Occurred     time.Time
+}
+
+const (
+	webhookBatch = 50
+	webhookEvery = 5 * time.Second
+	webhookPause = 5 * time.Minute
+)
+
+func (h Webhook) validate() error {
+	if !validID.MatchString(h.Name) || !provider.RestrictedURL(h.URL) || !strings.HasPrefix(h.SecretFile, "/") || (h.CAFile != "" && !strings.HasPrefix(h.CAFile, "/")) {
+		return errors.New("a webhook needs a name of 8 to 80 letters, digits, hyphens or underscores, an https URL and an absolute secret file")
+	}
+	return nil
+}
+
+func (h Webhook) secret() ([]byte, error) {
+	raw, err := os.ReadFile(h.SecretFile)
+	raw = bytes.TrimSpace(raw)
+	if err != nil || len(raw) < 32 {
+		return nil, errors.New("missing webhook secret of at least 32 bytes")
+	}
+	return raw, nil
+}
+
+// signNotice covers the time and the body, so a receiver can refuse old copies.
+func signNotice(secret, body []byte, at int64) string {
+	m := hmac.New(sha256.New, secret)
+	fmt.Fprintf(m, "%d.", at)
+	m.Write(body)
+	return "t=" + strconv.FormatInt(at, 10) + ",v1=" + hex.EncodeToString(m.Sum(nil))
+}
+
+func (h Webhook) post(ctx context.Context, client *http.Client, secret []byte, n notice) error {
+	body, err := json.Marshal(n)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.URL, bytes.NewReader(body))
+	if err != nil {
+		return errors.New("invalid request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Zonectl-Signature", signNotice(secret, body, time.Now().Unix()))
+	req.Header.Set("Idempotency-Key", n.Tenant+"/"+n.Site+"/"+strconv.FormatInt(n.Seq, 10))
+	res, err := client.Do(req)
+	if err != nil {
+		return errors.New("no response")
+	}
+	res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return fmt.Errorf("HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+// notify sends waiting notices in order. It stores the position after each
+// batch, so a receiver may see a notice twice but never misses one.
+func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client) (sent int, err error) {
+	secret, err := h.secret()
+	if err != nil {
+		return 0, err
+	}
+	var events []store.Event
+	start := int64(-1)
+	err = s.DB.Do(ctx, true, func(t *store.Tx) error {
+		at, known, e := t.Delivered(h.Name)
+		if e != nil {
+			return e
+		}
+		if !known {
+			// A new receiver starts now. Old history is not replayed to it.
+			if at, e = t.LastSeq(); e != nil {
+				return e
+			}
+			return t.Append("system", "delivered", rand.Text(), map[string]any{"Webhook": h.Name, "Seq": at})
+		}
+		start = at
+		events, e = t.After(at, webhookBatch)
+		return e
+	})
+	if err != nil || start < 0 || len(events) == 0 {
+		return 0, err
+	}
+	last := start
+	for _, e := range events {
+		var b struct {
+			ID, State string
+			Plan      struct{ ID string }
+			Client    struct{ ID string }
+		}
+		json.Unmarshal(e.Body, &b)
+		n := notice{Site: s.Provider.Scope.Site, Tenant: s.Provider.Scope.Tenant, Seq: e.Seq, Kind: e.Kind, Actor: e.Actor, ID: b.ID, State: b.State, Occurred: e.Occurred}
+		if n.ID == "" {
+			n.ID = b.Plan.ID
+		}
+		if n.ID == "" {
+			n.ID = b.Client.ID
+		}
+		if err = h.post(ctx, client, secret, n); err != nil {
+			break
+		}
+		last = e.Seq
+		sent++
+	}
+	if last > start {
+		if e := s.DB.Do(ctx, true, func(t *store.Tx) error {
+			return t.Append("system", "delivered", rand.Text(), map[string]any{"Webhook": h.Name, "Seq": last})
+		}); e != nil {
+			return sent, e
+		}
+	}
+	return sent, err
+}
+
+// deliver runs apart from the site's request slots. A failing receiver never
+// delays a change.
+func (s *Server) deliver(ctx context.Context, h Webhook) {
+	client, err := provider.RestrictedClient(h.CAFile)
+	logger := slog.With("site", s.Provider.Scope.Site, "webhook", h.Name)
+	if err != nil {
+		logger.Error("webhook disabled", "problem", err.Error())
+		return
+	}
+	pause, failing := webhookEvery, false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+		_, err := s.notify(ctx, h, client)
+		if err != nil {
+			if !failing {
+				logger.Warn("webhook delivery failing", "problem", err.Error())
+			}
+			failing, pause = true, min(pause*2, webhookPause)
+			continue
+		}
+		if failing {
+			logger.Info("webhook delivery recovered")
+		}
+		failing, pause = false, webhookEvery
+	}
+}

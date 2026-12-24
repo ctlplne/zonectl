@@ -1,0 +1,107 @@
+#!/bin/sh
+# OpenTofu with the zonectl provider. Run after ./lab/run managed, then finish
+# with ./lab/run clean. Needs tofu on this machine. Nothing is downloaded.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+root=$PWD
+./lab/run verify
+server=zonectl-ddi-service
+if nc -z 127.0.0.1 8771 2>/dev/null; then echo 'Port 8771 on loopback is in use here.' >&2; exit 1; fi
+(cd terraform && GOCACHE="$root/build/cache" GOPROXY=off GOSUMDB=off go build -trimpath -o ../build/tofu/terraform-provider-zonectl .)
+work=$(mktemp -d build/tofu-XXXXXX)
+python3 lab/api-relay.py "$server" & relay=$!
+trap 'kill "$relay" 2>/dev/null || true; rm -r "$root/${work:?}"' EXIT
+docker cp lab/. "$server:/lab/"
+docker exec "$server" cat /run/zc/developer >"$work/token"
+cat >"$work/tofurc" <<END
+provider_installation {
+  dev_overrides { "ctlplne/zonectl" = "$root/build/tofu" }
+  direct {}
+}
+END
+export TF_CLI_CONFIG_FILE="$root/$work/tofurc" TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
+cd "$work"
+config(){ # NUMBER WAIT TIMEOUT
+ cat <<END
+resource "zonectl_device" "p$1" {
+  id        = "printer-$1-001"
+  name      = "printer-$1.lab.test"
+  device    = "02:00:00:00:00:$1"
+  owner     = "Facilities"
+  reason    = "Replace lobby printer"
+  retire_on = "2030-01-01"
+  wait_for  = "$2"
+  timeout   = "$3"
+}
+END
+}
+head='terraform { required_providers { zonectl = { source = "ctlplne/zonectl" } } }
+provider "zonectl" { token_file = "token" }'
+write(){ { echo "$head"; cat; } >main.tf; }
+in_lab(){ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es; }
+plan(){ code=0; tofu plan -no-color -input=false -detailed-exitcode "$@" >plan.log 2>&1 || code=$?; }
+for i in 1 2 3 4 5 6 7 8 9 10; do if curl -s -o /dev/null --max-time 5 http://127.0.0.1:8771/v1/ready; then break; fi; sleep 1; done
+config 07 proposed 1m | write
+tofu apply -no-color -input=false -auto-approve >apply.log 2>&1 || { cat apply.log; exit 1; }
+tofu show -json | python3 -c 'import json,sys; v=json.load(sys.stdin)["values"]["root_module"]["resources"][0]["values"]; assert (v["address"],v["state"],v["drift"])==("192.0.2.50","proposed",[]),v'
+if grep -Fq "$(cat token)" terraform.tfstate apply.log; then echo 'token in the state'; exit 1; fi
+plan; test "$code" = 0
+echo 'PASS OpenTofu requested a device. It has an address, and nothing is published without approval'
+in_lab <<'INNER'
+zonectl changes | jq '.[0]|{ID:.Plan.ID,Revision}' >/run/approve
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl approve /run/approve >/dev/null 2>&1 && exit 1
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/dev/null
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+INNER
+cd "$root"; ./lab/client printer serving; ./lab/attest; cd "$work"
+plan -refresh-only; test "$code" = 2; grep -q 'verified' plan.log
+tofu apply -no-color -input=false -auto-approve -refresh-only >/dev/null
+plan; test "$code" = 0
+echo 'PASS people approved, applied and verified it, and a refresh picked that up'
+in_lab <<'INNER'
+sh /lab/foreign set lab.test printer-07 A 20 192.0.2.77 >/dev/null
+INNER
+plan -refresh-only; test "$code" = 2
+grep -q 'was changed outside zonectl' plan.log; grep -q 'A is 192.0.2.77, expected 192.0.2.50' plan.log
+echo 'PASS an edit made outside zonectl appeared on the next refresh'
+in_lab <<'INNER'
+sh /lab/foreign set lab.test printer-07 A 20 192.0.2.50 >/dev/null
+sleep 21
+mv /run/zc/readonly.sock /run/zc/readonly.held
+INNER
+plan; test "$code" = 0; grep -q 'drift is unknown' plan.log
+in_lab <<'INNER'
+mv /run/zc/readonly.held /run/zc/readonly.sock
+INNER
+plan -refresh-only; test "$code" = 0; if grep -q 'drift is unknown' plan.log; then exit 1; fi
+echo 'PASS a missing source was reported as unknown, not as a clean result'
+{ config 07 proposed 1m; config 08 published 20s; } | write
+if tofu apply -no-color -input=false -auto-approve >wait.log 2>&1; then exit 1; fi
+grep -q 'Still waiting' wait.log
+{ config 07 proposed 1m; } | write
+tofu apply -no-color -input=false -auto-approve >cancel.log 2>&1 || { cat cancel.log; exit 1; }
+in_lab <<'INNER'
+zonectl changes | jq -e 'any(.[]; .Plan.ID=="printer-08-001" and .State=="cancelled")' >/dev/null
+jq '.ID="printer-09-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/again
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/again | jq -e '.Plan.Claim.Address=="192.0.2.51"' >/dev/null
+zonectl changes | jq '.[]|select(.Plan.ID=="printer-09-001")|{ID:.Plan.ID,Revision,Reason:"Wrong building"}' >/run/reject
+ZONECTL_TOKEN_FILE=/run/zc/netops zonectl cancel /run/reject >/dev/null 2>&1 && exit 1
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl cancel /run/reject | jq -e '.State=="cancelled"' >/dev/null
+zonectl evidence printer-09-001 | jq -e 'any(.[]; .Kind=="cancellation" and .Body.Reason=="Wrong building")' >/dev/null
+INNER
+echo 'PASS a timeout kept the claim. Removing the resource cancelled it and freed the address and name. An approver rejected another request'
+tofu state rm zonectl_device.p07 >/dev/null
+tofu import -no-color -input=false zonectl_device.p07 printer-07-001 >import.log 2>&1 || { cat import.log; exit 1; }
+plan; test "$code" = 0 || { cat plan.log; exit 1; }
+echo 'PASS import of an existing device needs no change'
+tofu destroy -no-color -input=false -auto-approve >destroy.log 2>&1 || { cat destroy.log; exit 1; }
+grep -q 'still published until' destroy.log
+in_lab <<'INNER'
+zonectl changes | jq -e 'any(.[]; .Plan.ID=="printer-07-001" and .State=="retire-proposed")' >/dev/null
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+zonectl device printer-07-001 >/run/device
+INNER
+docker exec "$server" cat /run/device | ruby "$root/api/response.rb" device
+echo 'PASS destroy only requested retirement. The device stayed published until people act'
+cd "$root"; ./lab/run verify

@@ -69,7 +69,7 @@ func (c Cloud) validate() error {
 		account = c.Account == ""
 	}
 	if !account || !plain(c.Forward, "._") || !plain(c.Reverse, "._") || c.Forward == c.Reverse || !strings.HasPrefix(c.CredentialFile, "/") ||
-		(c.CAFile != "" && !strings.HasPrefix(c.CAFile, "/")) || (c.Endpoint != "" && !restrictedURL(c.Endpoint)) || (c.TokenURL != "" && !restrictedURL(c.TokenURL)) {
+		(c.CAFile != "" && !strings.HasPrefix(c.CAFile, "/")) || (c.Endpoint != "" && !RestrictedURL(c.Endpoint)) || (c.TokenURL != "" && !RestrictedURL(c.TokenURL)) {
 		return errors.New("a cloud DNS site needs an account if the provider uses one, two different zone identifiers, an absolute credential file and https endpoints")
 	}
 	if c.Provider == "cloudflare" && c.Private {
@@ -113,7 +113,7 @@ func (c Cloud) open(ctx context.Context, write bool) (cloudAPI, error) {
 	if err != nil || len(raw) == 0 || len(raw) > 64<<10 {
 		return nil, errors.New("missing " + c.system() + " credential")
 	}
-	client, err := restrictedClient(c.CAFile)
+	client, err := RestrictedClient(c.CAFile)
 	if err != nil {
 		return nil, err
 	}

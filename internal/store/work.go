@@ -108,3 +108,30 @@ func (t *Tx) Release(w *Work, actor string) error {
 	}
 	return t.Transition(w, actor, "retired")
 }
+
+// Cancel frees the claim of a request that never reached a provider. An open
+// schedule ends with it.
+func (t *Tx) Cancel(w *Work, actor, reason string) error {
+	tag, e := t.Exec(t.ctx, "DELETE FROM zonectl.claims WHERE change_id=$1 AND address=$2 AND device=$3", w.Plan.ID, w.Plan.Claim.Address, w.Plan.Claim.Device)
+	if e != nil {
+		return e
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("claim no longer matches")
+	}
+	_, schedules, e := t.Windows()
+	if e != nil {
+		return e
+	}
+	for _, s := range schedules {
+		if s.ID == w.Plan.ID && (s.State == "waiting" || s.State == "running") {
+			if e = t.Append(actor, "unscheduled", "cancel-schedule/"+s.ID+"/"+s.Start.String(), map[string]string{"ID": s.ID, "Revision": s.Revision, "Reason": "The request was cancelled."}); e != nil {
+				return e
+			}
+		}
+	}
+	if e = t.Append(actor, "cancellation", "cancellation/"+w.Plan.ID, map[string]string{"ID": w.Plan.ID, "Revision": w.Revision, "Reason": reason}); e != nil {
+		return e
+	}
+	return t.Transition(w, actor, "cancelled")
+}

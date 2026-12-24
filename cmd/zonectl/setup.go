@@ -27,12 +27,13 @@ Installation
 
 Operator commands use ZONECTL_TOKEN_FILE or --token-stdin before the command.
 Use - for an input file to read the body from stdin after any token line.
-  overview | find TERM (every site your token can use)
+  metrics | overview | find TERM (every site your token can use)
   sites (set ZONECTL_SITE to an ID when your token serves several)
   identity | inventory | history | changes | export | validation | views
   search TERM | evidence CHANGE_ID | dhcp6 [ADDRESS_OR_PREFIX]
   preview PLAN.csv | refresh PLAN.csv | capacity WORKSHEET.json
   plan [REVISION.json] (address plan from NetBox or a DDI product)
+  device CHANGE_ID (live check) | cancel FILE.json
   windows | freeze FILE.json | unfreeze FILE.json
   schedule FILE.json | unschedule FILE.json
   request FILE.json | approve FILE.json | apply FILE.json | observe FILE.json

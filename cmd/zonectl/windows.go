@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"slices"
 	"time"
@@ -176,7 +176,7 @@ func (s *Server) scheduler(ctx context.Context, slot chan struct{}, every time.D
 		select {
 		case slot <- struct{}{}:
 			if err := s.runDue(ctx, time.Now()); err != nil {
-				log.Print("scheduled changes: ", err)
+				slog.Warn("scheduled changes waiting", "site", s.Provider.Scope.Site, "problem", err.Error())
 			}
 			<-slot
 		default: // The site is busy. Look again at the next tick.
@@ -242,6 +242,7 @@ func (s *Server) runDue(ctx context.Context, now time.Time) error {
 			return err
 		}
 		job, code, reason := s.execute(ctx, x.ID, x.Revision, x.By)
+		slog.Info("scheduled change", "site", s.Provider.Scope.Site, "change", x.ID, "attempt", x.Attempts+1, "status", code)
 		result := ""
 		if code == 200 {
 			result, reason = "finished", "State "+job.State

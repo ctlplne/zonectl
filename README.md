@@ -232,6 +232,35 @@ Cloudflare stays read-only because its API has no such condition. Aliases, routi
 
 Run `./lab/localstack` for the Route 53 check. For the full lifecycle, run `./lab/cloud start route53` after a fresh `./lab/run managed`, then the lifecycle scripts from the BIND section. The imitated API stores its records in the lab's PowerDNS, so the DNS servers and the client are real.
 
+## Monitor zonectl and notify other systems
+
+### Metrics
+
+`GET /v1/metrics` returns Prometheus text for every site the token can use. Add a user with the role `monitor` for your scraper. That token can read metrics and nothing else. The API listens on loopback only, so run the scraper on the same host.
+
+Metrics hold counts and times: age and completeness of saved data, devices, held records, findings, changes in each state, changes waiting for each role, freezes, and use of the dynamic pools. Labels name the tenant, site and view. No device name, address or owner appears. The values come from saved data, so alert on `zonectl_saved_timestamp_seconds` as well.
+
+### Logs
+
+`zonectl serve` writes one JSON line to standard error for each API request, with the method, path, status, duration, site and user ID. It never logs a token, search term, request body, name or address. Successful readiness checks are not logged.
+
+### Webhooks
+
+Add receivers to a site's server configuration.
+
+```json
+"Webhooks": [{"Name": "tickets-01", "URL": "https://hooks.example/zonectl", "SecretFile": "/run/zonectl/hook-secret"}]
+```
+
+zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, and when a freeze or schedule changes. The notice has the site, event number, kind, user ID, change ID, state and time. A receiver that needs names or addresses reads the change with its own token.
+
+- Check `Zonectl-Signature: t=TIME,v1=HEX`. The value is the HMAC-SHA256 of `TIME.BODY` with the secret. Refuse old times.
+- Answer with any 2xx status. zonectl tries again after other answers, with pauses of up to five minutes. A slow or failing receiver never delays a change.
+- Notices arrive in order. After a crash one may arrive twice, so use `Idempotency-Key` to ignore repeats.
+- A new receiver starts with the next event. It does not get older history.
+
+Run `./lab/integrations` after a fresh `./lab/run managed` to rehearse a receiver outage and a management restart.
+
 ## Plan address space
 
 Open **Plan address space**. Enter a block and the prefix length of each unit to count. For example, use 64 to count /64s inside a /48. A used address anywhere in a unit blocks that whole unit. Overlapping inputs count once. Use **Calculate capacity** to see totals, the first gap and both halves of the block. A gap means the inputs did not cover that unit. The preview does not reserve it or grant permission to use it.
@@ -284,6 +313,14 @@ An operator or approver can freeze a site for up to 90 days. During a freeze, no
 An operator can schedule an approved change. It starts inside its window or not at all, and runs with that operator's authority. If the operator loses the role, the schedule stops. A failed attempt is repeated up to five times with growing pauses. A freeze only makes a waiting schedule wait. If management is down for the whole window, the change is marked **missed** and never runs late. Cancel a schedule with `zonectl unschedule`.
 
 Freezes and schedules belong to one site. Schedules cover new devices, not retirements. Run `./lab/windows` after a fresh `./lab/run managed` to rehearse all of this.
+
+## Cancel a request and check one device
+
+A requester can take back their own request, and an approver can reject one, as long as nothing was written. Use **Cancel this request** or **Reject this request** in the console, or `zonectl cancel cancel.json` with `ID`, `Revision` and `Reason`. The address and name are free again at once, and an open schedule ends.
+
+Use **Compare with live systems** or `zonectl device CHANGE_ID` to compare one published device with its reservation, both records and all four answers. If a source does not answer, `Complete` is false and an empty list of differences proves nothing.
+
+To request devices from Terraform or OpenTofu, see [the provider](terraform/README.md).
 
 ## Managed failure rehearsal
 

@@ -40,3 +40,4 @@ th{background:#e4eeeb;font-size:.9rem}pre{overflow:auto}summary{cursor:pointer}
 #estate{margin-bottom:2rem}#estate-sites,#estate-work,#find-results{overflow:auto}#find{flex:1;min-width:12rem}#find-results td{overflow-wrap:anywhere}
 #windows{margin-bottom:2rem}#freeze-now{font-weight:600}#freeze-list,#schedule-list{overflow:auto;margin-bottom:1rem}
 #sign-in{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}#signed-in{font-weight:600}
+#proposals details>p{white-space:pre-line}

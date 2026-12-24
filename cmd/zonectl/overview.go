@@ -35,6 +35,9 @@ type siteSummary struct {
 	Attention []ddi.Attention
 	Frozen    string
 	Next      string
+
+	complete     bool
+	pool, leased int
 }
 type siteMatches struct {
 	siteEntry
@@ -81,6 +84,8 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time) siteSu
 		out.Saved = &saved
 		out.Current = snap.Complete(now)
 		out.Devices = len(snap.Plan)
+		out.complete = snap.Complete(saved)
+		out.pool, out.leased = snap.Network.PoolUse(saved)
 		if snap.IPAM != nil {
 			out.Held = len(snap.IPAM.Occupied)
 		}

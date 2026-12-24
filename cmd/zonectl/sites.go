@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,7 +80,7 @@ func loadServer(path string) (*Server, error) {
 	seen := map[string]bool{}
 	for _, u := range s.Users {
 		switch u.Role {
-		case "operator", "approver", "observer", "requester":
+		case "operator", "approver", "observer", "requester", monitorRole:
 		default:
 			return nil, errors.New("invalid role")
 		}
@@ -87,6 +90,16 @@ func loadServer(path string) (*Server, error) {
 		}
 		seen["id:"+u.ID] = true
 		seen[u.Digest] = true
+	}
+	hooks := map[string]bool{}
+	for _, h := range s.Webhooks {
+		if err = h.validate(); err != nil {
+			return nil, err
+		}
+		if _, err = h.secret(); err != nil || hooks[h.Name] {
+			return nil, errors.New("webhook " + h.Name + " has no readable secret or is configured twice")
+		}
+		hooks[h.Name] = true
 	}
 	return &s, nil
 }
@@ -131,7 +144,39 @@ func newEstate(servers []*Server) (*Estate, error) {
 	return e, nil
 }
 
+var routeShape = regexp.MustCompile(`^/v1/[a-z0-9]{1,16}$`)
+
+// recorder keeps the status for the request log.
+type recorder struct {
+	http.ResponseWriter
+	status int
+	site   string
+	user   string
+}
+
+func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.WriteHeader(code) }
+
+// ServeHTTP logs one line for each API request. It never logs the query, body,
+// token or any inventory value.
 func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+		e.serve(&recorder{ResponseWriter: w}, r)
+		return
+	}
+	start := time.Now()
+	rec := &recorder{ResponseWriter: w, status: 200}
+	e.serve(rec, r)
+	path := r.URL.Path
+	if path == "/v1/ready" && rec.status == 200 {
+		return
+	}
+	if !routeShape.MatchString(path) || len(r.Method) > 7 {
+		path = "unknown"
+	}
+	slog.Info("request", "method", r.Method, "path", path, "status", rec.status, "ms", time.Since(start).Milliseconds(), "site", rec.site, "user", rec.user)
+}
+
+func (e *Estate) serve(w *recorder, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -160,11 +205,27 @@ func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, s := range e.sites {
 		if u, ok := s.user(r); ok {
 			allowed = append(allowed, s)
+			w.user = u.ID
 			list = append(list, entry(s, u))
 		}
 	}
 	if len(allowed) == 0 {
 		send(w, 401, "Sign in with a valid token.")
+		return
+	}
+	switch r.Method + " " + r.URL.Path {
+	case "GET /v1/metrics":
+		e.metrics(w, r, allowed, list)
+		return
+	}
+	// A monitor token gives no other site data, not even on another site.
+	allowed = slices.DeleteFunc(allowed, func(s *estateSite) bool {
+		u, _ := s.user(r)
+		return u.Role == monitorRole
+	})
+	list = slices.DeleteFunc(list, func(x siteEntry) bool { return x.Role == monitorRole })
+	if len(allowed) == 0 {
+		send(w, 403, "This token can only read metrics.")
 		return
 	}
 	switch r.Method + " " + r.URL.Path {
@@ -194,6 +255,7 @@ func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 404, "No such site for this token.")
 		return
 	}
+	w.site = site.Provider.Scope.Site
 	wait := time.NewTimer(siteWait)
 	defer wait.Stop()
 	select {
@@ -209,6 +271,7 @@ func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func serve(paths []string) error {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
 	var servers []*Server
 	for _, path := range paths {
 		s, err := loadServer(path)
@@ -229,8 +292,12 @@ func serve(paths []string) error {
 	// Keep connections beyond every site's limit for readiness checks and
 	// cross-site reads. An
 	// explicit pool_max_conns stays as the operator set it.
+	hooks := 0
+	for _, s := range servers {
+		hooks += len(s.Webhooks)
+	}
 	if !strings.Contains(os.Getenv("ZONECTL_DB"), "pool_max_conns") {
-		conf.MaxConns = max(conf.MaxConns, int32(siteSlots*len(servers)+overviewReads+1))
+		conf.MaxConns = max(conf.MaxConns, int32(siteSlots*len(servers)+overviewReads+hooks+1))
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, conf)
 	if err != nil {
@@ -247,10 +314,14 @@ func serve(paths []string) error {
 		return servers[0].DB.Do(ctx, false, func(*store.Tx) error { return nil })
 	}
 	for _, site := range estate.sites {
+		for _, h := range site.Webhooks {
+			go site.deliver(ctx, h)
+		}
 		if site.Execution.Exclusive {
 			go site.scheduler(ctx, site.slots, scheduleEvery)
 		}
 	}
+	slog.Info("serving", "sites", len(servers), "address", endpoint)
 	api := http.Server{Addr: endpoint, Handler: estate, ReadTimeout: 10 * time.Second, WriteTimeout: 70 * time.Second, IdleTimeout: time.Minute}
 	return api.ListenAndServe()
 }

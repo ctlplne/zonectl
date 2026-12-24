@@ -40,7 +40,7 @@ func (x External) validate() error {
 	word := func(s string) bool {
 		return s != "" && len(s) <= 64 && strings.Trim(strings.ToLower(s), "abcdefghijklmnopqrstuvwxyz0123456789 ._-") == "" && strings.TrimSpace(s) == s
 	}
-	if externalNames[x.Product] == "" || !restrictedURL(x.URL) || !strings.HasPrefix(x.CredentialFile, "/") || !word(x.Space) || !word(x.OwnerField) || (x.CAFile != "" && !strings.HasPrefix(x.CAFile, "/")) {
+	if externalNames[x.Product] == "" || !RestrictedURL(x.URL) || !strings.HasPrefix(x.CredentialFile, "/") || !word(x.Space) || !word(x.OwnerField) || (x.CAFile != "" && !strings.HasPrefix(x.CAFile, "/")) {
 		return errors.New("an external plan needs infoblox, bluecat or efficientip, an https URL, an absolute credential file, a space and an owner field")
 	}
 	return nil
@@ -77,7 +77,7 @@ func (x External) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range
 	if err != nil || strictJSON(raw, &cred) != nil || cred.Username == "" || cred.Password == "" {
 		return out, errors.New("missing " + externalNames[x.Product] + " credential")
 	}
-	client, err := restrictedClient(x.CAFile)
+	client, err := RestrictedClient(x.CAFile)
 	if err != nil {
 		return out, err
 	}

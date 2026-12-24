@@ -40,7 +40,7 @@ var nextSteps = map[string][2]string{
 func (p Plan) Next(state string, now time.Time) (Attention, bool) {
 	a := Attention{ID: p.ID, Name: p.Claim.Name, Address: p.Claim.Address, Owner: p.Claim.Owner, State: state}
 	switch state {
-	case "retired":
+	case "retired", "cancelled":
 		return a, false
 	case "verified":
 		due, err := time.Parse(time.DateOnly, p.RetireOn)
