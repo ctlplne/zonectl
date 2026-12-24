@@ -270,7 +270,7 @@ async function changes(){
  el('export').hidden=user.Role!=='operator'
  const network=current?.Snapshot.Network
  const snapshot=current?.Snapshot
- const readOnly=(snapshot?.DNS&&!snapshot.ZoneUpdates)||network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Relays?.length||network?.Classes?.length
+ const readOnly=(snapshot?.DNS&&!snapshot.ZoneUpdates)||network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Classes?.length
  const actionRole=readOnly?undefined:user.Role
  el('observer').hidden=actionRole!=='observer'
  el('request-panel').hidden=actionRole!=='requester'

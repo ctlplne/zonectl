@@ -1,0 +1,91 @@
+#!/bin/sh
+# Complete device lifecycle behind a stock DHCP relay. Run after
+# ./lab/run relay-managed and finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+test "$(docker network inspect --format '{{index .Labels "org.zonectl.relay"}}' zonectl-ddi-v1)" = yes
+router=zonectl-ddi-device
+leaf=zonectl-ddi-downstream
+server=zonectl-ddi-service
+docker exec "$server" sh -ec 'jq -e ".Execution.Exclusive==true" /run/zc/config >/dev/null; jq -e ".Dhcp4|has(\"client-classes\")|not" /run/kea/kea.conf >/dev/null'
+docker cp lab/relay-hook "$leaf:/run/relay-hook"
+relay(){
+ docker exec -d "$router" sh -ec 'echo $$ >/run/relay.pid; exec dhcrelay -4 -d --no-pid -a -id down0 -iu ddi0 198.18.0.1 >>/run/relay.log 2>&1'
+ sleep 1
+ docker exec "$router" sh -ec 'test "$(cat /proc/$(cat /run/relay.pid)/comm)" = dhcrelay || { tail /run/relay.log; exit 1; }'
+}
+unplug(){ docker exec "$leaf" sh -ec 'pid=$(cat /run/station.pid); test "$(cat /proc/$pid/comm)" = dhclient; kill -KILL "$pid"; rm /run/station.pid; ip -4 address flush dev lan0'; }
+# Arguments: MAC NAME. The device must get .50 through the relay, then renew.
+station(){
+ docker exec "$leaf" sh -ec '
+  test ! -f /run/station.pid
+  ip -4 address flush dev lan0; ip link set lan0 down; ip link set lan0 address "$1"; ip link set lan0 up
+  : >/run/relayed; : >/run/station.leases' sh "$1"
+ docker exec -d "$leaf" sh -ec 'echo $$ >/run/station.pid; exec dhclient -4 -d -v -pf /run/leaf.pid -lf /run/station.leases -sf /run/relay-hook lan0 >/run/station.log 2>&1'
+ renewed 0 "$2"
+}
+renewed(){
+ docker exec "$leaf" sh -ec '
+  for n in $(seq 1 60); do
+   at=$(grep "^RENEW 192.0.2.50 192.0.2.10 lab.test 192.0.2.1 none 198.18.0.1 " /run/relayed | tail -1 | cut -d" " -f8)
+   if [ "${at:-0}" -gt "$1" ]; then break; fi
+   sleep 1
+  done
+  test "${at:-0}" -gt "$1" || { cat /run/relayed; tail -15 /run/station.log; exit 1; }
+  test -z "$(ip route show default)"
+  test "$(dig +short +time=3 +tries=1 @192.0.2.10 "$2" A)" = 192.0.2.50
+  test "$(dig +short +time=3 +tries=1 @192.0.2.10 -x 192.0.2.50)" = "$2."' sh "$1" "$2"
+}
+attest(){
+ docker exec "$leaf" sh -ec '
+  bound=$(grep "^BOUND " /run/relayed | tail -1 | cut -d" " -f8)
+  set -- $(grep "^RENEW " /run/relayed | tail -1)
+  name=$(dig +short @"$3" -x "$2"); a=$(dig +short @"$3" "$name" A)
+  life=$(sed -n "s/.*dhcp-lease-time \([0-9]*\);/\1/p" /run/station.leases | tail -1)
+  printf "{\"Device\":\"%s\",\"Address\":\"%s\",\"Domain\":\"%s\",\"DNS\":\"%s\",\"Forward\":\"%s\",\"Reverse\":\"%s\",\"Lifetime\":%s,\"Bound\":%s,\"Renewed\":%s,\"Queried\":%s,\"Location\":\"bench/internal\"}" "$(cat /sys/class/net/lan0/address)" "$2" "$4" "$3" "$a" "$name" "$life" "$bound" "$8" "$(date +%s)"
+ ' | docker exec -i "$server" sh -ec '
+  jq -s ".[0]*.[1]" /run/approve - >/run/client-report
+  ZONECTL_TOKEN_FILE=/run/zc/client zonectl observe /run/client-report >/run/verified || { cat /run/verified; exit 1; }
+  jq -e ".State==\"verified\"" /run/verified >/dev/null'
+}
+docker exec "$server" sh -ec '
+ export ZONECTL_TOKEN_FILE=/run/zc/netops
+ zonectl refresh /lab/plan.csv >/run/relayed-inventory
+ jq -e ".Snapshot.Network.Relays==[\"192.0.2.1\"] and any(.Findings[]; .Problem|contains(\"through a relay\"))" /run/relayed-inventory >/dev/null'
+./lab/execute interrupt
+echo 'PASS interrupted change completed on a relayed subnet'
+relay
+station 02:00:00:00:00:07 printer-07.lab.test
+docker exec "$router" sh -ec 'grep -q "Forwarded BOOTREQUEST for 02:00:00:00:00:07 to 198.18.0.1" /run/relay.log; grep -q "BOOTREPLY giaddr: 192.0.2.1" /run/relay.log'
+attest
+echo 'PASS a stock client behind the relay leased, renewed and resolved .50, and its report verified the change'
+docker exec "$router" sh -ec 'pid=$(cat /run/relay.pid); test "$(cat /proc/$pid/comm)" = dhcrelay; kill -TERM "$pid"; rm /run/relay.pid'
+renewed "$(docker exec "$leaf" date +%s)" printer-07.lab.test
+attest_after=$(docker exec "$server" sh -c 'ZONECTL_TOKEN_FILE=/run/zc/netops zonectl changes | jq -r ".[0].State"')
+test "$attest_after" = verified
+echo 'PASS the client kept renewing directly while the relay was down'
+relay
+./lab/retire interrupt
+unplug
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+for i in $(seq 1 40); do
+ zonectl release /run/removal >/run/checkhold
+ if jq -e '.State=="retired"' /run/checkhold >/dev/null; then break; fi
+ sleep 2
+done
+jq -e '.State=="retired"' /run/checkhold >/dev/null
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/next >/run/second
+jq -e '.Plan.Claim.Address=="192.0.2.50"' /run/second >/dev/null
+jq '{ID:.Plan.ID,Revision}' /run/second >/run/approve
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/dev/null
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+echo reused >/run/relay-phase
+INNER
+test "$(docker exec "$server" cat /run/relay-phase)" = reused
+station 02:00:00:00:00:08 printer-08.lab.test
+attest
+echo 'PASS after the hold, a different device behind the relay received .50 and was verified'
+./lab/run verify

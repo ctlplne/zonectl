@@ -110,7 +110,8 @@ if [ "${RELAY:-no}" = yes ];then
   .["interfaces-config"]={"interfaces":["ddi0/198.18.0.1"],"dhcp-socket-type":"udp"} |
   .["client-classes"]=[{"name":"LabPrint","test":"option[60].text == \u0027zonectl-print\u0027","option-data":[{"name":"ntp-servers","data":"192.0.2.10"}]}] |
   .subnet4[0].relay={"ip-addresses":["192.0.2.1"]} |
-  .subnet4[0]["option-data"]+=[{"name":"routers","data":"192.0.2.1"}]
+  .subnet4[0]["option-data"]+=[{"name":"routers","data":"192.0.2.1"}] |
+  if env.MANAGED=="yes" then del(.["client-classes"]) else . end
  )' /run/kea/kea.conf >/run/kea/relayed.conf
  mv /run/kea/relayed.conf /run/kea/kea.conf
  kea-dhcp4 -t /run/kea/kea.conf >/run/test4.log 2>&1 || { tail /run/test4.log;exit 1; }

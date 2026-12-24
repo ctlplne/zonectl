@@ -18,7 +18,7 @@ case "${1:-}" in
  dual) image=zonectl-lab:dual ;;
  routed) image=zonectl-lab:dual;topology=routed ;;
  ha|ha-decline) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
- relay) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
+ relay|relay-managed) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
 esac
 if [ "${1:-}" = clean ]; then
  for c in zonectl-ddi-netbox zonectl-ddi-netbox-db zonectl-ddi-netbox-cache zonectl-ddi-bind zonectl-ddi-desk "$leaf" "$client" "$server"; do
@@ -142,7 +142,7 @@ if [ "${1:-}" = restore ];then
  docker cp build/exit.json "$server:/run/exit.json"
 fi
 managed=no
-case "${1:-}" in managed|exercise) managed=yes ;; esac
+case "${1:-}" in managed|exercise|relay-managed) managed=yes ;; esac
 dual=no
 if [ "$image" = zonectl-lab:dual ];then dual=yes;fi
 replicas=no

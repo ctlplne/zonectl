@@ -110,8 +110,10 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if s.Network.HA != nil || s.Peer != nil {
 		return plan, errors.New("redundant DHCP is read-only")
 	}
-	if len(s.Network.Relays) > 0 || len(s.Network.Classes) > 0 {
-		return plan, errors.New("this relay or client class policy is read-only")
+	// A MAC reservation applies the same way behind a relay. A class can drop a
+	// client or change what it receives, so those subnets stay read-only.
+	if len(s.Network.Classes) > 0 {
+		return plan, errors.New("this client class policy is read-only")
 	}
 	lo, hi, err := delegated.Addresses(s.Scope, s.Network.Pools)
 	if err != nil {

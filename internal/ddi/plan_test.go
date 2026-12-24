@@ -31,8 +31,8 @@ func TestPropose(t *testing.T) {
 	}
 	s.Network.DDNS = false
 	s.Network.Relays = []string{"192.0.2.1"}
-	if _, err := try(); err == nil {
-		t.Fatal("managed grant ignored relay policy")
+	if relayed, err := try(); err != nil || relayed.Claim != plan.Claim {
+		t.Fatal("a relayed subnet refused a reservation", err)
 	}
 	s.Network.Relays = nil
 	s.Network.Classes = []ClientClass{{Name: "LabPrint"}}

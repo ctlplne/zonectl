@@ -89,7 +89,7 @@ jq -e '.Snapshot.Network |
  .Classes==[{"Name":"LabPrint","Options":{"ntp-servers":"192.0.2.10"}}] and
  any(.Leases[]; .Device=="02:00:00:00:00:47" and .State==0 and .End>now)' /run/relayed-inventory
 if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/blocked 2>/dev/null;then exit 1;fi
-grep -q 'relay or client class policy is read-only' /run/blocked
+grep -q 'client class policy is read-only' /run/blocked
 zonectl changes | jq -e '.==[]'
 zonectl export >/run/relay-export
 jq -e 'any(.Exceptions[]; contains("Relays and client classes require manual migration")) and .Inventory.Network.Relays==["192.0.2.1"]' /run/relay-export

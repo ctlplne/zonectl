@@ -362,7 +362,19 @@ The three private guests are a server, a router running dhcrelay and a station. 
 
 A client in the LabPrint class receives its MAC reservation, subnet router and DNS options and a class-specific NTP address. With the relay stopped, this client still has a route for unicast renewal. A second client on the same segment must wait for the relay before it can discover a server. Its dynamic lease lacks the NTP option. These results describe the two observed clients. An option in configuration cannot prove that other clients received it.
 
-Review **DHCP relay and client policy** or the Relays, Classes and Options fields in the saved network snapshot. The connector projects selected options and names from a dedicated subnet. It omits classification expressions and unrelated option contents. Relay or class configuration disables managed proposals. Configuration export flags manual migration and the synthetic restore refuses these profiles. Shared network support and general option precedence are pending.
+Review **DHCP relay and client policy** or the Relays, Classes and Options fields in the saved network snapshot. The connector shows selected options, with subnet values replacing inherited global ones. It omits classification expressions and unrelated option contents. Client classes disable device changes, because a class can drop a client or change what it receives. A relay address alone does not. Configuration export flags both for manual migration, and the synthetic restore refuses these profiles. Shared network support and pool, class and host option precedence are pending.
+
+### Change a relayed subnet
+
+Kea cannot show whether a relay works, so verify each change with a client on the far side of it. To rehearse the full lifecycle through the stock relay, run the following on a clean lab.
+
+```sh
+./lab/run relay-managed
+./lab/relay-managed
+./lab/run clean
+```
+
+The device behind the relay leases, renews and verifies its address, keeps renewing while the relay is down, and is later replaced by a second device on the same address.
 
 ## Dual-stack observation
 

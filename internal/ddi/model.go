@@ -225,8 +225,11 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	if s.Network.DDNS {
 		add(Assignment{}, "Kea DDNS", "Kea has dynamic DNS enabled. Static device changes are blocked.", "Check the lease, forward record, reverse record and update service. Establish one writer before changing DNS.")
 	}
-	if len(s.Network.Relays) > 0 || len(s.Network.Classes) > 0 {
-		add(Assignment{}, "Kea subnet", "Relay or client class policy is read-only.", "Confirm the relay path and actual options on a client before changing Kea.")
+	if len(s.Network.Classes) > 0 {
+		add(Assignment{}, "Kea subnet", "Client class policy is read-only.", "Confirm the actual options on a client before changing Kea.")
+	}
+	if len(s.Network.Relays) > 0 {
+		add(Assignment{}, "Kea subnet", "Clients reach this subnet through a relay.", "Kea cannot show whether the relay works. Verify each change with a client on the far side of the relay.")
 	}
 	for _, l := range s.Network.Leases {
 		if l.State == 1 {
