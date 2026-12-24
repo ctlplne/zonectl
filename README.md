@@ -65,6 +65,38 @@ To add tags, append a fifth column called `tags` to the CSV. Use up to 32 space-
 
 Run `./lab/search` after `./lab/browser journey` to check direct and related results, preview isolation, keyboard navigation and disconnect. Follow with `./lab/export`, `./lab/proof`, `./lab/run clean` and `./lab/restore` to compare the tagged plan after a clean reconstruction.
 
+## Use NetBox as the address plan
+
+If your team keeps addresses in NetBox, let NetBox own this site's plan. zonectl reads one IPv4 /24 from one NetBox VRF, compares it with DNS and DHCP, and never writes to NetBox. Add this object to the site profile before `zonectl init`, or see [the NetBox example profile](examples/site-netbox.json).
+
+```json
+"NetBox": {"URL": "https://netbox.example", "TokenFile": "/run/zonectl/netbox.token", "CAFile": "/run/zonectl/netbox-ca.pem"}
+```
+
+- `URL` must use https. Plain http is accepted only for a literal loopback address. Redirects are refused and proxies are not used.
+- `TokenFile` holds one NetBox API token. Use a token without write access. Its user needs permission to view prefixes, IP ranges, IP addresses, VRFs, interfaces, devices and tenants, and virtual machine interfaces if you use them. NetBox leaves out objects that the token cannot view, and zonectl cannot detect that.
+- `CAFile` is optional. Without it, the system certificate authorities apply.
+- `VRF` is the numeric VRF ID. Leave it out for the global table. The prefix must have exactly one record in that table.
+- `OwnerField` names a text custom field to use as the owner. Without it, the owner is the tenant of the IP address.
+
+One NetBox address becomes one device when it is active, has no role, has a DNS name in this zone, has an owner and is assigned to an interface with a primary MAC address. Everything else is **held**. This includes incomplete, reserved, deprecated and duplicate addresses, shared roles such as VIPs, IP ranges and child prefixes. A held address is never offered to a new device, and a held name or MAC cannot be requested. A NetBox range or child prefix that exactly matches this site's reservation range does not hold it.
+
+Open **Address plan from NetBox**, select **Read NetBox** and check the differences, held addresses and fields left in NetBox. Then select **Save this NetBox plan**. From the command line, use the following steps.
+
+```sh
+zonectl netbox > read.json
+jq '{Revision: .Plan.Revision}' read.json > revision.json
+zonectl netbox revision.json
+```
+
+Saving reads NetBox again and stops if anything changed after your review. While NetBox owns the plan, you can preview a CSV but cannot save one.
+
+Requests, approvals and the first write of a change each read NetBox again. If NetBox is unreachable or differs from the saved plan, zonectl stops before changing anything. If the NetBox edit changes the imported devices, the proposal also needs a new request. A change that has already started can finish without NetBox. After verification the new device appears as **claim missing** until someone records it in NetBox.
+
+Export works without NetBox. It contains the last saved read, the NetBox record IDs and every held record. Values of unmapped fields stay in NetBox.
+
+Run `./lab/netbox` after a fresh `./lab/run managed`. It starts NetBox 4.4.5 with its own PostgreSQL and Valkey on loopback inside the service guest and completes one device change with a real DHCP client. The three images must already be present locally. Run `./lab/run clean` afterward.
+
 ## Read zones from an existing BIND 9 server
 
 A BIND 9 site reads the forward and reverse zones of one view, compares them with the Kea subnet and the address plan, and never writes to BIND. Use [the BIND example profile](examples/site-bind9.json) with `zonectl init`. Replace `API` and `KeyFile` with a `BIND` object. Set `Transfer` to the server's literal address and port. Set `KeyFile` to an owner-only key written by `tsig-keygen`. The key selects the view. Only `hmac-sha256`, `hmac-sha384` and `hmac-sha512` are accepted. Point `Authority` at the same server and `Resolver` at the resolver your clients use.

@@ -90,6 +90,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if !s.Managed() {
 		return plan, ErrReadOnlyZones
 	}
+	if s.IPAM != nil && !s.IPAM.Source.Fresh(now) {
+		return plan, errors.New("read the external address plan again before allocation")
+	}
 	if s.Network.DDNS {
 		return plan, errors.New("Kea has dynamic DNS enabled. Reconcile DNS ownership before requesting a static device")
 	}
@@ -123,6 +126,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 			used[a.Address] = true
 		}
 	}
+	if s.IPAM.identifies(name, mac) {
+		return plan, collision
+	}
 	for _, l := range s.Network.Leases {
 		if l.Device == mac {
 			return plan, collision
@@ -154,7 +160,11 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	for ip := lo; ip.Compare(hi) <= 0; ip = ip.Next() {
 		addr := ip.String()
 		rev, _ := dns.ReverseAddr(addr)
-		if used[addr] || owners[rev] {
+		taken, err := s.IPAM.blocks(ip)
+		if err != nil {
+			return plan, missing
+		}
+		if taken || used[addr] || owners[rev] {
 			continue
 		}
 		claim := Assignment{Address: addr, Name: name, Device: mac, Owner: req.Owner}

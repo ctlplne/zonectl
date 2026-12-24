@@ -43,7 +43,7 @@ func (s *Server) capacity(ctx context.Context, w http.ResponseWriter, r *http.Re
 		var claims []ddi.Assignment
 		err := s.DB.Do(ctx, false, func(tx *store.Tx) error {
 			var e error
-			snap, claims, e = s.planInputs(ctx, tx, "")
+			snap, claims, e = s.planInputs(ctx, tx, "", true)
 			return e
 		})
 		if err != nil || snap.Scope != s.Provider.Scope || addInventory(&input, snap, claims, s.Delegated, time.Now()) != nil {
@@ -69,6 +69,9 @@ func (s *Server) capacity(ctx context.Context, w http.ResponseWriter, r *http.Re
 		}
 		if snap.Peer != nil {
 			out.Sources = append(out.Sources, snap.Peer.Source)
+		}
+		if snap.IPAM != nil {
+			out.Sources = append(out.Sources, snap.IPAM.Source)
 		}
 		if snap.Replication != nil {
 			out.Sources = append(out.Sources, snap.Replication.Source)
@@ -196,6 +199,14 @@ func addInventory(req *ddi.SpaceRequest, s ddi.Snapshot, claims []ddi.Assignment
 	}
 	slices.Sort(ips)
 	excluded := append(slices.Clone(s.Network.Pools), req.Excluded)
+	if s.IPAM != nil {
+		if !s.IPAM.Source.Fresh(now) {
+			return incomplete
+		}
+		for _, o := range s.IPAM.Occupied {
+			excluded = append(excluded, o.First+"-"+o.Last)
+		}
+	}
 	if delegated != (ddi.Range{}) {
 		if _, _, e := delegated.Addresses(s.Scope, s.Network.Pools); e != nil {
 			return incomplete

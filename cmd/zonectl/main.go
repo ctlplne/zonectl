@@ -103,6 +103,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST /v1/retire", "POST /v1/review", "POST /v1/withdraw", "POST /v1/release":
 		s.retire(ctx, w, r, u)
 		return
+	case "GET /v1/netbox", "POST /v1/netbox":
+		s.netbox(ctx, w, r, u)
+		return
 	case "POST /v1/capacity":
 		s.capacity(ctx, w, r, u)
 		return
@@ -144,7 +147,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "Views": len(s.Provider.Views) > 0, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "NetBox": s.Provider.NetBox != nil, "Views": len(s.Provider.Views) > 0, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.List(); return e })
 	case "GET /v1/evidence":
@@ -191,6 +194,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "POST /v1/preview", "POST /v1/refresh":
 		if u.Role != "operator" {
 			send(w, 403, "Requires a network operator.")
+			return
+		}
+		if r.URL.Path == "/v1/refresh" && s.Provider.NetBox != nil {
+			send(w, 409, "NetBox owns this site's address plan. Save it from NetBox.")
 			return
 		}
 		plan, e := s.Provider.Scope.CSV(r.Body)
@@ -323,6 +330,22 @@ func run(args []string) error {
 			return errors.New("provide a change ID")
 		}
 		args[0] += "?id=" + args[1]
+	case "netbox":
+		if len(args) == 2 {
+			if args[1] == "-" {
+				body = input
+			} else {
+				file, err := os.Open(args[1])
+				if err != nil {
+					return err
+				}
+				defer file.Close()
+				body = file
+			}
+			method = "POST"
+		} else if len(args) != 1 {
+			return errors.New("use netbox to read, or netbox with a revision file to save")
+		}
 	case "ready", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")

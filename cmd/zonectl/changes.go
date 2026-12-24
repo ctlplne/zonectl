@@ -19,7 +19,9 @@ type proposal struct {
 
 var validID = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,80}$`)
 
-func (s *Server) planInputs(ctx context.Context, t *store.Tx, except string) (ddi.Snapshot, []ddi.Assignment, error) {
+// planInputs rebuilds the inputs for an allocation. Set live before a change
+// starts. Once a write was dispatched, an external plan edit must not strand it.
+func (s *Server) planInputs(ctx context.Context, t *store.Tx, except string, live bool) (ddi.Snapshot, []ddi.Assignment, error) {
 	var prior ddi.Snapshot
 	if err := t.Latest("refresh", &prior); err != nil {
 		return ddi.Snapshot{}, nil, errors.New("import a plan before requesting an address")
@@ -28,7 +30,18 @@ func (s *Server) planInputs(ctx context.Context, t *store.Tx, except string) (dd
 	if err != nil {
 		return ddi.Snapshot{}, nil, errors.New("cannot read protected claims")
 	}
-	return s.Provider.Collect(ctx, prior.Plan), existing, nil
+	var ipam *ddi.IPAM
+	switch {
+	case s.Provider.NetBox == nil && prior.IPAM != nil:
+		return ddi.Snapshot{}, nil, errors.New("the saved plan came from NetBox. Save a new plan for this site")
+	case s.Provider.NetBox != nil && live:
+		if ipam, err = s.livePlan(ctx, prior.IPAM); err != nil {
+			return ddi.Snapshot{}, nil, err
+		}
+	}
+	snap := s.Provider.Collect(ctx, prior.Plan)
+	snap.IPAM = ipam
+	return snap, existing, nil
 }
 func original(p ddi.Plan) ddi.Request {
 	return ddi.Request{Name: p.Claim.Name, Device: p.Claim.Device, Owner: p.Claim.Owner, Reason: p.Reason, RetireOn: p.RetireOn}
@@ -55,7 +68,7 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	err := s.DB.Do(ctx, true, func(t *store.Tx) error {
 		current, e := t.Work(body.ID)
 		if errors.Is(e, pgx.ErrNoRows) && !approve {
-			snap, claims, e := s.planInputs(ctx, t, "")
+			snap, claims, e := s.planInputs(ctx, t, "", true)
 			if e != nil {
 				problem = e.Error()
 				return nil
@@ -99,7 +112,7 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			problem = "Plan is no longer pending approval."
 			return nil
 		}
-		snap, other, e := s.planInputs(ctx, t, body.ID)
+		snap, other, e := s.planInputs(ctx, t, body.ID, true)
 		if e != nil || current.Plan.Revalidate(snap, s.Delegated, other, time.Now()) != nil {
 			problem = "Prerequisites changed or became unavailable. Reconcile before approving."
 			return nil

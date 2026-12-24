@@ -37,6 +37,9 @@ paths = doc.fetch('paths')
 capacity = body(paths.fetch('/capacity').fetch('post'))
 exact_fields(capacity,%w[Block Bits Used Excluded Target TargetUsed])
 raise 'open worksheet' unless capacity['additionalProperties']==false
+netbox = body(paths.fetch('/netbox').fetch('post'))
+exact_fields(netbox,%w[Revision])
+raise 'open plan revision' unless netbox['additionalProperties']==false
 proposal = body(paths.fetch('/request').fetch('post'))
 request = proposal.fetch('properties').fetch('Request')
 exact_fields(proposal,%w[ID Request])
@@ -54,7 +57,7 @@ end
   raise name unless input['unevaluatedProperties']==false && base['$ref']=='#/components/schemas/Decision'
   exact_fields(detail,expected)
 end
-puts "PASS eight closed JSON action shapes"
+puts "PASS nine closed JSON action shapes"
 require_relative 'response'
 answer=schemas.fetch('Answer')
 valid={'Server'=>'resolver','Name'=>'unit.lab.test.','Type'=>'A','Values'=>nil,'TTL'=>0,

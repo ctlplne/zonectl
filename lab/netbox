@@ -1,0 +1,230 @@
+#!/bin/sh
+# NetBox 4 address plan with a complete device change. Run after ./lab/run managed.
+# NetBox, PostgreSQL and Valkey share the service guest's network namespace and
+# listen on loopback. Nothing joins the bridge or is published on the host.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+netbox=zonectl-ddi-netbox
+db=zonectl-ddi-netbox-db
+cache=zonectl-ddi-netbox-cache
+netbox_image=ghcr.io/netbox-community/netbox@sha256:19abbe2e6e7571a6e164727cbf1ca6940878495ae8306daec8eddb82305b0681
+db_image=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+cache_image=valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+for c in "$netbox" "$db" "$cache"; do
+ if docker inspect --type container "$c" >/dev/null 2>&1; then echo "$c exists. Check its labels before running ./lab/run clean." >&2; exit 1; fi
+done
+docker exec "$server" sh -ec 'jq -e ".Execution.Exclusive==true and .Provider.NetBox==null" /run/zc/config >/dev/null; test ! -e /run/zc/config.csv; rm -f /run/nb-phase'
+cleanup(){
+ docker rm -f -v "$netbox" "$db" "$cache" >/dev/null 2>&1 || true
+ docker exec "$server" sh -c 'test ! -f /run/nb-tls.pid || kill "$(cat /run/nb-tls.pid)" 2>/dev/null; rm -f /run/fail-ptr' || true
+}
+trap cleanup EXIT
+guest(){
+ phase=$1
+ { cat; echo "echo $phase >/run/nb-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es
+ # A guest shell that never received its script must not look like a pass.
+ test "$(docker exec "$server" cat /run/nb-phase)" = "$phase"
+}
+common="--rm --pull never --label org.zonectl.lab=isolated-v1 --network container:$server"
+docker run -d $common --name "$db" --tmpfs /var/lib/postgresql/data -e PGPORT=5433 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=netbox -e POSTGRES_USER=netbox "$db_image" -c listen_addresses=127.0.0.1 >/dev/null
+docker run -d $common --name "$cache" "$cache_image" valkey-server --bind 127.0.0.1 --port 6380 --save '' --appendonly no >/dev/null
+docker run -d $common --name "$netbox" --entrypoint sleep "$netbox_image" 1800 >/dev/null
+docker exec -i "$netbox" sh -es <<'INNER'
+umask 077
+cat >/tmp/env <<END
+export SECRET_KEY=$(head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n')
+export DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=netbox DB_NAME=netbox DB_SSLMODE=disable
+export REDIS_HOST=127.0.0.1 REDIS_PORT=6380 SKIP_SUPERUSER=true ALLOWED_HOSTS=127.0.0.1 MAX_DB_WAIT_TIME=120
+export UNIT_CONFIG=/tmp/unit.json
+END
+/opt/netbox/venv/bin/python - <<'PY'
+import json
+conf=json.load(open('/etc/unit/nginx-unit.json'))
+main=conf['listeners']['0.0.0.0:8080']
+main.pop('forwarded')
+conf['listeners']={'127.0.0.1:8080':main}
+conf['access_log']='/tmp/access.log'
+json.dump(conf,open('/tmp/unit.json','w'))
+PY
+INNER
+docker cp lab/netbox-fixture.py "$netbox:/tmp/fixture.py"
+docker exec -d "$netbox" bash -c '. /tmp/env; cd /opt/netbox/netbox; exec /opt/netbox/docker-entrypoint.sh /opt/netbox/launch-netbox.sh >/tmp/log 2>&1'
+ready=no
+for i in $(seq 1 150); do
+ if docker exec "$netbox" sh -c 'grep -q "configuration loaded successfully" /tmp/log 2>/dev/null'; then ready=yes; break; fi
+ sleep 2
+done
+if [ "$ready" != yes ]; then docker exec "$netbox" tail -20 /tmp/log; exit 1; fi
+# The first request loads the application. Do not time that as a product read.
+docker exec "$netbox" curl -s -o /dev/null --max-time 180 http://127.0.0.1:8080/api/status/
+nb(){ docker exec -i "$netbox" bash -c '. /tmp/env; cd /opt/netbox/netbox; . /opt/netbox/venv/bin/activate; ./manage.py shell -v 0 -c "$(cat)" >/tmp/shell.log 2>&1 || { tail -5 /tmp/shell.log; exit 1; }'; }
+state(){ docker exec "$db" pg_dump -U netbox --data-only -t 'ipam_*' -t 'dcim_*' -t core_objectchange netbox 2>/dev/null | grep -v -e '^\\\(un\)*restrict' -e pg_catalog.setval | shasum -a 256; }
+nb <lab/netbox-fixture.py
+docker exec "$netbox" cat /tmp/reader.token | docker exec -i "$server" sh -c 'umask 077; cat >/run/zc/netbox.token; chown zonectl_runtime /run/zc/netbox.token'
+before=$(state)
+guest configure <<'INNER'
+umask 077
+test -z "$(ip -4 route show default; ip -6 route show default)"
+test "$(ss -Hltn | awk '{print $4}' | grep -E ':(5433|6380|8080)$' | sort -u | xargs)" = '127.0.0.1:5433 127.0.0.1:6380 127.0.0.1:8080'
+cd /run/zc
+for ca in netbox-ca other-ca; do
+ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj "/CN=$ca" -addext 'subjectAltName=IP:127.0.0.1' -keyout "$ca.key" -out "$ca.pem" 2>/dev/null
+ chown zonectl_runtime "$ca.pem"
+done
+cat netbox-ca.pem netbox-ca.key >netbox-server.pem
+cat >/run/nb-lib.sh <<'LIB'
+tls(){
+ if [ "$1" = down ]; then kill "$(cat /run/nb-tls.pid)"; rm /run/nb-tls.pid; return; fi
+ socat OPENSSL-LISTEN:8443,bind=127.0.0.1,reuseaddr,fork,cert=/run/zc/netbox-server.pem,verify=0 TCP4:127.0.0.1:8080 >/run/nb-tls.log 2>&1 &
+ echo $! >/run/nb-tls.pid
+ for i in 1 2 3 4 5; do if ss -Hltn 'sport = :8443' | grep -q .; then return; fi; sleep 1; done
+ exit 1
+}
+site(){
+ jq --arg ca "/run/zc/$1.pem" '.Provider.NetBox={URL:"https://127.0.0.1:8443",TokenFile:"/run/zc/netbox.token",CAFile:$ca}' /run/zc/config.csv >/run/zc/config.next
+ chown zonectl_runtime /run/zc/config.next
+ mv /run/zc/config.next /run/zc/config
+ kill "$(cat /run/api.pid)"
+ sleep 1
+ sh /lab/api
+ for i in $(seq 1 15); do if zonectl identity >/dev/null 2>&1; then return; fi; sleep 1; done
+ cat /run/api.log; exit 1
+}
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+refused(){
+ want=$1; shift
+ if "$@" >/run/nb-refused 2>&1; then echo "accepted: $*"; exit 1; fi
+ if ! grep -q "$want" /run/nb-refused; then echo "expected: $want"; cat /run/nb-refused; exit 1; fi
+}
+save(){ zonectl netbox >/run/nb-read; jq '{Revision:.Plan.Revision}' /run/nb-read >/run/nb-revision; zonectl netbox /run/nb-revision >/run/nb-saved; }
+LIB
+. /run/nb-lib.sh
+cp -p config config.csv
+tls up
+site other-ca
+refused 'certificate is not trusted' zonectl netbox
+site netbox-ca
+INNER
+guest import <<'INNER'
+. /run/nb-lib.sh
+refused 'Requires a network operator' as developer netbox
+refused 'came from NetBox\|save the NetBox plan' as developer request /lab/request.json
+refused 'NetBox owns' zonectl refresh /lab/plan.csv
+zonectl preview /lab/plan.csv >/dev/null
+zonectl history >/run/nb-h0
+start=$(date +%s%3N)
+zonectl netbox >/run/nb-read
+echo "NetBox read in $(($(date +%s%3N)-start)) ms"
+zonectl history | cmp /run/nb-h0 -
+jq -e '
+ .Plan.Version=="4.4.5" and .Plan.Routing=="global" and .Plan.Source.Problem=="" and
+ ([.Plan.Rows[]|[.Address,.Name,.Device,.Owner,.Node,.Interface]]==[["192.0.2.45","plotter.lab.test.","02:00:00:00:00:45","Facilities","plotter","eth0"]]) and
+ (.Plan.Rows[0].Unmapped==["description"]) and (.Plan.Occupied|length)==109 and
+ any(.Plan.Occupied[]; .First=="192.0.2.50" and (.Reason|contains("MAC"))) and
+ any(.Plan.Occupied[]; .First=="192.0.2.51" and (.Reason|contains("status is reserved"))) and
+ any(.Plan.Occupied[]; .First=="192.0.2.52" and .Last=="192.0.2.53") and
+ any(.Plan.Occupied[]; .First=="192.0.2.254") and
+ all(.Plan.Occupied[]; .First!="192.0.2.54")' /run/nb-read >/dev/null
+echo '{"Revision":"0000000000000000000000000000000000000000000000000000000000000000"}' >/run/nb-wrong
+refused 'after your review' zonectl netbox /run/nb-wrong
+zonectl history | cmp /run/nb-h0 -
+save
+jq -e '.Snapshot.IPAM.Occupied|length==109' /run/nb-saved >/dev/null
+jq -e 'any(.Findings[]; .Source=="NetBox" and .Address=="192.0.2.52 - 192.0.2.53")' /run/nb-saved >/dev/null
+zonectl search camera | jq -e 'any(.Entries[]; .Kind=="NetBox" and (.Detail|startswith("Held")))' >/dev/null
+echo '{"Block":"site","Bits":32,"Used":"","Excluded":"","Target":"","TargetUsed":""}' | zonectl capacity - >/run/nb-capacity
+# Network and broadcast, .10, .45, .46, .50-.59, .100-.254 are blocked.
+jq -e '.Blocked=="170" and any(.Sources[]; .System=="NetBox" and .Problem=="")' /run/nb-capacity >/dev/null
+echo 'PASS TLS, roles, two pages, VRF scope, held records, reviewed save, search and capacity'
+as developer request /lab/request.json >/run/proposed
+jq -e '.Plan.Claim.Address=="192.0.2.54"' /run/proposed >/dev/null
+jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
+echo 'PASS allocation skipped four addresses NetBox holds in the reservation range'
+INNER
+test "$(state)" = "$before"
+nb <<'PY'
+from ipam.models import IPAddress
+IPAddress.objects.create(address='192.0.2.54/24', dns_name='walkup.lab.test', status='active')
+PY
+guest edit <<'INNER'
+. /run/nb-lib.sh
+refused 'Prerequisites changed' as reviewer approve /run/approve
+zonectl netbox | jq -e '(.Plan.Revision!=.Saved) and any(.Plan.Occupied[]; .First=="192.0.2.54")' >/dev/null
+save
+refused 'Prerequisites changed' as reviewer approve /run/approve
+echo 'PASS a NetBox edit on the claimed address stopped approval before and after it was saved'
+INNER
+nb <<'PY'
+from ipam.models import IPAddress
+IPAddress.objects.get(address='192.0.2.54/24', vrf=None).delete()
+PY
+guest apply <<'INNER'
+. /run/nb-lib.sh
+refused 'Prerequisites changed' as reviewer approve /run/approve
+save
+as reviewer approve /run/approve >/dev/null
+tls down
+refused 'NetBox unavailable' zonectl netbox
+refused 'provider state' zonectl apply /run/approve
+zonectl changes | jq -e '.[0].State=="approved"' >/dev/null
+zonectl evidence printer-07-001 | jq -e 'all(.[]; .Kind!="dispatch")' >/dev/null
+echo 'PASS NetBox loss before the first write dispatched nothing'
+tls up
+touch /run/fail-ptr
+if zonectl apply /run/approve >/dev/null 2>&1; then exit 1; fi
+zonectl changes | jq -e '.[0].State=="publishing-PTR"' >/dev/null
+tls down
+rm /run/fail-ptr
+zonectl apply /run/approve >/run/applied
+jq -e '.State=="awaiting-observation"' /run/applied >/dev/null
+test "$(grep -cx 'accepted A' /run/read-trace)" = 1
+test "$(grep -cx 'accepted PTR' /run/read-trace)" = 1
+echo 'PASS a started change finished without NetBox and without repeating a write'
+tls up
+INNER
+./lab/client netbox serving
+./lab/attest
+guest exit <<'INNER'
+. /run/nb-lib.sh
+zonectl netbox >/run/nb-read
+jq -e 'any(.Changes[]; .Address=="192.0.2.54" and .Kind=="claim missing")' /run/nb-read >/dev/null
+tls down
+zonectl export >/run/nb-export
+jq -e '(.Inventory.IPAM.Rows[0].ID>0) and any(.Exceptions[]; contains("ip-range/")) and any(.Exceptions[]; contains("description"))' /run/nb-export >/dev/null
+tls up
+echo 'PASS verified claim reported as missing from NetBox. Export worked without NetBox and kept its record IDs'
+INNER
+for file in nb-read:netbox nb-saved:inventory nb-capacity:capacity nb-export:export; do
+ docker exec "$server" cat "/run/${file%%:*}" | ruby api/response.rb "${file##*:}"
+done
+browser=$(docker run -d --pull never --rm --name zonectl-netbox-browser-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1; cleanup' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/netbox.cjs "$browser:/tmp/netbox.cjs"
+for role in netops developer; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/netbox.cjs
+nb <<'PY'
+from core.models import ObjectType
+from ipam.models import IPAddress
+from users.models import ObjectPermission
+p = ObjectPermission.objects.get(name='zonectl view')
+p.object_types.remove(ObjectType.objects.get_for_model(IPAddress))
+PY
+guest denied <<'INNER'
+. /run/nb-lib.sh
+refused 'refused this token' zonectl netbox
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+refused 'refused this token' as developer request /run/next
+echo 'PASS lost view permission blocked allocation and did not look like an empty plan'
+INNER
+test "$(docker exec "$netbox" awk '{gsub(/"/,"",$6); print $6}' /tmp/access.log | sort -u)" = GET
+test "$(state)" = "$before"
+echo 'PASS NetBox saw only GET. Its records match the fixture after our two test edits were undone'
+cleanup
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+./lab/run verify
+echo 'PASS NetBox guests removed. This site keeps its NetBox plan, so run ./lab/run clean next'

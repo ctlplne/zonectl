@@ -69,7 +69,7 @@ func TestInitializeOnceWithPrivateIdentities(t *testing.T) {
 }
 
 func TestExampleProfilesInitialize(t *testing.T) {
-	for _, name := range []string{"site.json", "site-bind9.json"} {
+	for _, name := range []string{"site.json", "site-bind9.json", "site-netbox.json"} {
 		dir := filepath.Join(t.TempDir(), "site")
 		if err := setup([]string{"init", filepath.Join("..", "..", "examples", name), dir}); err != nil {
 			t.Fatal(name, err)

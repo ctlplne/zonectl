@@ -76,6 +76,7 @@ const (
 
 type Snapshot struct {
 	DNS         string       `json:",omitempty"`
+	IPAM        *IPAM        `json:",omitempty"`
 	Peer        *KeaPeer     `json:",omitempty"`
 	Replication *Replication `json:",omitempty"`
 	Scope       Scope
@@ -197,6 +198,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 			add(Assignment{}, src.System, "Unavailable or expired. "+src.Problem, "Refresh before making a change.")
 		}
 	}
+	s.IPAM.findings(now, add)
 	for _, r := range s.Records {
 		if !r.ManagedType {
 			add(Assignment{Name: r.Name}, s.ZoneSource(), r.Type+" is outside adapter coverage", "Retain this record at the provider.")

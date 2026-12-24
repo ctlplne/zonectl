@@ -130,6 +130,7 @@ el('login').onsubmit=e=>{
  session++
  resetCapacity()
  resetSearch()
+ resetNetBox()
  resetV6()
  input('search').value=''
  input('csv').value=''
@@ -151,6 +152,38 @@ el('import').onsubmit=e=>{
  e.preventDefault()
  const file=input('csv').files?.[0]
  if(file)void loadInventoryReport((e.submitter as HTMLButtonElement).value,file)
+}
+type NetBoxReport={Saved:string,Changes:{Address:string,Kind:string,Saved:string,Current:string}[],
+ Plan:{Source:Source,Version:string,Routing:string,Revision:string,Notes:string[],
+  Rows:(Assignment&{ID:number,Node:string,Interface:string,Unmapped:string[]})[],
+  Occupied:{First:string,Last:string,Object:string,Name:string,Device:string,Reason:string}[]}}
+let netboxRevision=''
+function resetNetBox(){
+ netboxRevision=''
+ el('netbox-save').hidden=true
+ el('netbox-detail').hidden=true
+ el('netbox-status').textContent=''
+ for(const id of ['netbox-changes','netbox-held','netbox-rows','netbox-notes'])el(id).replaceChildren()
+}
+el('netbox-read').onclick=async()=>{
+ resetNetBox()
+ el('netbox-status').textContent='Reading NetBox.'
+ try{
+  const {Plan:p,Saved,Changes}=await api('netbox') as NetBoxReport
+  netboxRevision=p.Revision
+  el('netbox-status').textContent='NetBox '+p.Version+', '+p.Routing+'. '+p.Rows.length+' devices, '+p.Occupied.length+' held, '+Changes.length+' differences. '+(Saved===p.Revision?'This is the saved plan.':'Review it, then save.')
+  table('netbox-changes',['Address','Difference','Saved here','In NetBox'],Changes.map(c=>[c.Address,c.Kind,c.Saved||'None',c.Current||'None']))
+  table('netbox-held',['Addresses','NetBox record','Name and device','Reason'],p.Occupied.map(o=>[o.First===o.Last?o.First:o.First+' - '+o.Last,o.Object,[o.Name,o.Device].filter(Boolean).join('\n')||'None',o.Reason]))
+  table('netbox-rows',['Address','Name and device','Owner','NetBox record','Left in NetBox'],p.Rows.map(r=>[r.Address,r.Name+'\n'+r.Device,r.Owner,'ip-address/'+r.ID+' '+r.Node+' '+r.Interface,r.Unmapped.join(', ')||'Nothing']))
+  el('netbox-notes').replaceChildren(...p.Notes.map(note=>{const li=document.createElement('li');li.textContent=note;return li}))
+  el('netbox-detail').hidden=false
+  el('netbox-save').hidden=p.Rows.length===0
+ }catch(e){resetNetBox();el('netbox-status').textContent=e instanceof Error?e.message:String(e)}
+}
+el('netbox-save').onclick=async()=>{
+ const Revision=netboxRevision
+ resetNetBox()
+ await loadInventoryReport('netbox',JSON.stringify({Revision}))
 }
 el('reload').onclick=()=>void loadInventoryReport()
 input('search').oninput=render
@@ -202,6 +235,8 @@ async function changes(){
  el('live-presets').hidden=user.Role!=='operator'
  el('pd-capacity').hidden=!user.IPv6
  el('import').hidden=user.Role!=='operator'
+ el('netbox').hidden=user.Role!=='operator'||!user.NetBox
+ el('save-csv').hidden=user.NetBox
  el('export').hidden=user.Role!=='operator'
  const network=current?.Snapshot.Network
  const readOnly=network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Relays?.length||network?.Classes?.length

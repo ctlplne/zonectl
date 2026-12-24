@@ -60,7 +60,7 @@ func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Reque
 				return errors.New("not approved")
 			}
 			var other []ddi.Assignment
-			snap, other, err = s.planInputs(ctx, t, job.Plan.ID)
+			snap, other, err = s.planInputs(ctx, t, job.Plan.ID, job.State == "approved")
 			if err != nil {
 				return err
 			}

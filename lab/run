@@ -21,9 +21,9 @@ case "${1:-}" in
  relay) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
 esac
 if [ "${1:-}" = clean ]; then
- for c in zonectl-ddi-bind zonectl-ddi-desk "$leaf" "$client" "$server"; do
+ for c in zonectl-ddi-netbox zonectl-ddi-netbox-db zonectl-ddi-netbox-cache zonectl-ddi-bind zonectl-ddi-desk "$leaf" "$client" "$server"; do
   id=$(docker inspect --type container --format '{{if eq (index .Config.Labels "org.zonectl.lab") "isolated-v1"}}{{.Id}}{{end}}' "$c" 2>/dev/null || true)
-  if [ -n "$id" ]; then docker rm -f "$id"; fi
+  if [ -n "$id" ]; then docker rm -f -v "$id"; fi
  done
  id=$(docker network inspect --format '{{if eq (index .Labels "org.zonectl.lab") "isolated-v1"}}{{.Id}}{{end}}' "$net" 2>/dev/null || true)
  if [ -n "$id" ]; then docker network rm "$id"; fi

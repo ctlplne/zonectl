@@ -39,9 +39,25 @@
 <div id="space-moves"></div>
 <ul id="space-notes"></ul>
 </details>
+<section id="netbox" hidden aria-labelledby="netbox-title">
+<h2 id="netbox-title">Address plan from NetBox</h2>
+<p>NetBox owns this site's plan. zonectl reads it and never changes it. Held addresses stay unavailable for new devices.</p>
+<button id="netbox-read" type="button">Read NetBox</button>
+<button id="netbox-save" type="button" hidden>Save this NetBox plan</button>
+<p id="netbox-status" role="status"></p>
+<div id="netbox-detail" hidden>
+<h3>Differences from the saved plan</h3>
+<div id="netbox-changes"></div>
+<h3>Held in NetBox</h3>
+<div id="netbox-held"></div>
+<h3>Devices</h3>
+<div id="netbox-rows"></div>
+<ul id="netbox-notes"></ul>
+</div>
+</section>
 <h2>Compare an address plan</h2>
 <form id="import"><label>Address plan <input required id="csv" type="file" accept=".csv"></label>
-<button value="preview">Preview</button><button value="refresh">Save observations</button></form>
+<button value="preview">Preview</button><button id="save-csv" value="refresh">Save observations</button></form>
 <p id="mode"></p>
 <div id="sources"></div>
 <label>Filter CSV rows <input type="search" id="search" placeholder="Name, address, owner or device"></label>

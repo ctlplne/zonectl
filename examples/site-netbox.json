@@ -1,0 +1,22 @@
+{
+  "Scope": {
+    "Tenant": "example",
+    "Site": "netbox-bench",
+    "Domain": "default",
+    "View": "internal",
+    "Prefix": "192.0.2.0/24",
+    "Zone": "lab.test.",
+    "Reverse": "2.0.192.in-addr.arpa.",
+    "SubnetID": 7
+  },
+  "API": "127.0.0.1:8081",
+  "KeyFile": "/run/zonectl/pdns.key",
+  "Socket": "/run/zonectl/kea-readonly.sock",
+  "Authority": "127.0.0.1:5300",
+  "Resolver": "127.0.0.1:5301",
+  "NetBox": {
+    "URL": "https://netbox.example",
+    "TokenFile": "/run/zonectl/netbox.token",
+    "CAFile": "/run/zonectl/netbox-ca.pem"
+  }
+}

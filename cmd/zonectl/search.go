@@ -108,6 +108,18 @@ func inventorySearch(s ddi.Snapshot, jobs []store.Work, query string, now time.T
 	for _, a := range s.Plan {
 		add("Address plan", "CSV intent", "", a)
 	}
+	if s.IPAM != nil {
+		for _, r := range s.IPAM.Rows {
+			add(s.IPAM.Source.System, strings.TrimSpace(fmt.Sprintf("ip-address/%d · %s %s", r.ID, r.Node, r.Interface)), "", r.Assignment)
+		}
+		for _, o := range s.IPAM.Occupied {
+			detail := "Held · " + o.Object + " · " + o.Reason
+			if o.First != o.Last {
+				detail += " · through " + o.Last
+			}
+			add(s.IPAM.Source.System, detail, "", ddi.Assignment{Address: o.First, Name: o.Name, Device: o.Device})
+		}
+	}
 	for _, w := range jobs {
 		if w.Plan.Scope != s.Scope {
 			continue
