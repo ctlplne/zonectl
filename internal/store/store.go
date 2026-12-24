@@ -104,6 +104,7 @@ type Head struct {
 	Saved, Work int64
 	Freezes     []ddi.Freeze
 	Alerts      []ddi.DomainAlert
+	Watched     []ddi.SiteAlert
 	Worker      bool // a worker holds this remote site
 }
 
@@ -127,7 +128,7 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 		b.Queue(setScope, db.Scope.Tenant, db.key(), strconv.Itoa(db.Scope.SubnetID))
 		b.Queue(latestSeq, "refresh")
 		b.Queue(workSeq, WorkStates)
-		b.Queue(byKind, append([]string{"domain-alert"}, windowKinds...))
+		b.Queue(byKind, append([]string{"domain-alert", "alert"}, windowKinds...))
 		if db.Remote {
 			b.Queue(workerSeen)
 		}
@@ -161,11 +162,14 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 		if err != nil {
 			return nil, err
 		}
-		var windows, alerts []ddi.WindowEvent
+		var windows, alerts, watched []ddi.WindowEvent
 		for _, e := range events {
-			if e.Kind == "domain-alert" {
+			switch e.Kind {
+			case "domain-alert":
 				alerts = append(alerts, e)
-			} else {
+			case "alert":
+				watched = append(watched, e)
+			default:
 				windows = append(windows, e)
 			}
 		}
@@ -173,6 +177,9 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 			return nil, err
 		}
 		if out[i].Alerts, err = ddi.DomainAlerts(alerts); err != nil {
+			return nil, err
+		}
+		if out[i].Watched, err = ddi.SiteAlerts(watched); err != nil {
 			return nil, err
 		}
 		if sites[i].Remote {
@@ -251,6 +258,28 @@ func (t *Tx) DomainAlerts() ([]ddi.DomainAlert, error) {
 	return ddi.DomainAlerts(events)
 }
 
+// SiteAlerts rebuilds the problems that the site watch found.
+func (t *Tx) SiteAlerts() ([]ddi.SiteAlert, error) {
+	rows, err := t.Query(t.ctx, byKind, []string{"alert"})
+	if err != nil {
+		return nil, err
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.WindowEvent])
+	if err != nil {
+		return nil, err
+	}
+	return ddi.SiteAlerts(events)
+}
+
+// LastTime returns when an event of this kind was last stored.
+func (t *Tx) LastTime(kind string) (at time.Time, err error) {
+	err = t.QueryRow(t.ctx, "SELECT occurred FROM zonectl.events WHERE kind=$1 ORDER BY seq DESC LIMIT 1", kind).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return at, nil
+	}
+	return at, err
+}
+
 // LastSignIn returns the role and time of a person's last sign-in here. The
 // fixed part of the user ID identifies the person.
 func (t *Tx) LastSignIn(fixed string) (role string, at time.Time, err error) {
@@ -309,7 +338,7 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 // noticeKinds are the events worth telling another system about. Reads, saved
 // observations and the delivery records themselves stay local.
 const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
- 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn','superseded','restore-accepted')`
+ 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn','superseded','restore-accepted','alert','report')`
 
 // After returns notable events beyond a position, in order.
 func (t *Tx) After(seq int64, limit int) ([]Event, error) {

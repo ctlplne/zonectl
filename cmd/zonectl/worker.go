@@ -168,6 +168,9 @@ func (s *Server) hold(ctx context.Context, holder string, tick time.Duration) er
 		running.Go(func() { site.scheduler(work, slots, scheduleEvery) })
 	}
 	running.Go(func() { site.domainWatch(work, slots, domainTick) })
+	if site.Watch != nil {
+		running.Go(func() { site.watch(work, slots, watchTick) })
+	}
 	running.Go(func() {
 		wait := time.NewTicker(tick)
 		defer wait.Stop()

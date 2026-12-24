@@ -36,7 +36,10 @@ type notice struct {
 	Kind, Actor  string
 	ID           string `json:",omitempty"`
 	State        string `json:",omitempty"`
-	Occurred     time.Time
+	Level        string `json:",omitempty"`
+	// Counts are the numbers of a daily report.
+	Counts   map[string]int `json:",omitempty"`
+	Occurred time.Time
 }
 
 const (
@@ -125,12 +128,13 @@ func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client) (se
 	last := start
 	for _, e := range events {
 		var b struct {
-			ID, State string
-			Plan      struct{ ID string }
-			Client    struct{ ID string }
+			ID, State, Level string
+			Counts           map[string]int
+			Plan             struct{ ID string }
+			Client           struct{ ID string }
 		}
 		json.Unmarshal(e.Body, &b)
-		n := notice{Site: s.Provider.Scope.Site, Tenant: s.Provider.Scope.Tenant, Seq: e.Seq, Kind: e.Kind, Actor: e.Actor, ID: b.ID, State: b.State, Occurred: e.Occurred}
+		n := notice{Site: s.Provider.Scope.Site, Tenant: s.Provider.Scope.Tenant, Seq: e.Seq, Kind: e.Kind, Actor: e.Actor, ID: b.ID, State: b.State, Level: b.Level, Counts: b.Counts, Occurred: e.Occurred}
 		if n.ID == "" {
 			n.ID = b.Plan.ID
 		}

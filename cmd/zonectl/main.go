@@ -18,6 +18,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -42,6 +43,7 @@ type Server struct {
 	Webhooks    []Webhook              `json:",omitempty"`
 	Challenges  []ddi.ChallengeGrant   `json:",omitempty"`
 	Domains     []provider.DomainWatch `json:",omitempty"`
+	Watch       *Watch                 `json:",omitempty"`
 	Login       *Login                 `json:",omitempty"`
 	// Emergency names users whose tokens are for use when the login is down.
 	Emergency []string `json:",omitempty"`
@@ -52,6 +54,7 @@ type Server struct {
 	Templates []ddi.Template `json:",omitempty"`
 	DB        store.DB       `json:"-"`
 	cache     *siteCache
+	watched   *atomic.Int64 // Unix time of the last watch by this process
 	logins    *logins
 }
 type Report struct {

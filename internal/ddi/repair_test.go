@@ -59,6 +59,9 @@ func TestRepairs(t *testing.T) {
 	if len(list[0].Steps) != 3 || list[0].Steps[2].Before != "unexpected.lab.test." {
 		t.Fatalf("%+v", list[0].Steps)
 	}
+	if said := s.Disagreements(now); len(said) != 1 || !strings.Contains(said[0], "plotter.lab.test. at 192.0.2.45. ") || !strings.Contains(said[0], "has 192.0.2.46 for plotter.lab.test. A and the plan needs 192.0.2.45 TTL 20.") {
+		t.Fatal(said)
+	}
 	// The foreign name at the old address is not ours to remove.
 	if len(list[1].Steps) != 2 || list[1].Steps[1] != (Step{"PowerDNS", "46.2.0.192.in-addr.arpa. PTR", "absent", "plotter.lab.test. TTL 20", "Remove it again."}) {
 		t.Fatalf("%+v", list[1].Steps)

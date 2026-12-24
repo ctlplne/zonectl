@@ -213,7 +213,7 @@ func TestOnlyPrerequisitesInvalidateAnApproval(t *testing.T) {
 		if err := plan.Revalidate(s, r, nil, now); err != nil {
 			t.Fatal("unrelated edit stopped the change:", name)
 		}
-		old, err := buildPlan(build(), r, nil, req, "dev", "request-1", now, "", 0)
+		old, err := buildPlan(build(), r, nil, req, "dev", "request-1", now, "", 0, 0)
 		if err != nil || old.Rules != 0 || old.Revalidate(build(), r, nil, now) != nil {
 			t.Fatal("an older plan no longer validates", err)
 		}
@@ -254,13 +254,22 @@ func TestOnlyPrerequisitesInvalidateAnApproval(t *testing.T) {
 			t.Fatal("ignored a conflict:", name)
 		}
 	}
+	// An approved lifetime outlives a later change of the site's setting.
+	slow := build()
+	slow.RecordTTL = 3600
+	if long, err := Propose(slow, r, nil, req, "dev", "request-1", now); err != nil || long.TTL() != 3600 || !strings.HasSuffix(long.Steps[2].After, " TTL 3600") || long.Revalidate(build(), r, nil, now) != nil {
+		t.Fatal("wrong record lifetime", long.Steps, err)
+	}
+	if plan.TTL() != PublishTTL {
+		t.Fatal(plan.TTL())
+	}
 	// PowerDNS raises the serial with each write, including our own.
 	soa := func(s Snapshot, serial, refresh string) Snapshot {
 		s.Records[0].Values = []string{"ns.lab.test. host.lab.test. " + serial + " " + refresh + " 600 86400 30"}
 		return s
 	}
 	for rules, survives := range []bool{false, false, true} {
-		p, err := buildPlan(soa(build(), "7", "3600"), r, nil, req, "dev", "request-1", now, "", rules)
+		p, err := buildPlan(soa(build(), "7", "3600"), r, nil, req, "dev", "request-1", now, "", rules, 0)
 		if err != nil || p.Revalidate(soa(build(), "7", "3600"), r, nil, now) != nil {
 			t.Fatal(rules, err)
 		}

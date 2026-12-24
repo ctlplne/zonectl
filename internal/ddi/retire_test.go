@@ -8,7 +8,7 @@ import (
 
 func TestWithdrawalRequiresExactSet(t *testing.T) {
 	r := Record{Zone: scope.Zone, Name: "printer.lab.test.", Type: "A", Values: []string{"192.0.2.50", "192.0.2.89"}, TTL: PublishTTL}
-	m, e := removal([]Record{r}, r.Name, "A", r.Values[0])
+	m, e := removal([]Record{r}, r.Name, "A", r.Values[0], PublishTTL)
 	if e != nil || len(m.After) != 1 || m.After[0] != "192.0.2.89" {
 		t.Fatal(m, e)
 	}
@@ -26,9 +26,12 @@ func TestWithdrawalRequiresExactSet(t *testing.T) {
 	if _, e := m.Match(nil); e == nil {
 		t.Fatal("lost sibling value")
 	}
+	if _, e := removal([]Record{r}, r.Name, "A", r.Values[0], 3600); e == nil {
+		t.Fatal("a record with another lifetime is not the approved one")
+	}
 	bad = r
 	bad.HasComments = true
-	if _, e := removal([]Record{bad}, r.Name, "A", r.Values[0]); e == nil {
+	if _, e := removal([]Record{bad}, r.Name, "A", r.Values[0], PublishTTL); e == nil {
 		t.Fatal("cannot preserve comments")
 	}
 }

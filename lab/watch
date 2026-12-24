@@ -1,0 +1,72 @@
+#!/bin/sh
+# The site watch with real servers: outages, outside edits, a daily report and
+# signed notices. Run after ./lab/run managed, then finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+./lab/execute normal
+./lab/client printer
+./lab/attest
+server=zonectl-ddi-service
+docker cp lab/. "$server:/lab/"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+python3 - <<'PY'
+import json,secrets
+open('/run/zc/hook-secret','w').write(secrets.token_hex(32))
+c=json.load(open('/run/zc/config'))
+c['Webhooks']=[dict(Name='tickets-01',URL='http://127.0.0.1:8095/hook',SecretFile='/run/zc/hook-secret')]
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/hook-secret /run/zc/config
+: >/run/hooks
+python3 /lab/hook-receiver.py >/run/hook.log 2>&1 &
+stop(){ for p in /proc/[0-9]*;do if [ "$(cat "$p/comm" 2>/dev/null)" = zonectl ] && ! grep -qs '^State:.Z' "$p/status";then kill "${p#/proc/}";fi;done; sleep 1; }
+# A restart starts a check at once, so the lab need not wait five minutes.
+look(){
+ stop; sh /lab/api
+ for i in $(seq 1 60);do if zonectl metrics 2>/dev/null | grep -q '^zonectl_watch_timestamp_seconds';then return;fi;sleep 1;done
+ cat /run/api.log; exit 1
+}
+open(){ zonectl overview | jq -c '[.[0].Attention[]|select(.State=="alert")|.ID|split("/")|if .[0]=="plan" then "plan" else join("/") end]|sort'; }
+traffic(){ grep -cE '^(accepted|config-set|config-write)' /run/read-trace; }
+same(){ if [ "$1" != "$2" ];then echo "expected $2, got $1"; exit 1;fi; }
+stop; sh /lab/api
+# A new receiver starts with the present, so let it start before the watch.
+# An empty answer passes jq -e in this version, so compare its text.
+started=no
+for i in $(seq 1 20);do started=$(zonectl history 2>/dev/null | jq 'any(.[]; .Kind=="delivered")' || true); if [ "$started" = true ];then break;fi;sleep 1;done
+test "$started" = true
+jq '.Watch={"EveryMinutes":5,"ReportAt":"00:00"}' /run/zc/config >/run/zc/config.next
+chown zonectl_runtime /run/zc/config.next; mv /run/zc/config.next /run/zc/config
+wrote=$(traffic)
+look
+same "$(open)" '["plan"]'
+echo 'PASS the watch found the plotter that disagrees with the plan'
+sh /lab/foreign set lab.test printer-07 A 20 192.0.2.77
+look
+same "$(open)" '["device/printer-07-001","plan"]'
+echo 'PASS an edit outside zonectl to a published record raised an alert'
+pid=$(cat /run/kea.pid); kill -STOP "$pid"
+look
+same "$(open)" '["device/printer-07-001","plan","source/dhcp-leases","source/dhcp-subnet"]'
+kill -CONT "$pid"
+echo 'PASS a silent DHCP server raised an urgent alert, and nothing about devices was called fixed'
+sh /lab/foreign set lab.test printer-07 A 20 192.0.2.50
+look
+same "$(open)" '["plan"]'
+look
+same "$(zonectl history | jq '[.[]|select(.Kind=="alert")]|length')" 7
+same "$(zonectl history | jq '[.[]|select(.Kind=="report")]|length')" 1
+same "$(traffic)" "$wrote"
+echo 'PASS each problem was stored when it began and when it ended. The watch wrote to no provider'
+for i in $(seq 1 30);do if [ "$(jq -s '[.[]|select(.code==204)]|length' /run/hooks)" -ge 7 ];then break;fi;sleep 1;done
+jq -s -e '[.[]|select(.code==204).notice] as $n | ([$n[]|select(.Kind=="alert" and .Level=="urgent" and .State=="open")]|length)==2 and ([$n[]|select(.Kind=="alert" and .State=="fixed")]|length)==3 and any($n[]; .Kind=="report" and .Counts.managed==1 and .Counts["alerts-notice"]==1)' /run/hooks >/dev/null || { jq -c .notice /run/hooks; exit 1; }
+if grep -q 'printer-07\.lab\|plotter\|192\.0\.2\|02:00\|Facilities\|lab\.test' /run/hooks;then echo 'inventory value in a notice';exit 1;fi
+echo 'PASS signed notices carried the level of each alert and the counts of the report, and no name, address or owner'
+zonectl metrics | grep -q '^zonectl_alerts{.*level="notice"} 1$'
+echo done >/run/watch-phase
+INNER
+test "$(docker exec "$server" cat /run/watch-phase)" = done
+./lab/run verify

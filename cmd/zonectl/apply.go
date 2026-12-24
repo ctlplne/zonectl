@@ -165,7 +165,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 		case "config-write":
 			e = writer.Persist(ctx)
 		case "A", "PTR":
-			e = writer.Publish(ctx, a, dispatch == "PTR")
+			e = writer.Publish(ctx, a, dispatch == "PTR", job.Plan.TTL())
 		default:
 			continue
 		}

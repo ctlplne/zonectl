@@ -90,7 +90,7 @@ paths:
                           Name: {type: string}
                           Address: {type: string, description: Address of the device. Empty for a domain}
                           Owner: {type: string}
-                          State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain}
+                          State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain, and alert one that the site watch found}
                           Role: {type: string, enum: [operator, requester, approver, observer]}
                           Action: {type: string}
                           Due: {type: string, description: Retirement date when it is near or past}
@@ -1337,6 +1337,7 @@ components:
       properties:
         IPAM: {$ref: '#/components/schemas/IPAM'}
         DNS: {type: string, enum: ['BIND 9', 'Route 53', 'Azure DNS', 'Google Cloud DNS', 'Cloudflare'], description: System that supplied the zones. Absent means PowerDNS.}
+        RecordTTL: {type: integer, minimum: 10, maximum: 86400, description: Lifetime for new records at this site in seconds. Absent means 20.}
         ZoneUpdates: {type: boolean, description: True only when a site that is not PowerDNS has a validated update grant}
         Scope: {$ref: '#/components/schemas/Site'}
         Plan: {type: [array, 'null'], items: {$ref: '#/components/schemas/Assignment'}}
@@ -1410,6 +1411,7 @@ components:
             Claim: {$ref: '#/components/schemas/Assignment'}
             Scope: {$ref: '#/components/schemas/Site'}
             Prerequisites: {type: string}
+            RecordTTL: {type: integer, minimum: 10, maximum: 86400, description: Approved lifetime of both records in seconds. Absent means 20.}
             Rules: {type: integer, minimum: 1, description: Prerequisite format. Absent on plans from earlier versions.}
             Steps:
               type: array

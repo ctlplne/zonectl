@@ -160,6 +160,28 @@ func siteView(raw map[string]any, scope ddi.Scope) map[string]any {
 	view[names.root] = cfg
 	return view
 }
+
+// masked reports a value that a server replaced with asterisks, as some do for
+// passwords. zonectl returns the whole configuration to Kea, so such a value
+// would overwrite the real one.
+func masked(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return len(x) > 2 && strings.Trim(x, "*") == ""
+	case []any:
+		return slices.ContainsFunc(x, masked)
+	case map[string]any:
+		for _, y := range x {
+			if masked(y) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var errMasked = errors.New("Kea hides a password in its configuration, so writing it back would lose the real one")
+
 func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) error {
 	var raw map[string]any
 	if e := c.kea(ctx, "config-get", nil, &raw); e != nil {
@@ -167,6 +189,9 @@ func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) 
 	}
 	if ddi.Fingerprint(raw) != expected {
 		return errors.New("Kea changed after readback")
+	}
+	if masked(raw) {
+		return errMasked
 	}
 	sub, res, e := configParts(raw, c.Scope)
 	if e != nil {
@@ -185,7 +210,7 @@ func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) 
 func (c Config) Persist(ctx context.Context) error {
 	return c.kea(ctx, "config-write", nil, nil)
 }
-func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) error {
+func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool, ttl uint32) error {
 	if !c.Scope.InZone(a.Name) {
 		return errors.New("unexpected owner")
 	}
@@ -216,14 +241,14 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) err
 				sibling = true
 			}
 		}
-		return c.BIND.publish(ctx, zone, name, typ, content, ddi.PublishTTL, sibling)
+		return c.BIND.publish(ctx, zone, name, typ, content, ttl, sibling)
 	}
 	if c.Cloud != nil {
 		z, e := c.Cloud.zone(c.Scope, zone)
 		if e != nil {
 			return e
 		}
-		return c.Cloud.publish(ctx, z, name, typ, content, ddi.PublishTTL)
+		return c.Cloud.publish(ctx, z, name, typ, content, ttl)
 	}
 	r, e := c.ReadZone(ctx, zone)
 	if e != nil {
@@ -234,7 +259,7 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) err
 			return errors.New("owner already present, reconcile changes")
 		}
 	}
-	rr := map[string]any{"name": name, "type": typ, "ttl": ddi.PublishTTL, "changetype": "REPLACE", "records": []any{map[string]any{"content": content, "disabled": false}}}
+	rr := map[string]any{"name": name, "type": typ, "ttl": ttl, "changetype": "REPLACE", "records": []any{map[string]any{"content": content, "disabled": false}}}
 	body, e := json.Marshal(map[string]any{"rrsets": []any{rr}})
 	if e != nil {
 		return e
@@ -291,6 +316,9 @@ func (c Config) Unreserve(ctx context.Context, p ddi.Plan, expected string) erro
 	}
 	if ddi.Fingerprint(raw) != expected {
 		return ddi.ErrDrift
+	}
+	if masked(raw) {
+		return errMasked
 	}
 	sub, res, e := configParts(raw, c.Scope)
 	if e != nil {

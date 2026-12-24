@@ -104,6 +104,10 @@ The subnet may be inside a Kea shared network. Its options then come from the su
 
 Kea replaces its whole configuration on every write and has no version check. All sites that write to one Kea server must therefore use the same `Lock` file, and no other tool may write to that server while zonectl has a grant. If the configuration changes between zonectl's read and its write, zonectl normally stops, but a very small window remains.
 
+### What a write does to the Kea configuration file
+
+With a grant, zonectl adds and removes reservations in the running configuration and then lets Kea save it with `config-write`. Kea [does not keep comments and writes included files into one file](https://kea.readthedocs.io/en/kea-2.6.3/arm/config.html). Keep a copy of the original file, move comments into `user-context`, and do not let another tool such as Ansible own the same file. If you need that, leave out the grant and use zonectl to compare only. zonectl refuses to write if Kea shows a password as asterisks, because the real one would be lost.
+
 ### What invalidates an approval
 
 Approval covers the address, name, device, delegated range, DHCP settings of the subnet and the zone's own SOA and NS records without the serial number. Before each step, zonectl also checks for conflicts in the plan, leases, reservations and DNS. Changes to unrelated devices or records do not stop an approved change. Changes that were proposed with an earlier version keep the stricter rules they were approved with.
@@ -253,6 +257,25 @@ Metrics hold counts and times: age and completeness of saved data, devices, held
 
 `zonectl serve` writes one JSON line to standard error for each API request, with the method, path, status, duration, site and user ID. It never logs a token, search term, request body, name or address. Successful readiness checks are not logged.
 
+### Watch a site
+
+Without this, zonectl looks at a site only when a person asks. Add a watch to the server configuration of the site. For a remote site, add it to the configuration of the worker.
+
+```json
+"Watch": {"EveryMinutes": 15, "ReportAt": "06:30"}
+```
+
+The watch reads the zones, the subnet and the leases, compares them with the saved plan and with every published change, and writes nothing to them. Your saved observations stay as they are. If a source does not answer, it asks again after ten seconds before it reports. It stores an alert once when a problem starts, when it changes and when it ends.
+
+| Alert ID | Level | Meaning |
+| --- | --- | --- |
+| `source/...` | urgent | A DNS or DHCP source, the Kea peer or the secondary name server does not answer or disagrees |
+| `device/CHANGE_ID` | warning | Somebody altered the reservation or a record of a published change outside zonectl |
+| `due/CHANGE_ID` | notice, then warning | The retirement date is at most 30 days away, or past |
+| `plan/...` | notice | The address plan and the live services disagree about a device |
+
+Open problems appear in the overview of the console and in `zonectl overview`, and as `zonectl_alerts` in the metrics. With `ReportAt`, zonectl stores one report a day at that time in UTC, with counts of managed devices, waiting work, open alerts and devices near their retirement date. Webhooks receive alerts with their level, and reports with their counts. Neither contains a name, address or owner. If the daily report does not arrive, check zonectl itself. `zonectl_watch_timestamp_seconds` shows the last check of the running process.
+
 ### Webhooks
 
 Add receivers to a site's server configuration.
@@ -261,7 +284,7 @@ Add receivers to a site's server configuration.
 "Webhooks": [{"Name": "tickets-01", "URL": "https://hooks.example/zonectl", "SecretFile": "/run/zonectl/hook-secret"}]
 ```
 
-zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, when a freeze or schedule changes, when a problem with a registered domain opens or is fixed, and when an emergency token is used. The notice has the site, event number, kind, user ID, change ID, state and time. A receiver that needs names or addresses reads the change with its own token.
+zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, when a freeze or schedule changes, when a problem with a registered domain or an alert of the site watch opens or is fixed, for each daily report, and when an emergency token is used. The notice has the site, event number, kind, user ID, change or alert ID, state, level, counts and time, as far as they apply. A receiver that needs names or addresses reads the change with its own token.
 
 - Check `Zonectl-Signature: t=TIME,v1=HEX`. The value is the HMAC-SHA256 of `TIME.BODY` with the secret. Refuse old times.
 - Answer with any 2xx status. zonectl tries again after other answers, with pauses of up to five minutes. A slow or failing receiver never delays a change.
@@ -329,6 +352,7 @@ In the site configuration, set `Prefix` to the IPv6 subnet, from /48 to /124, in
 ```
 
 - **Devices are identified by DUID**, for example `00:03:00:01:02:00:00:00:00:07`. The address plan, requests and batches use it where an IPv4 site uses the MAC address.
+- **The record lifetime** (`RecordTTL` in the site profile) is the TTL in seconds of every A, AAAA and PTR record that zonectl publishes, from 10 to 86400. Without it, records live for 20 seconds, which is good for a trial and makes resolvers ask often. The approver sees the value, and an approved change keeps it. After a withdrawal, the address stays on hold at least this long, because resolvers can still have the old answer.
 - **The reservation range** (`Delegated`) must stay outside the address pools and any delegated prefix inside the subnet. Choose a small range. zonectl assigns the first free address in it.
 - **A client needs an address over DHCPv6.** Addresses that a host makes itself from router advertisements are not managed, and zonectl does not see them.
 - **Create the `ip6.arpa` zone before you start the site**, and let your resolver forward it. PowerDNS can take up to five minutes to serve a new zone. Until the servers answer for it, zonectl does not verify a device.
@@ -784,7 +808,7 @@ For PowerDNS this needs two settings. Without the first one, the second server n
 - Set `SOA-EDIT-API` on both zones, for example `pdnsutil set-meta example.org SOA-EDIT-API DEFAULT`. Zones created through the PowerDNS API already have it. Zones created with `pdnsutil` do not.
 - Notify the second server and protect the transfer with a key: `pdnsutil activate-tsig-key example.org KEYNAME primary` on the first server and `secondary` on the second one.
 
-If your DHCP server offers several DNS servers, the `Resolver` of the site must be one of them. A client report must then name the same servers in the same order.
+If your DHCP server offers several DNS servers, the `Resolver` of the site must be one of them. A client report must then name the same servers in the same order. The domain name or search list of the client must equal the one in Kea. It can differ from the zone in which the device is published.
 
 On a clean lab with the image from `lab/Dockerfile.ha`, run `./lab/run transfers`, then `./lab/transfers`. The second name server and resolver run in another guest. The exercise makes, verifies and withdraws one change, refuses unsigned and wrongly signed transfers, stops the primary name server and then freezes the whole first guest while a client keeps resolving names.
 

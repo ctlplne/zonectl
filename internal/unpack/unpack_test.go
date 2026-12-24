@@ -84,6 +84,13 @@ func TestZoneFiles(t *testing.T) {
 		}
 	}
 	review := string(out["REVIEW.txt"])
+	if strings.Contains(review, "as its primary") {
+		t.Error("a correct SOA was questioned")
+	}
+	b.Inventory.Records[4].Values = []string{"a.misconfigured.example. h.lab.test. 1 3600 600 86400 20"}
+	if !strings.Contains(string(files(t, b)["REVIEW.txt"]), "SOA record of lab.test. names a.misconfigured.example. as its primary") {
+		t.Error("a placeholder in the SOA is not mentioned")
+	}
 	for _, want := range []string{"bad.lab.test. LUA cannot", "www.lab.test. A is decided", "off.lab.test. A has disabled values", "off.lab.test. A has comments", "lab.test. was signed", "- first second\n"} {
 		if !strings.Contains(review, want) {
 			t.Error("review lacks", want)

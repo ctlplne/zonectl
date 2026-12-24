@@ -22,6 +22,16 @@ type ClientReport struct {
 // checked against Kea at the time of verification.
 const ReportAge = 2 * time.Minute
 
+// domains reads the domain name or search list. It may differ from the zone in
+// which the device is published, so it is only compared with the Kea option.
+func domains(list string) []string {
+	out := strings.FieldsFunc(strings.ToLower(list), func(r rune) bool { return r == ',' || r == ' ' })
+	for i, d := range out {
+		out[i] = strings.TrimSuffix(d, ".")
+	}
+	return out
+}
+
 // servers reads a list of DNS servers in the order of preference. Kea separates
 // them with commas and DHCP clients report them with spaces. An unreadable list
 // is empty, so it never matches a real one.
@@ -52,7 +62,6 @@ func (client ClientReport) check(p Plan, resolver string, now time.Time) error {
 		{client.Device != a.Device, "the report comes from another device"},
 		{client.Address != a.Address, "the client received " + client.Address + ", not " + a.Address},
 		{err == nil && !slices.Contains(servers(client.DNS), ns.Addr()), "the client did not receive this site's DNS server"},
-		{client.Domain != strings.TrimSuffix(p.Scope.Zone, "."), "the client received another domain name"},
 		{client.Forward != a.Address, "the client's forward lookup returned another address"},
 		{client.Reverse != a.Name, "the client's reverse lookup returned another name"},
 		{client.Lifetime <= 0 || client.Bound <= 0, "the report has no lease times"},
@@ -82,7 +91,7 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 		return errors.New("incomplete observation coverage")
 	}
 	server, domain := p.Scope.resolverOptions()
-	if !slices.Equal(servers(s.Network.Options[server]), servers(client.DNS)) || strings.TrimSuffix(s.Network.Options[domain], ".") != client.Domain {
+	if !slices.Equal(servers(s.Network.Options[server]), servers(client.DNS)) || !slices.Equal(domains(s.Network.Options[domain]), domains(client.Domain)) {
 		return errors.New("Kea options differ from client configuration")
 	}
 	live := false
@@ -111,7 +120,7 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 			if r.Zone != target.zone || r.Name != target.name || r.Beside(target.typ) {
 				continue
 			}
-			if found || r.Type != target.typ || r.TTL != PublishTTL || len(r.Values) != 1 || r.Values[0] != target.value || len(r.Disabled) > 0 || r.HasComments || r.Policy != "" {
+			if found || r.Type != target.typ || r.TTL != p.TTL() || len(r.Values) != 1 || r.Values[0] != target.value || len(r.Disabled) > 0 || r.HasComments || r.Policy != "" {
 				return errors.New("published record changed before verification")
 			}
 			found = true

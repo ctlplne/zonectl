@@ -30,6 +30,7 @@ type Config struct {
 	PeerSocket                                string    `json:",omitempty"`
 	Views                                     []View    `json:",omitempty"`
 	Secondary                                 string    `json:",omitempty"`
+	RecordTTL                                 uint32    `json:",omitempty"`
 	Scope                                     ddi.Scope
 	API, KeyFile, Socket, Authority, Resolver string
 }
@@ -162,6 +163,9 @@ type LeaseList struct {
 func (c Config) Validate() error {
 	if err := c.Scope.Validate(); err != nil {
 		return err
+	}
+	if c.RecordTTL != 0 && (c.RecordTTL < 10 || c.RecordTTL > 86400) {
+		return errors.New("RecordTTL must be between 10 and 86400 seconds")
 	}
 	if c.PeerSocket != "" && (!strings.HasPrefix(c.PeerSocket, "/") || c.PeerSocket == c.Socket) {
 		return errors.New("use a separate absolute peer socket")
@@ -510,6 +514,9 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	if err := conf.policy(in, sub, &d); err != nil {
 		return ddi.DHCP{}, err
 	}
+	if masked(raw) {
+		d.Restricts = append(d.Restricts, "Kea hides a password in its configuration, so zonectl cannot write it back")
+	}
 	for _, p := range sub.Pools {
 		d.Pools = append(d.Pools, p.Pool)
 	}
@@ -748,7 +755,7 @@ func negativeTTL(name string, response *dns.Msg) *uint32 {
 	return out
 }
 func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot {
-	s := ddi.Snapshot{Scope: c.Scope, Plan: plan}
+	s := ddi.Snapshot{Scope: c.Scope, Plan: plan, RecordTTL: c.RecordTTL}
 	if c.BIND != nil {
 		s.DNS = ddi.BIND9
 		s.ZoneUpdates = c.BIND.managed

@@ -28,10 +28,16 @@ func (p Plan) Check(state string, s Snapshot, now time.Time) DeviceCheck {
 	out := DeviceCheck{ID: p.ID, State: state, Revision: Fingerprint(p), Name: a.Name, Address: a.Address, Device: a.Device, Checked: now.UTC(), Drift: []string{}, Elsewhere: []Elsewhere{}}
 	out.Complete = s.Scope == p.Scope && s.Complete(now) && s.HasDNSPaths(a, now)
 	out.Expected = slices.Contains([]string{"awaiting-observation", "verified", "retire-proposed", "retire-approved"}, state)
-	if !out.Expected || !out.Complete {
-		return out
+	if out.Expected && out.Complete {
+		out.Drift = p.differences(s)
 	}
-	add := func(s string) { out.Drift = append(out.Drift, s) }
+	return out
+}
+
+// differences lists what the providers hold instead of the published change.
+func (p Plan) differences(s Snapshot) []string {
+	a, out := p.Claim, []string{}
+	add := func(s string) { out = append(out, s) }
 	reserved := false
 	for _, r := range s.Network.Reservations {
 		if r.Address != a.Address && r.Device != a.Device {
@@ -60,7 +66,7 @@ func (p Plan) Check(state string, s Snapshot, now time.Time) DeviceCheck {
 			found = true
 			if r.Policy != "" || len(r.Values) != 1 || r.Values[0] != x.value || len(r.Disabled) > 0 {
 				add(x.typ + " is " + strings.Join(r.Values, ", ") + ", expected " + x.value)
-			} else if r.TTL != PublishTTL {
+			} else if r.TTL != p.TTL() {
 				add("the TTL of the " + x.typ + " record changed")
 			}
 		}

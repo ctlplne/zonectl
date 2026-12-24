@@ -252,7 +252,7 @@ func TestCloudWritesAreConditional(t *testing.T) {
 			t.Run(p, func(t *testing.T) {
 				ctx := context.Background()
 				x := newCloud(t, p, private)
-				if err := x.site.Publish(ctx, ddi.Assignment{Name: "x.lab.test.", Address: "192.0.2.51"}, false); err == nil {
+				if err := x.site.Publish(ctx, ddi.Assignment{Name: "x.lab.test.", Address: "192.0.2.51"}, false, ddi.PublishTTL); err == nil {
 					t.Fatal("an observing site wrote")
 				}
 				w, err := x.site.Writer(x.grant)
@@ -261,10 +261,10 @@ func TestCloudWritesAreConditional(t *testing.T) {
 				}
 				a := ddi.Assignment{Name: "printer-07.lab.test.", Address: "192.0.2.50"}
 				for _, reverse := range []bool{false, true} {
-					if err := w.Publish(ctx, a, reverse); err != nil {
+					if err := w.Publish(ctx, a, reverse, ddi.PublishTTL); err != nil {
 						t.Fatal(err)
 					}
-					if err := w.Publish(ctx, a, reverse); !errors.Is(err, ErrPrerequisite) {
+					if err := w.Publish(ctx, a, reverse, ddi.PublishTTL); !errors.Is(err, ErrPrerequisite) {
 						t.Fatal("published twice", err)
 					}
 				}
@@ -272,7 +272,7 @@ func TestCloudWritesAreConditional(t *testing.T) {
 				if r := find(back, "50.2.0.192.in-addr.arpa.", "PTR"); err != nil || r.TTL != ddi.PublishTTL || !slices.Equal(r.Values, []string{"printer-07.lab.test."}) {
 					t.Fatal(r, err)
 				}
-				if err := w.Publish(ctx, ddi.Assignment{Name: "www.lab.test.", Address: "192.0.2.50"}, false); !errors.Is(err, ErrPrerequisite) {
+				if err := w.Publish(ctx, ddi.Assignment{Name: "www.lab.test.", Address: "192.0.2.50"}, false, ddi.PublishTTL); !errors.Is(err, ErrPrerequisite) {
 					t.Fatal("published beside a CNAME", err)
 				}
 				// Another writer takes the name after our read and before the write.
@@ -287,7 +287,7 @@ func TestCloudWritesAreConditional(t *testing.T) {
 					})
 				}
 				fire(standin.Set{Name: "raced.lab.test.", Type: "A", TTL: 60, Values: []string{"192.0.2.77"}})
-				if err := w.Publish(ctx, ddi.Assignment{Name: "raced.lab.test.", Address: "192.0.2.51"}, false); !errors.Is(err, ErrPrerequisite) {
+				if err := w.Publish(ctx, ddi.Assignment{Name: "raced.lab.test.", Address: "192.0.2.51"}, false, ddi.PublishTTL); !errors.Is(err, ErrPrerequisite) {
 					t.Fatal("overwrote a rival", err)
 				}
 				zone, _ := x.site.ReadZone(ctx, "lab.test.")
@@ -322,7 +322,7 @@ func TestCloudWritesAreConditional(t *testing.T) {
 				}
 				// The read credential must not be able to write.
 				w.Cloud.updateFile = x.site.Cloud.CredentialFile
-				if err := w.Publish(ctx, ddi.Assignment{Name: "no.lab.test.", Address: "192.0.2.52"}, false); err == nil || errors.Is(err, ErrPrerequisite) {
+				if err := w.Publish(ctx, ddi.Assignment{Name: "no.lab.test.", Address: "192.0.2.52"}, false, ddi.PublishTTL); err == nil || errors.Is(err, ErrPrerequisite) {
 					t.Fatal("wrote with the read credential", err)
 				}
 			})

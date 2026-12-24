@@ -33,7 +33,7 @@ views=[]
 if os.getenv('VIEWS')=='yes':
  for view,owner,ip,expected in [('internal','plotter',10,46),('guest','plotter',13,48),('guest','new',13,49)]:
   views.append(dict(Name=view,Owner=owner+'.lab.test.',Authority=f'192.0.2.{ip}:5300',Resolver=f'192.0.2.{ip}:53',Expected=f'192.0.2.{expected}'))
-json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '192.0.2.11:5300' if os.getenv('TRANSFERS')=='yes' else '',Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
+json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '192.0.2.11:5300' if os.getenv('TRANSFERS')=='yes' else '',RecordTTL=45 if os.getenv('TRANSFERS')=='yes' else 0,Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
 PY
 chown zonectl_runtime /run/zc/key /run/zc/config
 schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
@@ -117,8 +117,11 @@ echo $! >/run/recursor.pid
 hook=$(find /usr/lib -name libdhcp_lease_cmds.so | head -1)
 test -n "$hook"
 resolvers=192.0.2.10
+domain=lab.test
 if [ "${TRANSFERS:-no}" = yes ];then
  resolvers='192.0.2.10, 192.0.2.11'
+ # Many networks publish devices in another zone than the DHCP domain.
+ domain=office.test
  # Both resolvers know both name servers.
  sed -i 's/=192.0.2.10:5300/=192.0.2.10:5300;192.0.2.11:5300/g' /run/pdns-recursor/recursor.conf
  kill "$(cat /run/recursor.pid)"; sleep 1
@@ -134,7 +137,7 @@ cat >/run/kea/kea.conf <<END
  "expired-leases-processing":{"reclaim-timer-wait-time":2,"flush-reclaimed-timer-wait-time":2,"hold-reclaimed-time":1},
  "valid-lifetime":30,"renew-timer":8,"rebind-timer":20,
  "subnet4":[{"id":7,"subnet":"192.0.2.0/24","pools":[{"pool":"192.0.2.100 - 192.0.2.149"}],
- "option-data":[{"name":"domain-name-servers","data":"$resolvers"},{"name":"domain-name","data":"lab.test"}],
+ "option-data":[{"name":"domain-name-servers","data":"$resolvers"},{"name":"domain-name","data":"$domain"}],
  "reservations":[{"hw-address":"02:00:00:00:00:45","ip-address":"192.0.2.46","hostname":"plotter"}]}]
 }}
 END

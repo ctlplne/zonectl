@@ -112,3 +112,24 @@ func TestWebhookConfiguration(t *testing.T) {
 		t.Fatal("signature ignores the time")
 	}
 }
+
+func TestReportTime(t *testing.T) {
+	at := func(s string) time.Time { x, _ := time.Parse("2006-01-02 15:04", s); return x }
+	w := Watch{EveryMinutes: 15, ReportAt: "06:30"}
+	for _, x := range []struct {
+		last, now string
+		due       bool
+	}{{"2026-01-01 06:30", "2026-01-02 06:29", false}, {"2026-01-01 06:30", "2026-01-02 06:30", true}, {"2026-01-02 06:31", "2026-01-02 23:00", false}, {"2026-01-01 06:00", "2026-01-02 01:00", true}} {
+		if got := w.reportDue(at(x.last), at(x.now)); got != x.due {
+			t.Error(x, got)
+		}
+	}
+	if (Watch{EveryMinutes: 15}).reportDue(time.Time{}, time.Now()) {
+		t.Error("a report without a time")
+	}
+	for _, bad := range []Watch{{}, {EveryMinutes: 4}, {EveryMinutes: 2000}, {EveryMinutes: 15, ReportAt: "25:00"}, {EveryMinutes: 15, ReportAt: "6"}} {
+		if bad.validate() == nil {
+			t.Error("accepted", bad)
+		}
+	}
+}

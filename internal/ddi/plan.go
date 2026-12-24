@@ -13,6 +13,7 @@ import (
 	"github.com/miekg/dns"
 )
 
+// PublishTTL is the lifetime of published records unless the site sets another.
 const PublishTTL = 20
 
 type Range struct{ First, Last string }
@@ -27,7 +28,9 @@ type Step struct{ Provider, Target, Before, After, Recovery string }
 const planRules = 2
 
 type Plan struct {
-	Rules                           int    `json:",omitempty"`
+	Rules int `json:",omitempty"`
+	// RecordTTL is the approved lifetime of both records. Zero means PublishTTL.
+	RecordTTL                       uint32 `json:",omitempty"`
 	Secondary                       string `json:",omitempty"`
 	Retirement                      *Retirement
 	ID, Requester, Reason, RetireOn string
@@ -35,6 +38,15 @@ type Plan struct {
 	Claim                           Assignment
 	Steps                           []Step
 	Prerequisites                   string
+}
+
+// TTL is the lifetime with which this change publishes its records. A later
+// change of the site's setting does not alter an approved plan.
+func (p Plan) TTL() uint32 {
+	if p.RecordTTL > 0 {
+		return p.RecordTTL
+	}
+	return PublishTTL
 }
 
 func Fingerprint(v any) string {
@@ -63,14 +75,14 @@ func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error
 
 // Propose requires a separately delegated range. Missing data is never an allocation policy.
 func Propose(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time) (Plan, error) {
-	return buildPlan(s, delegated, existing, req, actor, id, now, "", planRules)
+	return buildPlan(s, delegated, existing, req, actor, id, now, "", planRules, s.RecordTTL)
 }
 
 // Revalidate keeps the address assigned at proposal time. A newly available
 // lower address must never redirect an approved change or strand its work.
 func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now time.Time) error {
 	a := p.Claim
-	fresh, err := buildPlan(s, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now, a.Address, p.Rules)
+	fresh, err := buildPlan(s, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now, a.Address, p.Rules, p.RecordTTL)
 	if err != nil || Fingerprint(fresh) != Fingerprint(p) {
 		return errors.New("the held claim or its prerequisites changed")
 	}
@@ -80,7 +92,7 @@ func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now ti
 // ErrReadOnlyZones rejects requests on a site whose zones zonectl only observes.
 var ErrReadOnlyZones = errors.New("this site's DNS zones are read-only. An operator must grant updates before a device request")
 
-func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string, rules int) (Plan, error) {
+func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string, rules int, ttl uint32) (Plan, error) {
 	var plan Plan
 	if rules < 0 || rules > planRules {
 		return plan, errors.New("this plan needs a newer zonectl version")
@@ -197,13 +209,13 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 			continue
 		}
 		claim := Assignment{Address: addr, Name: name, Device: mac, Owner: req.Owner}
-		return Plan{Rules: rules, Secondary: s.replicaTarget(), ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
+		return Plan{Rules: rules, RecordTTL: ttl, Secondary: s.replicaTarget(), ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
 			Prerequisites: s.prerequisites(delegated, name, rev, rules),
 			Steps: []Step{
 				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},
 				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, ".") + s.Network.mayAdd(), "Remove only the matching reservation. Keep any live lease on hold."},
-				{s.ZoneSource(), name + " " + typ, "absent", fmt.Sprintf("%s TTL %d", addr, PublishTTL), "Remove only this " + typ + " value after readback."},
-				{s.ZoneSource(), rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, PublishTTL), "Remove only this PTR value after readback."},
+				{s.ZoneSource(), name + " " + typ, "absent", fmt.Sprintf("%s TTL %d", addr, Plan{RecordTTL: ttl}.TTL()), "Remove only this " + typ + " value after readback."},
+				{s.ZoneSource(), rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, Plan{RecordTTL: ttl}.TTL()), "Remove only this PTR value after readback."},
 			}}, nil
 	}
 	return plan, errors.New("no eligible address in the reservation range")

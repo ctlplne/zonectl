@@ -218,8 +218,8 @@ async function drawEstate(){
  openButtons('estate-sites',list)
  const work=list.flatMap(s=>s.Attention.map(a=>({s,a})))
  const missing=list.filter(s=>s.Problem).length
- const names=work.filter(x=>x.a.State==='domain').length,waiting=work.length-names
- el('estate-status').textContent=(names?names+(names===1?' domain problem is open. ':' domain problems are open. '):'')+(waiting?waiting+(waiting===1?' change is waiting.':' changes are waiting.'):missing?'No waiting changes were found at the sites that could be read.':'No changes are waiting.')+(missing?' '+missing+' of '+list.length+' sites could not be read.':'')
+ const names=work.filter(x=>x.a.State==='domain').length,found=work.filter(x=>x.a.State==='alert').length,waiting=work.length-names-found
+ el('estate-status').textContent=(found?found+(found===1?' problem was found by the site watch. ':' problems were found by the site watch. '):'')+(names?names+(names===1?' domain problem is open. ':' domain problems are open. '):'')+(waiting?waiting+(waiting===1?' change is waiting.':' changes are waiting.'):missing?'No waiting changes were found at the sites that could be read.':'No changes are waiting.')+(missing?' '+missing+' of '+list.length+' sites could not be read.':'')
  if(work.length){
   table('estate-work',['Site','Device','Waiting for','Action','Open'],work.map(({s,a})=>[s.Site,a.Name+'\n'+a.Address,a.Role+(a.Role===s.Role?' (you)':''),a.Action+(a.Due?'\nRetire on '+a.Due:''),'']))
   openButtons('estate-work',work.map(x=>x.s))
@@ -608,7 +608,7 @@ el('domains-check').onclick=async()=>{
  const button=el('domains-check') as HTMLButtonElement
  button.disabled=true
  message('Asking the configured parent and domain servers.')
- try{drawDomains(await api('delegation','{"Check":"now"}') as DomainReport,'operator');message('Delegation checked.')}
+ try{drawDomains(await api('delegation','{"Check":"now"}') as DomainReport,'operator');message(!el('domains-list').childElementCount?'There was nothing to check. Save a domain register, or configure the domains to watch.':'Delegation checked. The results are in the table.')}
  catch(e){message((e as Error).message)}
  finally{button.disabled=false}
 }

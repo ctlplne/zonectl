@@ -25,6 +25,8 @@ var metricHelp = [][3]string{
 	{"zonectl_changes", "gauge", "Device changes in each state."},
 	{"zonectl_waiting", "gauge", "Changes that wait for each role."},
 	{"zonectl_domain_problems", "gauge", "Open problems of registered domains at each level."},
+	{"zonectl_alerts", "gauge", "Open problems found by the site watch at each level."},
+	{"zonectl_watch_timestamp_seconds", "gauge", "Time of the last site watch by this process."},
 	{"zonectl_worker_connected", "gauge", "1 if the worker of a remote site is connected."},
 	{"zonectl_frozen", "gauge", "1 while new changes are frozen."},
 	{"zonectl_pool_addresses", "gauge", "Addresses in the dynamic pools of the saved observation."},
@@ -64,9 +66,19 @@ func (s siteSummary) samples() []sample {
 	}
 	waiting := map[string]int{"requester": 0, "approver": 0, "operator": 0, "observer": 0}
 	for _, a := range s.Attention {
-		if a.State != ddi.DomainState {
+		if a.State != ddi.DomainState && a.State != ddi.AlertState {
 			waiting[a.Role]++
 		}
+	}
+	open := map[string]int{"urgent": 0, "warning": 0, "notice": 0}
+	for _, level := range s.watch {
+		open[level]++
+	}
+	for level, n := range open {
+		add("zonectl_alerts", ",level="+quoteLabel(level), float64(n))
+	}
+	if s.watched > 0 {
+		add("zonectl_watch_timestamp_seconds", "", float64(s.watched))
 	}
 	levels := map[string]int{"urgent": 0, "warning": 0, "notice": 0}
 	for _, level := range s.alerts {

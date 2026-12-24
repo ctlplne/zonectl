@@ -110,7 +110,7 @@ func TestDomainsFromCheckToRepair(t *testing.T) {
 			t.Fatal(s)
 		}
 		for _, x := range s.samples() {
-			if strings.HasSuffix(x.labels, `level="warning"`) && x.value != 1 || strings.HasSuffix(x.labels, `role="operator"`) && x.value != 0 || strings.Contains(x.labels, "edge.test") {
+			if x.name == "zonectl_domain_problems" && strings.HasSuffix(x.labels, `level="warning"`) && x.value != 1 || strings.HasSuffix(x.labels, `role="operator"`) && x.value != 0 || strings.Contains(x.labels, "edge.test") {
 				t.Fatal(x)
 			}
 		}

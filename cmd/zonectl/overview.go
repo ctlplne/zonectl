@@ -38,6 +38,8 @@ type siteSummary struct {
 
 	complete     bool
 	alerts       []string
+	watch        []string
+	watched      int64
 	pool, leased int
 }
 type siteMatches struct {
@@ -60,8 +62,9 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 	last, work, ok := s.current(head)
 	frozenBy, held := "", false
 	var alerts []ddi.DomainAlert
+	var found []ddi.SiteAlert
 	if ok {
-		alerts, held = head.Alerts, head.Worker
+		alerts, found, held = head.Alerts, head.Watched, head.Worker
 		if f := ddi.Active(head.Freezes, now); f != nil {
 			frozenBy = frozen(f)
 		}
@@ -74,6 +77,9 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 			return err
 		}
 		if alerts, err = t.DomainAlerts(); err != nil {
+			return err
+		}
+		if found, err = t.SiteAlerts(); err != nil {
 			return err
 		}
 		if s.Remote {
@@ -106,6 +112,19 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 		if a.Level != "notice" {
 			out.Attention = append(out.Attention, ddi.Attention{ID: a.ID, Name: a.Domain, Owner: a.Owner, State: ddi.DomainState, Role: "operator", Action: a.Problem + " " + a.Action})
 		}
+	}
+	for _, a := range found {
+		if a.State != "open" {
+			continue
+		}
+		out.watch = append(out.watch, a.Level)
+		// A device near its retirement date is already in the list.
+		if a.Kind != "due" {
+			out.Attention = append(out.Attention, ddi.Attention{ID: a.ID, Name: a.Name, Address: a.Address, State: ddi.AlertState, Role: "operator", Action: a.Problem + " " + a.Action})
+		}
+	}
+	if s.watched != nil {
+		out.watched = s.watched.Load()
 	}
 	ddi.SortAttention(out.Attention)
 	if last == nil || len(last.snap.Sources) == 0 {

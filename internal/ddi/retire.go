@@ -62,12 +62,12 @@ func (m Removal) Match(records []Record) (bool, error) {
 	}
 	return false, ErrDrift
 }
-func removal(records []Record, name, typ, value string) (Removal, error) {
+func removal(records []Record, name, typ, value string, ttl uint32) (Removal, error) {
 	for _, r := range records {
 		if r.Name != name || r.Type != typ {
 			continue
 		}
-		if len(r.Disabled) > 0 || r.HasComments || r.Policy != "" || r.TTL != PublishTTL || !slices.Contains(r.Values, value) {
+		if len(r.Disabled) > 0 || r.HasComments || r.Policy != "" || r.TTL != ttl || !slices.Contains(r.Values, value) {
 			return Removal{}, ErrDrift
 		}
 		after := slices.DeleteFunc(slices.Clone(r.Values), func(v string) bool { return v == value })
@@ -126,11 +126,11 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 		return Plan{}, ErrDrift
 	}
 	rev, _ := dns.ReverseAddr(a.Address)
-	f, e := removal(s.Records, a.Name, AddressType(a.Address), a.Address)
+	f, e := removal(s.Records, a.Name, AddressType(a.Address), a.Address, p.TTL())
 	if e != nil {
 		return Plan{}, e
 	}
-	r, e := removal(s.Records, rev, "PTR", a.Name)
+	r, e := removal(s.Records, rev, "PTR", a.Name, p.TTL())
 	if e != nil {
 		return Plan{}, e
 	}
@@ -199,7 +199,7 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 	}
 	if h.ID == "" {
 		h.ID = p.ID
-		h.CacheUntil = now.Unix() + PublishTTL
+		h.CacheUntil = now.Unix() + int64(p.TTL())
 	}
 	if s.replicaTarget() != p.Secondary || s.Scope != p.Scope || !s.Complete(now) {
 		block("Refresh provider data for the original site and network.")

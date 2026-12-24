@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,24 @@ func keaStub(t *testing.T, config string) (string, func() map[string]any) {
 
 func keaSite(socket string) Config {
 	return Config{Socket: socket, Scope: ddi.Scope{Tenant: "t", Site: "s", Domain: "d", View: "v", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 7}}
+}
+
+func TestHiddenPasswordStopsWrites(t *testing.T) {
+	hidden := strings.Replace(sharedKea, `{"Dhcp4":{`, `{"Dhcp4":{"lease-database":{"type":"postgresql","password":"*****"},`, 1)
+	socket, live := keaStub(t, hidden)
+	before := ddi.Fingerprint(live())
+	c := keaSite(socket)
+	n, err := c.Network(context.Background())
+	if err != nil || len(n.Restricts) != 1 || !strings.Contains(n.Restricts[0], "hides a password") {
+		t.Fatal(n.Restricts, err)
+	}
+	a := ddi.Assignment{Address: "192.0.2.50", Device: "02:00:00:00:00:07", Name: "printer-07.lab.test."}
+	if err := c.Reserve(context.Background(), a, n.ConfigDigest); !errors.Is(err, errMasked) || ddi.Fingerprint(live()) != before {
+		t.Fatal("wrote a hidden password back", err)
+	}
+	if masked(map[string]any{"password": "real*****", "test": "**", "list": []any{"a"}}) {
+		t.Fatal("ordinary values look hidden")
+	}
 }
 
 func TestOneSubnetOnASharedKeaServer(t *testing.T) {

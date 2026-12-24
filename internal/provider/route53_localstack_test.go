@@ -85,7 +85,7 @@ func TestRoute53AgainstLocalStack(t *testing.T) {
 	t.Log("PASS 315 sets over two pages with wildcard, alias and weighted sets")
 	a := ddi.Assignment{Name: "printer-07.lab.test.", Address: "192.0.2.50"}
 	for _, back := range []bool{false, true} {
-		if err := w.Publish(ctx, a, back); err != nil {
+		if err := w.Publish(ctx, a, back, ddi.PublishTTL); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -41,9 +41,9 @@ func (t *Tx) WorkSeq() (int64, error) {
 	return n, err
 }
 
-// Brief lists every change with only the fields a search needs.
+// Brief lists every change with only the fields that searches and checks need.
 func (t *Tx) Brief() ([]Work, error) {
-	rows, e := t.Query(t.ctx, `SELECT revision,state,jsonb_build_object('ID',plan->'ID','RetireOn',plan->'RetireOn','Scope',plan->'Scope','Claim',plan->'Claim')
+	rows, e := t.Query(t.ctx, `SELECT revision,state,jsonb_build_object('ID',plan->'ID','RetireOn',plan->'RetireOn','RecordTTL',plan->'RecordTTL','Scope',plan->'Scope','Claim',plan->'Claim')
  FROM zonectl.work ORDER BY id`)
 	if e != nil {
 		return nil, e

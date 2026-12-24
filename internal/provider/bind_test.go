@@ -131,7 +131,7 @@ func TestBINDSiteNeedsASeparateUpdateGrant(t *testing.T) {
 	if err := site.Manage(good); err != nil || !site.BIND.managed || site.BIND.update != nil || c.BIND.managed {
 		t.Fatal("a managed site must not hold the update key", err)
 	}
-	if err := site.Publish(context.Background(), ddi.Assignment{Address: "192.0.2.50", Name: "printer-07.lab.test."}, false); !errors.Is(err, ErrBINDGrant) {
+	if err := site.Publish(context.Background(), ddi.Assignment{Address: "192.0.2.50", Name: "printer-07.lab.test."}, false, ddi.PublishTTL); !errors.Is(err, ErrBINDGrant) {
 		t.Fatal("observer sent an update", err)
 	}
 	pdns := Config{Scope: scope, API: "127.0.0.1:8082", KeyFile: "/run/key", Socket: "/run/kea.sock", Authority: "198.51.100.20:53", Resolver: "198.51.100.10:53"}

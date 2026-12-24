@@ -38,7 +38,7 @@ func Progress(p Plan, s Snapshot, delegated Range, other []Assignment, now time.
 			continue
 		}
 		if r.Name == a.Name || r.Name == rev {
-			if len(r.Values) != 1 || len(r.Disabled) != 0 || r.TTL != PublishTTL {
+			if len(r.Values) != 1 || len(r.Disabled) != 0 || r.TTL != p.TTL() {
 				return 0, changed
 			}
 			switch {

@@ -204,6 +204,12 @@ func zones(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) err
 		for _, rr := range f.body {
 			fmt.Fprintln(&b, rr)
 		}
+		if soa, ok := f.soa.(*dns.SOA); ok && !slices.ContainsFunc(f.body, func(r dns.RR) bool {
+			ns, ok := r.(*dns.NS)
+			return ok && ns.Hdr.Name == zone && strings.EqualFold(ns.Ns, soa.Ns)
+		}) {
+			note("The SOA record of %s names %s as its primary, which is not one of its name servers. Correct it in the file if that is a placeholder.", zone, soa.Ns)
+		}
 		if signed[zone] {
 			note("%s was signed. Its keys and signatures are left out. Sign the zone again and replace the DS record at the parent.", zone)
 		}

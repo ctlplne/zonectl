@@ -95,6 +95,12 @@ func loadSite(path string, atSite bool) (*Server, error) {
 		}
 		files = append(files, s.Move.Secrets()...)
 	}
+	if s.Watch != nil {
+		if err := s.Watch.validate(); err != nil {
+			return nil, err
+		}
+		s.watched = newWatched()
+	}
 	for _, h := range s.Webhooks {
 		files = append(files, h.SecretFile)
 	}
@@ -150,6 +156,12 @@ func loadSite(path string, atSite bool) (*Server, error) {
 		return nil, err
 	}
 	hooks := map[string]bool{}
+	if s.Watch != nil {
+		if err := s.Watch.validate(); err != nil {
+			return nil, err
+		}
+		s.watched = newWatched()
+	}
 	for _, h := range s.Webhooks {
 		if err = h.validate(); err != nil {
 			return nil, err
@@ -474,6 +486,9 @@ func serve(paths []string) error {
 			continue // The worker runs schedules and domain checks.
 		}
 		go site.domainWatch(ctx, site.slots, domainTick)
+		if site.Watch != nil {
+			go site.watch(ctx, site.slots, watchTick)
+		}
 		if site.Execution.Exclusive {
 			go site.scheduler(ctx, site.slots, scheduleEvery)
 		}

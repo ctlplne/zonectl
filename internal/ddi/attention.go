@@ -12,6 +12,9 @@ const ExpiryNotice = 30 * 24 * time.Hour
 // DomainState marks a problem of a registered domain in the attention list.
 const DomainState = "domain"
 
+// AlertState marks a problem that the site watch found.
+const AlertState = "alert"
+
 // Attention is one device change or domain problem that someone should act on.
 type Attention struct {
 	ID, Name, Address, Owner, State string

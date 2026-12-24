@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 first=zonectl-ddi-service
 second=zonectl-ddi-downstream
 client=zonectl-ddi-device
-export LAB_RESOLVERS=192.0.2.10,192.0.2.11
+export LAB_RESOLVERS=192.0.2.10,192.0.2.11 LAB_DOMAIN=office.test
 test "$(docker exec "$first" readlink /proc/self/ns/net)" != "$(docker exec "$second" readlink /proc/self/ns/net)"
 # Who may transfer a zone. The key name alone, or a wrong secret, is not enough.
 docker exec -i "$second" sh -es <<'INNER'
@@ -40,10 +40,11 @@ test "$before" != "$after"
 docker exec "$second" sh -ec '
  test "$(dig +short @192.0.2.11 -p 5300 printer-07.lab.test A)" = 192.0.2.50
  test "$(dig +short @192.0.2.11 -p 5300 -x 192.0.2.50)" = printer-07.lab.test.'
-echo 'PASS one approved change raised both serials and reached both name servers'
+docker exec "$second" sh -ec 'test "$(dig +noall +answer @192.0.2.11 -p 5300 printer-07.lab.test A | tr -s " \t" " " | cut -d" " -f2)" = 45'
+echo 'PASS one approved change raised both serials and reached both name servers, with the lifetime of this site'
 ./lab/client printer
 ./lab/attest
-echo 'PASS a device with two DNS servers was verified'
+echo 'PASS a device with two DNS servers and another DHCP domain was verified'
 # The primary name server stops. Its resolver has to find the other one.
 docker exec "$first" sh -ec 'pid=$(cat /run/authority.pid); test "$(cat /proc/$pid/comm)" = pdns_server; kill -TERM "$pid"'
 restore(){
@@ -53,7 +54,7 @@ restore(){
   echo $! >/run/authority.pid; sleep 2'
 }
 trap restore EXIT
-sleep 32 # longer than every cached answer
+sleep 55 # longer than every cached answer
 docker exec "$client" sh -ec '
  if dig +time=1 +tries=1 +short @192.0.2.10 -p 5300 printer-07.lab.test A | grep -q "^192";then echo "the primary still answers";exit 1;fi
  for r in 192.0.2.10 192.0.2.11;do

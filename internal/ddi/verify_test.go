@@ -78,6 +78,32 @@ func TestVerificationEvidence(t *testing.T) {
 		}
 		s.Network.Options, c = options, report
 	}
+	// The DHCP domain or search list need not be the zone of the device.
+	for _, x := range []struct {
+		kea, client string
+		ok          bool
+	}{{"corp.test", "corp.test", true}, {"Corp.test.", "corp.test", true}, {"lab.test, corp.test", "lab.test corp.test", true}, {"corp.test", "lab.test", false}, {"", "corp.test", false}, {"", "", true}} {
+		options, report := s.Network.Options, c
+		s.Network.Options = map[string]string{"domain-name": x.kea, "domain-name-servers": "192.0.2.10"}
+		c.Domain = x.client
+		if err := verify(); (err == nil) != x.ok {
+			t.Error(x, err)
+		}
+		s.Network.Options, c = options, report
+	}
+	// Records keep the lifetime they were approved with.
+	records, approved, report := s.Records, p, c
+	p.RecordTTL = 3600
+	c.Revision = Fingerprint(p)
+	if verify() == nil {
+		t.Error("accepted another lifetime")
+	}
+	s.Records = []Record{records[0], records[1]}
+	s.Records[0].TTL, s.Records[1].TTL = 3600, 3600
+	if err := verify(); err != nil {
+		t.Error(err)
+	}
+	s.Records, p, c = records, approved, report
 	// A device on a real network renews every few hours. An older renewal is
 	// fine while Kea still shows this device on this address.
 	good, lease := c, s.Network.Leases[0]
@@ -113,7 +139,7 @@ func TestVerificationEvidence(t *testing.T) {
 		"this site's DNS server": func() { c.DNS = "192.0.2.9" },
 		"forward lookup":         func() { c.Forward = "192.0.2.77" },
 		"reverse lookup":         func() { c.Reverse = "other.lab.test." },
-		"another domain name":    func() { c.Domain = "corp.test" },
+		"Kea options differ":     func() { c.Domain = "corp.test" },
 		"no lease times":         func() { c.Lifetime = 0 },
 	} {
 		c = good

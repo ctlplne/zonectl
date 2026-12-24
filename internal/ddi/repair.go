@@ -48,6 +48,30 @@ func (s Snapshot) Repairs(now time.Time) []Repair {
 	return out
 }
 
+// Disagreements names every planned device that the live services treat
+// differently, in one sentence each.
+func (s Snapshot) Disagreements(now time.Time) (out []string) {
+	repairs := s.Repairs(now)
+	for _, r := range repairs {
+		if r.Keep != "plan" {
+			continue
+		}
+		var parts []string
+		for _, x := range r.Steps {
+			parts = append(parts, fmt.Sprintf("%s has %s for %s and the plan needs %s", x.Provider, x.Before, x.Target, x.After))
+		}
+		text := "The plan and the services disagree about " + r.Name + " at " + r.Address + "."
+		if len(parts) > 0 {
+			text += " " + strings.Join(parts, ". ") + "."
+		}
+		out = append(out, text)
+	}
+	if len(repairs) >= maxRepairs {
+		out = append(out, "More devices disagree with the plan than this list can hold.")
+	}
+	return
+}
+
 // usedBy lists the addresses that Kea ties to this device now.
 func (s Snapshot) usedBy(a Assignment, now time.Time) []string {
 	var out []string
@@ -113,7 +137,7 @@ func (s Snapshot) repair(a Assignment, address string, used []string) Repair {
 		}
 	}
 	for _, key := range sortedKeys(want) {
-		value, before, ttl := want[key], "absent", uint32(PublishTTL)
+		value, before, ttl := want[key], "absent", Plan{RecordTTL: s.RecordTTL}.TTL()
 		same := value == ""
 		for _, x := range s.Records {
 			if x.Name != key[0] || x.Type != key[1] {
