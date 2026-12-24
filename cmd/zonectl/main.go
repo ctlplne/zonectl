@@ -267,8 +267,11 @@ func run(args []string) error {
 		if err = s.Provider.Validate(); err != nil {
 			return err
 		}
-		if s.Provider.BIND != nil && s.Execution != (provider.Grant{}) {
-			return provider.ErrReadOnlyBIND
+		// Refuse a grant that cannot work before anyone relies on it.
+		if s.Execution != (provider.Grant{}) {
+			if err = s.Provider.Manage(s.Execution); err != nil {
+				return err
+			}
 		}
 		if len(s.Users) == 0 {
 			return errors.New("no operators configured")

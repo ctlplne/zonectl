@@ -1,0 +1,18 @@
+#!/bin/sh
+# Inside the service guest. Act as another zone owner on the current authority.
+# foreign add ZONE NAME TYPE TTL VALUE | foreign set ZONE NAME TYPE TTL VALUE...
+set -eu
+action=$1; zone=$2; name=$3; type=$4; ttl=$5; shift 5
+if [ ! -f /run/bind-owner.key ]; then
+ case "$action" in
+  add) exec pdnsutil --config-dir=/run/pdns add-record "$zone" "$name" "$type" "$ttl" "$1" ;;
+  set) exec pdnsutil --config-dir=/run/pdns replace-rrset "$zone" "$name" "$type" "$ttl" "$@" ;;
+ esac
+fi
+{
+ echo "server 192.0.2.10 5300"
+ echo "zone $zone."
+ if [ "$action" = set ]; then echo "update delete $name.$zone. $type"; fi
+ for value in "$@"; do echo "update add $name.$zone. $ttl $type $value"; done
+ echo send
+} | nsupdate -v -k /run/bind-owner.key

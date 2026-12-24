@@ -99,14 +99,43 @@ func TestBINDGroupPreservesUnknownAndShared(t *testing.T) {
 	}
 }
 
-func TestBINDSiteIsReadOnly(t *testing.T) {
+func TestBINDSiteNeedsASeparateUpdateGrant(t *testing.T) {
 	scope := ddi.Scope{Tenant: "lab", Site: "s1", Domain: "lab.test", View: "internal", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 1}
 	c := Config{Scope: scope, BIND: &BIND{Transfer: "198.51.100.20:53", KeyFile: "/run/zc/view.key"}, Socket: "/run/kea.sock", Authority: "198.51.100.20:53", Resolver: "198.51.100.10:53"}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Writer(Grant{Scope: scope, API: "127.0.0.1:8081", Socket: "/run/kea.sock", Lock: "/run/lock", Exclusive: true}); !errors.Is(err, ErrReadOnlyBIND) {
-		t.Fatal("BIND write grant accepted")
+	good := Grant{Scope: scope, API: "198.51.100.20:53", UpdateKeyFile: "/run/zc/update.key", Socket: "/run/writer.sock", Lock: "/run/lock", Exclusive: true}
+	for _, mutate := range []func(*Grant){
+		func(g *Grant) { g.UpdateKeyFile = "" },
+		func(g *Grant) { g.UpdateKeyFile = "/run/zc/view.key" }, // the transfer key
+		func(g *Grant) { g.API = "bind.lab.test:53" },
+		func(g *Grant) { g.API = "" },
+		func(g *Grant) { g.Exclusive = false },
+		func(g *Grant) { g.Scope.View = "guest" },
+	} {
+		g := good
+		mutate(&g)
+		d := c
+		if _, err := c.Writer(g); err == nil || d.Manage(g) == nil || d.BIND.managed {
+			t.Fatal("unsafe BIND grant accepted", g)
+		}
+	}
+	w, err := c.Writer(good)
+	if err != nil || w.BIND.update == nil || c.BIND.update != nil || c.BIND.managed {
+		t.Fatal("writer rights leaked into the observing site", err)
+	}
+	site := c
+	if err := site.Manage(good); err != nil || !site.BIND.managed || site.BIND.update != nil || c.BIND.managed {
+		t.Fatal("a managed site must not hold the update key", err)
+	}
+	if err := site.Publish(context.Background(), ddi.Assignment{Address: "192.0.2.50", Name: "printer-07.lab.test."}, false); !errors.Is(err, ErrBINDGrant) {
+		t.Fatal("observer sent an update", err)
+	}
+	pdns := Config{Scope: scope, API: "127.0.0.1:8082", KeyFile: "/run/key", Socket: "/run/kea.sock", Authority: "198.51.100.20:53", Resolver: "198.51.100.10:53"}
+	good.API = "127.0.0.1:8083"
+	if _, err := pdns.Writer(good); err == nil {
+		t.Fatal("PowerDNS writer accepted a BIND update key")
 	}
 	for _, mutate := range []func(*Config){
 		func(c *Config) { c.API = "127.0.0.1:8081" },
@@ -123,7 +152,7 @@ func TestBINDSiteIsReadOnly(t *testing.T) {
 			t.Fatal("accepted mixed or relative BIND profile")
 		}
 	}
-	if (ddi.Snapshot{DNS: ddi.BIND9}).Managed() || c.DNSSystem() != ddi.BIND9 {
+	if (ddi.Snapshot{DNS: ddi.BIND9}).Managed() || !(ddi.Snapshot{DNS: ddi.BIND9, ZoneUpdates: true}).Managed() || c.DNSSystem() != ddi.BIND9 {
 		t.Fatal("BIND snapshot can authorize a managed change")
 	}
 }
@@ -271,5 +300,82 @@ func TestBINDAuthorityLookupStaysSignedOverTCP(t *testing.T) {
 	unsigned.Store(true)
 	if a = c.Lookup(context.Background(), true, "printer-07.lab.test.", dns.TypeA); a.Source.Problem == "" || len(a.Values) != 0 {
 		t.Fatal("unsigned authority answer accepted", a)
+	}
+}
+
+// Real BIND behaviour is covered in lab/bind-managed. This checks our messages.
+func TestBINDUpdateMessages(t *testing.T) {
+	var got atomic.Pointer[dns.Msg]
+	var rcode atomic.Int32
+	var silent atomic.Bool
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &dns.Server{Listener: l, TsigSecret: map[string]string{"update.": testSecret}, MsgAcceptFunc: func(dns.Header) dns.MsgAcceptAction { return dns.MsgAccept }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if w.TsigStatus() != nil || q.IsTsig() == nil {
+			return
+		}
+		got.Store(q)
+		if silent.Load() {
+			w.Close()
+			return
+		}
+		m := new(dns.Msg).SetRcode(q, int(rcode.Load()))
+		m.SetTsig("update.", dns.HmacSHA256, 300, int64(q.IsTsig().TimeSigned))
+		w.WriteMsg(m)
+	})}
+	go srv.ActivateAndServe()
+	t.Cleanup(func() { srv.Shutdown() })
+	key := writeKey(t, "key \"update\" { algorithm hmac-sha256; secret \""+testSecret+"\"; };")
+	b := BIND{update: &bindUpdate{l.Addr().String(), key}}
+	ctx := context.Background()
+	if err := b.publish(ctx, "lab.test.", "printer-07.lab.test.", "A", "192.0.2.50", 20); err != nil {
+		t.Fatal(err)
+	}
+	m := got.Load()
+	if m.Opcode != dns.OpcodeUpdate || m.Question[0].Name != "lab.test." || len(m.Answer) != 1 || len(m.Ns) != 1 {
+		t.Fatal("unexpected publication", m)
+	}
+	if h := m.Answer[0].Header(); h.Class != dns.ClassNONE || h.Rrtype != dns.TypeANY || h.Name != "printer-07.lab.test." {
+		t.Fatal("publication does not require an unused name", m)
+	}
+	if a, ok := m.Ns[0].(*dns.A); !ok || a.A.String() != "192.0.2.50" || a.Hdr.Ttl != 20 || a.Hdr.Class != dns.ClassINET {
+		t.Fatal("unexpected added record", m)
+	}
+	r := ddi.Removal{Before: ddi.Record{Zone: "lab.test.", Name: "printer-07.lab.test.", Type: "A", TTL: 20, Values: []string{"192.0.2.50", "192.0.2.89"}}, Remove: "192.0.2.50", After: []string{"192.0.2.89"}}
+	if err := b.withdraw(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	m = got.Load()
+	if len(m.Answer) != 2 || len(m.Ns) != 1 || m.Ns[0].Header().Class != dns.ClassNONE || m.Ns[0].(*dns.A).A.String() != "192.0.2.50" {
+		t.Fatal("withdrawal must name the whole set and remove one value", m)
+	}
+	for _, x := range m.Answer {
+		if x.Header().Class != dns.ClassINET || x.Header().Ttl != 0 || x.Header().Rrtype != dns.TypeA {
+			t.Fatal("withdrawal prerequisite is not value dependent", m)
+		}
+	}
+	for code, want := range map[int]error{dns.RcodeYXDomain: ErrPrerequisite, dns.RcodeNXRrset: ErrPrerequisite} {
+		rcode.Store(int32(code))
+		if err := b.withdraw(ctx, r); !errors.Is(err, want) {
+			t.Fatal(code, err)
+		}
+	}
+	rcode.Store(dns.RcodeRefused)
+	if err := b.withdraw(ctx, r); err == nil || err.Error() != "BIND 9 update refused (REFUSED)" {
+		t.Fatal(err)
+	}
+	rcode.Store(0)
+	silent.Store(true)
+	if err := b.withdraw(ctx, r); err == nil || errors.Is(err, ErrPrerequisite) {
+		t.Fatal("a lost response must stay uncertain", err)
+	}
+	if err := (BIND{}).withdraw(ctx, r); !errors.Is(err, ErrBINDGrant) {
+		t.Fatal("sent without a grant", err)
+	}
+	r.Before.Type = "TXT"
+	if err := b.withdraw(ctx, r); err == nil {
+		t.Fatal("removed an unsupported type")
 	}
 }

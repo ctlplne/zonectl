@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 ./lab/run verify
 docker exec -e CASE="${1:-normal}" -i zonectl-ddi-service sh -es <<'INNER'
 export ZONECTL_TOKEN_FILE=/run/zc/netops
-pdnsutil --config-dir=/run/pdns add-record lab.test printer-07 A 20 192.0.2.89
+sh /lab/foreign add lab.test printer-07 A 20 192.0.2.89
 jq '.Reason="Printer replaced"' /run/approve >/run/retire-request
 ZONECTL_TOKEN_FILE=/run/zc/developer zonectl retire /run/retire-request >/run/retirement || { cat /run/retirement;exit 1; }
 jq -e '.State=="retire-proposed" and .Plan.Retirement.Forward.After==["192.0.2.89"]' /run/retirement
@@ -12,12 +12,12 @@ jq '{ID:.Plan.ID,Revision}' /run/retirement >/run/removal
 if zonectl withdraw /run/removal >/dev/null 2>&1;then exit 1;fi
 ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl review /run/removal >/run/review
 jq -e '.State=="retire-approved"' /run/review
-pdnsutil --config-dir=/run/pdns add-record lab.test printer-07 A 20 192.0.2.90
+sh /lab/foreign add lab.test printer-07 A 20 192.0.2.90
 if zonectl withdraw /run/removal >/dev/null 2>&1;then exit 1;fi
 test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A | sort | xargs)" = "192.0.2.50 192.0.2.89 192.0.2.90"
 echo 'PASS intervening edit stopped stale withdrawal, all three values intact'
 # The simulated external owner restores exactly the reviewed fixture.
-pdnsutil --config-dir=/run/pdns replace-rrset lab.test printer-07 A 20 192.0.2.50 192.0.2.89
+sh /lab/foreign set lab.test printer-07 A 20 192.0.2.50 192.0.2.89
 if [ "$CASE" = interrupt ];then
  touch /run/interrupt-after-A
  if zonectl withdraw /run/removal;then exit 1;fi

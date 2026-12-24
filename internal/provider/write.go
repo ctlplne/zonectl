@@ -15,17 +15,27 @@ type Grant struct {
 	Scope             ddi.Scope
 	API, Socket, Lock string
 	Exclusive         bool
+	// UpdateKeyFile is the TSIG key for BIND 9 updates. API is then the update address.
+	UpdateKeyFile string `json:",omitempty"`
 }
 
 func (c Config) Writer(g Grant) (Config, error) {
-	if c.BIND != nil {
-		return Config{}, ErrReadOnlyBIND
-	}
 	if c.PeerSocket != "" {
 		return Config{}, errors.New("redundant DHCP is read-only")
 	}
 	if !g.Exclusive || c.Scope != g.Scope || !strings.HasPrefix(g.Lock, "/") {
 		return Config{}, errors.New("exclusive execution grant required for this scope")
+	}
+	if c.BIND != nil {
+		b, err := c.BIND.writer(g)
+		if err != nil {
+			return Config{}, err
+		}
+		c.BIND, c.Socket = b, g.Socket
+		return c, c.Validate()
+	}
+	if g.UpdateKeyFile != "" {
+		return Config{}, errors.New("an update key applies only to a BIND 9 site")
 	}
 	c.API, c.Socket = g.API, g.Socket
 	return c, c.Validate()
@@ -84,6 +94,9 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool) err
 	if !dns.IsSubDomain(zone, name) {
 		return errors.New("outside authorized zone")
 	}
+	if c.BIND != nil {
+		return c.BIND.publish(ctx, zone, name, typ, content, ddi.PublishTTL)
+	}
 	r, e := c.ReadZone(ctx, zone)
 	if e != nil {
 		return e
@@ -114,6 +127,9 @@ func (c Config) Withdraw(ctx context.Context, m ddi.Removal) error {
 	}
 	if complete {
 		return nil
+	}
+	if c.BIND != nil {
+		return c.BIND.withdraw(ctx, m)
 	}
 	rr := map[string]any{"name": m.Before.Name, "type": m.Before.Type, "changetype": "DELETE"}
 	if len(m.After) > 0 {

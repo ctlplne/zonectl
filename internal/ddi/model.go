@@ -76,6 +76,7 @@ const (
 
 type Snapshot struct {
 	DNS         string       `json:",omitempty"`
+	ZoneUpdates bool         `json:",omitempty"`
 	IPAM        *IPAM        `json:",omitempty"`
 	Peer        *KeaPeer     `json:",omitempty"`
 	Replication *Replication `json:",omitempty"`

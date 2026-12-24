@@ -1,8 +1,9 @@
 package provider
 
-// Read-only BIND 9 support. Zones are read with an authenticated full zone
-// transfer (RFC 5936) signed with a TSIG key (RFC 8945). A key that selects one
-// BIND view reads only that view. zonectl never writes to a BIND server.
+// BIND 9 support. Zones are read with an authenticated full zone transfer
+// (RFC 5936) signed with a TSIG key (RFC 8945). A key that selects one BIND view
+// reads only that view. Writes need a separate update key in an execution grant
+// and use dynamic updates (RFC 2136) whose prerequisites BIND checks atomically.
 
 import (
 	"context"
@@ -24,10 +25,16 @@ import (
 // BIND names the transfer endpoint for one view and a tsig-keygen key file.
 type BIND struct {
 	Transfer, KeyFile string
+	// managed is set only after the server validates an execution grant.
+	managed bool
+	update  *bindUpdate
 }
 
-// ErrReadOnlyBIND is returned for any write grant on a BIND 9 site.
-var ErrReadOnlyBIND = errors.New("BIND 9 zones are read-only. Grant writes only on a PowerDNS site")
+// bindUpdate stays on the writer. The observing configuration never holds it.
+type bindUpdate struct{ endpoint, keyFile string }
+
+// ErrBINDGrant is returned when a write grant does not fit a BIND 9 site.
+var ErrBINDGrant = errors.New("a BIND 9 grant needs an exclusive scope, a literal update address and an absolute update key file separate from the transfer key")
 
 const maxTransferRecords = 200000
 
@@ -35,17 +42,23 @@ var keyFile = regexp.MustCompile(`^\s*key\s+"([A-Za-z0-9._-]{1,63})"\s*\{\s*algo
 
 type tsigKey struct{ name, algorithm, secret string }
 
+func literalEndpoint(s string) bool {
+	a, err := netip.ParseAddrPort(s)
+	return err == nil && a.Port() != 0 && a.Addr().Zone() == "" && !a.Addr().IsUnspecified() && !a.Addr().IsMulticast()
+}
+
 func (b BIND) validate() error {
-	a, err := netip.ParseAddrPort(b.Transfer)
-	if err != nil || a.Port() == 0 || a.Addr().Zone() != "" || a.Addr().IsUnspecified() || a.Addr().IsMulticast() || !strings.HasPrefix(b.KeyFile, "/") {
+	if !literalEndpoint(b.Transfer) || !strings.HasPrefix(b.KeyFile, "/") {
 		return errors.New("BIND 9 needs a literal transfer address with a port and an absolute TSIG key file")
 	}
 	return nil
 }
 
 // readKey accepts exactly one key in the format written by tsig-keygen.
-func (b BIND) readKey() (tsigKey, error) {
-	raw, err := os.ReadFile(b.KeyFile)
+func (b BIND) readKey() (tsigKey, error) { return readTSIG(b.KeyFile) }
+
+func readTSIG(path string) (tsigKey, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil || len(raw) > 4096 {
 		return tsigKey{}, errors.New("missing TSIG key")
 	}
@@ -158,7 +171,109 @@ func group(zone string, rrs []dns.RR) ([]ddi.Record, uint32, error) {
 	}
 	out := make([]ddi.Record, 0, len(order))
 	for _, k := range order {
+		// A set has no order. Sort it so equal sets always compare equal.
+		slices.Sort(sets[k].Values)
 		out = append(out, *sets[k])
 	}
 	return out, head.Serial, nil
+}
+
+// ErrPrerequisite means BIND refused the update because the name or record set
+// was not what the approved plan expects. BIND changed nothing.
+var ErrPrerequisite = errors.New("BIND 9 state differs from the approved prerequisites")
+
+// writer returns a copy that can send updates. The grant is checked again here.
+func (b BIND) writer(g Grant) (*BIND, error) {
+	if !literalEndpoint(g.API) || !strings.HasPrefix(g.UpdateKeyFile, "/") || g.UpdateKeyFile == b.KeyFile {
+		return nil, ErrBINDGrant
+	}
+	b.managed = true
+	b.update = &bindUpdate{g.API, g.UpdateKeyFile}
+	return &b, nil
+}
+
+// Manage marks an observing site as managed after its grant validates.
+func (c *Config) Manage(g Grant) error {
+	if _, err := c.Writer(g); err != nil {
+		return err
+	}
+	if c.BIND != nil {
+		b := *c.BIND
+		b.managed = true
+		c.BIND = &b
+	}
+	return nil
+}
+
+// send dispatches one update message. BIND applies all of it or none of it.
+func (b BIND) send(ctx context.Context, m *dns.Msg) error {
+	if b.update == nil {
+		return ErrBINDGrant
+	}
+	key, err := readTSIG(b.update.keyFile)
+	if err != nil {
+		return err
+	}
+	m.SetTsig(key.name, key.algorithm, 300, time.Now().Unix())
+	client := dns.Client{Net: "tcp", Timeout: 5 * time.Second, TsigSecret: map[string]string{key.name: key.secret}}
+	r, _, err := client.ExchangeContext(ctx, m, b.update.endpoint)
+	if err != nil {
+		if errors.Is(err, dns.ErrAuth) {
+			return errors.New("BIND 9 rejected the update key")
+		}
+		return errors.New("no usable BIND 9 update response")
+	}
+	if r.IsTsig() == nil || !r.Response || r.Opcode != dns.OpcodeUpdate {
+		return errors.New("no usable BIND 9 update response")
+	}
+	switch r.Rcode {
+	case dns.RcodeSuccess:
+		return nil
+	case dns.RcodeYXDomain, dns.RcodeYXRrset, dns.RcodeNXRrset, dns.RcodeNameError:
+		return ErrPrerequisite
+	}
+	return fmt.Errorf("BIND 9 update refused (%s)", dns.RcodeToString[r.Rcode])
+}
+
+func record(name string, ttl uint32, typ, value string) (dns.RR, error) {
+	r, err := dns.NewRR(fmt.Sprintf("%s %d IN %s %s", name, ttl, typ, value))
+	if err != nil || r == nil {
+		return nil, errors.New("invalid record in the approved plan")
+	}
+	return r, nil
+}
+
+// publish adds one record only if no record of any type uses the name.
+func (b BIND) publish(ctx context.Context, zone, name, typ, value string, ttl uint32) error {
+	r, err := record(name, ttl, typ, value)
+	if err != nil {
+		return err
+	}
+	m := new(dns.Msg).SetUpdate(zone)
+	m.NameNotUsed([]dns.RR{r})
+	m.Insert([]dns.RR{r})
+	return b.send(ctx, m)
+}
+
+// withdraw removes one value only if the whole set is still the approved one.
+func (b BIND) withdraw(ctx context.Context, r ddi.Removal) error {
+	if r.Before.Type != "A" && r.Before.Type != "PTR" {
+		return errors.New("unexpected record type")
+	}
+	var set []dns.RR
+	for _, v := range r.Before.Values {
+		x, err := record(r.Before.Name, r.Before.TTL, r.Before.Type, v)
+		if err != nil {
+			return err
+		}
+		set = append(set, x)
+	}
+	gone, err := record(r.Before.Name, r.Before.TTL, r.Before.Type, r.Remove)
+	if err != nil {
+		return err
+	}
+	m := new(dns.Msg).SetUpdate(r.Before.Zone)
+	m.Used(set)
+	m.Remove([]dns.RR{gone})
+	return b.send(ctx, m)
 }

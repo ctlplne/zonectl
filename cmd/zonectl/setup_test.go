@@ -77,7 +77,7 @@ func TestExampleProfilesInitialize(t *testing.T) {
 	}
 }
 
-func TestBINDSiteRefusesWriteGrantAtStartup(t *testing.T) {
+func TestServerRefusesAnUnusableGrantAtStartup(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "site")
 	if err := setup([]string{"init", filepath.Join("..", "..", "examples", "site-bind9.json"), dir}); err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ func TestBINDSiteRefusesWriteGrantAtStartup(t *testing.T) {
 	if err = os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = run([]string{"serve", path}); !errors.Is(err, provider.ErrReadOnlyBIND) {
+	if err = run([]string{"serve", path}); !errors.Is(err, provider.ErrBINDGrant) {
 		t.Fatal("server accepted a write grant for BIND zones", err)
 	}
 }

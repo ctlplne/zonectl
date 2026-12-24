@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,7 +71,7 @@ func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now ti
 }
 
 // ErrReadOnlyZones rejects requests on a site whose zones zonectl only observes.
-var ErrReadOnlyZones = errors.New("this site's BIND 9 zones are read-only. Request the device on a managed PowerDNS site")
+var ErrReadOnlyZones = errors.New("this site's BIND 9 zones are read-only. An operator must grant updates before a device request")
 
 func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string) (Plan, error) {
 	var plan Plan
@@ -141,6 +142,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		if r.Type == "SOA" && r.Name == r.Zone && len(r.Values) == 1 {
 			soa[r.Zone] = true
 		}
+		if s.DNS == BIND9 && r.Type == "DNSKEY" {
+			return plan, errors.New("signed BIND 9 zones are read-only")
+		}
 		if r.Name == name || strings.HasPrefix(r.Name, "*.") || (r.Type == "NS" && r.Name != r.Zone) {
 			return plan, collision
 		}
@@ -169,13 +173,37 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		}
 		claim := Assignment{Address: addr, Name: name, Device: mac, Owner: req.Owner}
 		return Plan{Secondary: s.replicaTarget(), ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
-			Prerequisites: Fingerprint([]any{s.Scope, delegated, s.Plan, s.Records, s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests}),
+			Prerequisites: Fingerprint([]any{s.Scope, delegated, s.Plan, s.stableRecords(), s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests}),
 			Steps: []Step{
 				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},
 				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, "."), "Remove only the matching reservation. Keep any live lease on hold."},
-				{"PowerDNS", name + " A", "absent", fmt.Sprintf("%s TTL %d", addr, PublishTTL), "Remove only this A value after readback."},
-				{"PowerDNS", rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, PublishTTL), "Remove only this PTR value after readback."},
+				{s.ZoneSource(), name + " A", "absent", fmt.Sprintf("%s TTL %d", addr, PublishTTL), "Remove only this A value after readback."},
+				{s.ZoneSource(), rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, PublishTTL), "Remove only this PTR value after readback."},
 			}}, nil
 	}
 	return plan, errors.New("no eligible address in the reservation range")
+}
+
+// stableRecords drops the SOA serial for BIND 9. Its dynamic updates raise the
+// serial, so an approved change would otherwise invalidate itself. Every other
+// zone difference still changes the prerequisites.
+func (s Snapshot) stableRecords() []Record {
+	if s.DNS != BIND9 {
+		return s.Records
+	}
+	out := slices.Clone(s.Records)
+	for i, r := range out {
+		if r.Type != "SOA" {
+			continue
+		}
+		values := slices.Clone(r.Values)
+		for n, v := range values {
+			if f := strings.Fields(v); len(f) == 7 {
+				f[2] = "serial"
+				values[n] = strings.Join(f, " ")
+			}
+		}
+		out[i].Values = values
+	}
+	return out
 }

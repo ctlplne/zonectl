@@ -444,6 +444,7 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 	s := ddi.Snapshot{Scope: c.Scope, Plan: plan}
 	if c.BIND != nil {
 		s.DNS = ddi.BIND9
+		s.ZoneUpdates = c.BIND.managed
 	}
 	read := func(system string, f func() error) {
 		src := c.source(system)

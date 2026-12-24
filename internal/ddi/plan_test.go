@@ -111,3 +111,35 @@ func TestBINDSnapshotIsCompleteButNotManaged(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedBINDPlanIgnoresOnlyItsOwnSerial(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	req := Request{"printer-07.lab.test", "02:00:00:00:00:07", "facilities", "print", "2027-01-01"}
+	soa := func(serial string) string { return "ns.lab.test. host.lab.test. " + serial + " 3600 600 86400 30" }
+	s := Snapshot{DNS: BIND9, ZoneUpdates: true, Scope: scope, Plan: []Assignment{{Address: "192.0.2.45", Device: "other"}}, Network: DHCP{Prefix: scope.Prefix, Pools: []string{"192.0.2.100 - 192.0.2.149"}, Leases: []Lease{}},
+		Records: []Record{{Type: "SOA", Name: scope.Zone, Zone: scope.Zone, Values: []string{soa("7")}}, {Type: "SOA", Name: scope.Reverse, Zone: scope.Reverse, Values: []string{soa("7")}}}}
+	for _, src := range []string{"BIND 9 " + scope.Zone, "BIND 9 " + scope.Reverse, "Kea subnet", "Kea leases"} {
+		s.Sources = append(s.Sources, Source{src, "lab/internal", now, now.Add(time.Minute), ""})
+	}
+	r := Range{"192.0.2.50", "192.0.2.59"}
+	plan, err := Propose(s, r, nil, req, "dev", "request-1", now)
+	if err != nil || plan.Steps[2].Provider != BIND9 || plan.Steps[3].Provider != BIND9 {
+		t.Fatal("managed BIND request refused or mislabelled", plan.Steps, err)
+	}
+	s.Records[0].Values = []string{soa("8")}
+	if err := plan.Revalidate(s, r, nil, now); err != nil {
+		t.Fatal("a serial change alone invalidated the plan")
+	}
+	if s.Records[0].Values[0] != soa("8") {
+		t.Fatal("the observation was altered")
+	}
+	s.Records[0].Values = []string{"ns.lab.test. host.lab.test. 8 3600 600 86400 31"}
+	if plan.Revalidate(s, r, nil, now) == nil {
+		t.Fatal("ignored a zone policy change")
+	}
+	s.Records[0].Values = []string{soa("8")}
+	s.Records = append(s.Records, Record{Type: "DNSKEY", Name: scope.Zone, Zone: scope.Zone, Values: []string{"key"}})
+	if _, err := Propose(s, r, nil, req, "dev", "request-2", now); err == nil {
+		t.Fatal("accepted a signed zone")
+	}
+}

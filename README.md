@@ -97,15 +97,61 @@ Export works without NetBox. It contains the last saved read, the NetBox record 
 
 Run `./lab/netbox` after a fresh `./lab/run managed`. It starts NetBox 4.4.5 with its own PostgreSQL and Valkey on loopback inside the service guest and completes one device change with a real DHCP client. The three images must already be present locally. Run `./lab/run clean` afterward.
 
-## Read zones from an existing BIND 9 server
+## Connect an existing BIND 9 server
 
-A BIND 9 site reads the forward and reverse zones of one view, compares them with the Kea subnet and the address plan, and never writes to BIND. Use [the BIND example profile](examples/site-bind9.json) with `zonectl init`. Replace `API` and `KeyFile` with a `BIND` object. Set `Transfer` to the server's literal address and port. Set `KeyFile` to an owner-only key written by `tsig-keygen`. The key selects the view. Only `hmac-sha256`, `hmac-sha384` and `hmac-sha512` are accepted. Point `Authority` at the same server and `Resolver` at the resolver your clients use.
+A BIND 9 site reads the forward and reverse zones of one view and compares them with the Kea subnet and the address plan. It starts read-only. You can later grant zonectl updates to the same two zones.
 
-On the BIND server, allow transfers of both zones to that key only. Put the key first in the view's `match-clients`. zonectl reads each zone with a full transfer (AXFR). Every message must carry a valid signature, and the zone must begin and end with the same SOA serial. It signs its authority lookups with the same key, so both come from one view. Resolver lookups are unsigned, like a normal client's. A missing key, refused transfer, forged signature or unreachable server marks the source unavailable. It never treats the view as empty.
+### Read the zones
 
-Search, capacity planning and export work on a BIND site. Device requests are refused before any address is claimed, and a write grant is rejected at startup. Export records that named.conf, other views, ACLs, keys, DNSSEC settings and zone options are not included. Records of other types, including unknown types in RFC 3597 form, appear as findings and are preserved at the provider.
+Use [the BIND example profile](examples/site-bind9.json) with `zonectl init`. It has a `BIND` object in place of `API` and `KeyFile`.
 
-Run `./lab/bind` after a fresh `./lab/run`. It starts the pinned ISC BIND 9.20 image with no capabilities except those needed to drop privileges. It shares the service guest's network namespace and listens only on the overlay address. The test checks both views, a forged key, a BIND outage, recovery, the refused request and unchanged zone serials. It then restores the PowerDNS site and removes the BIND guest.
+- `Transfer` is the server's literal address and port.
+- `KeyFile` is a private key file written by `tsig-keygen`. The key selects the view. Use `hmac-sha256`, `hmac-sha384` or `hmac-sha512`.
+- `Authority` is the same server. `Resolver` is the resolver your clients use.
+
+On the BIND server, list the key in the view's `match-clients` and allow it to transfer both zones. zonectl reads each zone with a full transfer (AXFR). Every message needs a valid signature, and the zone must begin and end with the same SOA serial. Authority lookups use the same key, so they come from the same view. Resolver lookups are unsigned, like those of a normal client. If the key is missing or rejected, or the server is unreachable, the source is unavailable. zonectl never treats that as an empty zone.
+
+Search, capacity planning and export work on a read-only site. Device requests are refused before an address is claimed. Records of other types stay at the provider and appear as findings. Export lists what it leaves out, including named.conf, other views, ACLs, keys and zone options.
+
+### Grant updates
+
+zonectl changes BIND with signed dynamic updates ([RFC 2136](https://www.rfc-editor.org/rfc/rfc2136)). Create a second key for this and limit it to the two record types that zonectl manages.
+
+```
+zone "lab.test" {
+  update-policy { grant zonectl-update zonesub A; };
+};
+zone "2.0.192.in-addr.arpa" {
+  update-policy { grant zonectl-update zonesub PTR; };
+};
+```
+
+BIND rewrites the zone file of a dynamic zone. If you edit that file by hand, use `rndc freeze` and `rndc thaw`. The zone directory must be writable by BIND. The update key must also select the same view.
+
+In the server configuration, set the `Execution` grant as you would for PowerDNS, with two differences. `API` is the literal address and port that receives updates. `UpdateKeyFile` is the second key. The server refuses to start if the grant is incomplete, covers another scope or reuses the transfer key.
+
+Each update carries its own conditions, and BIND applies all of it or none of it. To publish, the name must have no records at all. To withdraw, the whole record set must still match the approved one. Then only the approved value is removed. If another writer changes the name first, BIND refuses the update and keeps their record. If a reply is lost, zonectl reads the zone again before it continues.
+
+A change in any other record of the two zones also stops a change that is in progress. A higher SOA serial alone does not. Zones that contain DNSKEY records are read-only for now.
+
+### Rehearse it
+
+Run `./lab/bind` after a fresh `./lab/run` for the read-only checks. They cover two views, a forged key, an outage and recovery.
+
+For the full lifecycle, start from a clean site and make BIND its only authority.
+
+```sh
+./lab/run managed
+./lab/bind-managed start
+./lab/execute interrupt
+./lab/client printer
+./lab/attest
+./lab/bind-managed restart
+./lab/retire interrupt
+./lab/reuse
+```
+
+On another clean site, `./lab/bind-managed race` adds a rival record between zonectl's read and its update. `./lab/browser journey` also works after `./lab/bind-managed start`. Finish each run with `./lab/run clean`. The labs use the pinned ISC BIND 9.20 image, which must already be present. BIND shares the service guest's network namespace and listens only on the overlay address.
 
 ## Plan address space
 

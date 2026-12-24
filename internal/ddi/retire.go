@@ -107,8 +107,8 @@ func (s Snapshot) Complete(now time.Time) bool {
 }
 
 // Managed reports whether zonectl can write this snapshot's zones.
-// BIND 9 zones are observed only, so no change can be planned or verified.
-func (s Snapshot) Managed() bool { return s.DNS == "" }
+// BIND 9 zones are observed only until the site has a validated update grant.
+func (s Snapshot) Managed() bool { return s.DNS == "" || s.ZoneUpdates }
 
 func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
 	a := p.Claim
@@ -136,7 +136,7 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 	p.Reason = reason
 	p.Steps = nil
 	for _, m := range []Removal{f, r} {
-		p.Steps = append(p.Steps, Step{"PowerDNS", m.Before.Name + " " + m.Before.Type, strings.Join(m.Before.Values, ", "), fmt.Sprintf("%v TTL %d", m.After, m.Before.TTL), "Re-read the set before requesting restoration."})
+		p.Steps = append(p.Steps, Step{s.ZoneSource(), m.Before.Name + " " + m.Before.Type, strings.Join(m.Before.Values, ", "), fmt.Sprintf("%v TTL %d", m.After, m.Before.TTL), "Re-read the set before requesting restoration."})
 	}
 	p.Steps = append(p.Steps, Step{"Kea", a.Device, a.Address, "absent", "Keep the live lease on hold."}, Step{"IPAM", a.Address, a.Owner, fmt.Sprintf("hold %ds after lease and cache expiry", seconds), "Recheck ownership and observers before reuse."})
 	return p, nil

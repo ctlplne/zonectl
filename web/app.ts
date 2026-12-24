@@ -8,7 +8,7 @@ type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
 type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean}
 type KeaNetwork={DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[]}
-type InventoryReport = {Snapshot:{Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[]}
+type InventoryReport = {Snapshot:{DNS?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -239,7 +239,8 @@ async function changes(){
  el('save-csv').hidden=user.NetBox
  el('export').hidden=user.Role!=='operator'
  const network=current?.Snapshot.Network
- const readOnly=network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Relays?.length||network?.Classes?.length
+ const snapshot=current?.Snapshot
+ const readOnly=(snapshot?.DNS&&!snapshot.ZoneUpdates)||network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Relays?.length||network?.Classes?.length
  const actionRole=readOnly?undefined:user.Role
  el('observer').hidden=actionRole!=='observer'
  el('request-panel').hidden=actionRole!=='requester'

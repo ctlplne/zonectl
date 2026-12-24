@@ -1,0 +1,145 @@
+#!/bin/sh
+# Make BIND 9 the only authority of a fresh ./lab/run managed site.
+# bind-managed start | restart | race. Finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+bind=zonectl-ddi-bind
+image=internetsystemsconsortium/bind9@sha256:978201d91548ec63c3b1c1befd5e6a3c9fa127f79f9058fd82d8e3493fe90ce1
+named(){ docker exec -d "$bind" named -u bind -g -c /etc/bind/named.conf; }
+halt(){
+ docker exec "$bind" pkill -x named
+ for i in $(seq 1 20); do if ! docker exec "$bind" pgrep -x named >/dev/null; then return; fi; sleep 1; done
+ exit 1
+}
+answering(){
+ docker exec "$server" sh -c 'for i in $(seq 1 30); do if dig +short +tries=1 +time=1 -p 5300 @192.0.2.10 lab.test SOA | grep -q hostmaster; then exit; fi; sleep 1; done; exit 1'
+}
+case "${1:-}" in
+start)
+ if docker inspect --type container "$bind" >/dev/null 2>&1; then echo "$bind exists. Run ./lab/run clean." >&2; exit 1; fi
+ docker exec "$server" sh -ec '
+  jq -e ".Execution.Exclusive==true and .Provider.BIND==null" /run/zc/config >/dev/null
+  pid=$(cat /run/authority.pid); test "$(cat /proc/$pid/comm)" = pdns_server; kill "$pid"
+  for i in $(seq 1 20); do if ! ss -Hltn "sport = :5300" | grep -q .; then exit; fi; sleep 1; done; exit 1'
+ docker run -d --rm --pull never --platform linux/amd64 --name "$bind" --label org.zonectl.lab=isolated-v1 \
+  --network "container:$server" --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
+  --entrypoint sleep "$image" 7200 >/dev/null
+ docker exec "$bind" sh -ec '
+umask 027
+cd /etc/bind
+for k in internal-view internal-update zone-owner guest-view; do tsig-keygen -a hmac-sha256 $k >$k.key; done
+cat >named.conf <<END
+include "/etc/bind/internal-view.key";
+include "/etc/bind/internal-update.key";
+include "/etc/bind/zone-owner.key";
+include "/etc/bind/guest-view.key";
+options {
+ directory "/var/cache/bind";
+ listen-on port 5300 { 192.0.2.10; };
+ listen-on-v6 { none; };
+ recursion no;
+ allow-transfer { none; };
+ notify no;
+ dnssec-validation no;
+};
+controls { };
+view "guest" {
+ match-clients { key guest-view; };
+ zone "lab.test" { type primary; file "guest.zone"; allow-transfer { key guest-view; }; };
+};
+view "internal" {
+ match-clients { !key guest-view; any; };
+ allow-transfer { key internal-view; };
+ zone "lab.test" { type primary; file "forward.zone"; update-policy { grant internal-update zonesub A; grant zone-owner zonesub ANY; }; };
+ zone "2.0.192.in-addr.arpa" { type primary; file "reverse.zone"; update-policy { grant internal-update zonesub PTR; grant zone-owner zonesub ANY; }; };
+};
+END
+chgrp -R bind /etc/bind'
+ # The zone directory belongs to the unprivileged BIND user, as its journals must.
+ docker exec -u bind "$bind" sh -ec '
+cd /var/cache/bind
+soa(){ printf "\$TTL 60\n@ IN SOA ns.lab.test. hostmaster.lab.test. 100 3600 600 86400 20\n@ IN NS ns.lab.test.\n"; }
+{ soa; printf "ns 30 IN A 192.0.2.10\nplotter 20 IN A 192.0.2.46\nowner 20 IN TXT \"preserve\"\n"; } >forward.zone
+{ soa; printf "45 20 IN PTR unexpected.lab.test.\n"; } >reverse.zone
+{ soa; printf "ns IN A 192.0.2.10\nplotter IN A 192.0.2.48\n"; } >guest.zone
+named-checkconf -z /etc/bind/named.conf >/dev/null'
+ for k in internal-view internal-update; do
+  docker exec "$bind" cat "/etc/bind/$k.key" | docker exec -i "$server" sh -c 'umask 077; cat >"/run/zc/$1.key"; chown zonectl_runtime "/run/zc/$1.key"' sh "$k"
+ done
+ docker exec "$bind" cat /etc/bind/zone-owner.key | docker exec -i "$server" sh -c 'umask 077; cat >/run/bind-owner.key'
+ named
+ answering
+ docker cp lab/. "$server:/lab/"
+ docker exec -d "$server" sh -c 'python3 /lab/bind-proxy.py >/run/bind-proxy.log 2>&1'
+ docker exec "$server" sh -ec '
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+start(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 15); do if zonectl ready >/dev/null 2>&1; then return; fi; sleep 1; done; return 1; }
+configure(){ jq "$1" /run/zc/config >/run/zc/config.next; chown zonectl_runtime /run/zc/config.next; mv /run/zc/config.next /run/zc/config; }
+configure ".Provider |= (.BIND={Transfer:\"192.0.2.10:5300\",KeyFile:\"/run/zc/internal-view.key\"} | .API=\"\" | .KeyFile=\"\") | .Execution.API=\"127.0.0.1:8091\" | .Execution.UpdateKeyFile=\"/run/zc/internal-view.key\""
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api; sleep 2
+if zonectl ready >/dev/null 2>&1; then echo "started with the transfer key as the update key"; exit 1; fi
+grep -q "separate from the transfer key" /run/api.log
+configure ".Execution.UpdateKeyFile=\"/run/zc/internal-update.key\""
+start
+zonectl refresh /lab/plan.csv >/run/bind-ready
+jq -e ".Snapshot.DNS==\"BIND 9\" and .Snapshot.ZoneUpdates==true and all(.Snapshot.Sources[]; .Problem==\"\")" /run/bind-ready >/dev/null
+if ss -Hltn "sport = :8081" | grep -q .; then echo "PowerDNS is still running"; exit 1; fi
+: >/run/read-trace
+echo "PASS BIND 9 is the only authority. The server refused to reuse the transfer key for updates"'
+ ;;
+restart)
+ before=$(docker exec "$server" sh -c 'dig +noall +answer @192.0.2.10 -p 5300 lab.test AXFR -k /run/zc/internal-view.key | grep -v SOA | sort | sha256sum')
+ halt
+ docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl refresh /lab/plan.csv | jq -e '[.Snapshot.Sources[0,1].Problem]==["BIND 9 unavailable","BIND 9 unavailable"]' >/dev/null
+INNER
+ named
+ answering
+ after=$(docker exec "$server" sh -c 'dig +noall +answer @192.0.2.10 -p 5300 lab.test AXFR -k /run/zc/internal-view.key | grep -v SOA | sort | sha256sum')
+ test "$before" = "$after"
+ docker exec "$server" sh -c 'ZONECTL_TOKEN_FILE=/run/zc/netops zonectl refresh /lab/plan.csv | jq -e "any(.Snapshot.Records[]; .Name==\"printer-07.lab.test.\")" >/dev/null'
+ echo 'PASS published records survived a BIND restart through its journal'
+ ;;
+race)
+ docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/proposed
+jq -e '[.Plan.Steps[].Provider]==["IPAM","Kea","BIND 9","BIND 9"]' /run/proposed >/dev/null
+jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/dev/null
+echo ready >/run/race-phase
+INNER
+ test "$(docker exec "$server" cat /run/race-phase)" = ready
+ halt
+ docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+if zonectl apply /run/approve >/dev/null 2>&1; then exit 1; fi
+zonectl changes | jq -e '.[0].State=="approved"' >/dev/null
+test ! -s /run/read-trace || ! grep -q 'config-set\|accepted' /run/read-trace
+echo 'PASS BIND outage before the first write dispatched nothing'
+INNER
+ named
+ answering
+ docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+touch /run/race-A
+if zonectl apply /run/approve >/run/raced 2>&1; then echo 'overwrote a rival record'; exit 1; fi
+test ! -e /run/race-A
+grep -qx 'refused A 6' /run/read-trace
+if grep -q 'accepted' /run/read-trace; then exit 1; fi
+if zonectl apply /run/approve >/run/raced 2>&1; then exit 1; fi
+grep -q 'reconcile before continuing' /run/raced
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.77
+zonectl evidence printer-07-001 | jq -e 'any(.[]; .Kind=="uncertain" and .Body.Action=="A") and any(.[]; .Kind=="conflict")' >/dev/null
+echo 'PASS a record added between our read and update stopped the change. BIND answered YXDOMAIN and kept the rival value'
+echo raced >/run/race-phase
+INNER
+ test "$(docker exec "$server" cat /run/race-phase)" = raced
+ ;;
+*) echo 'use start, restart or race' >&2; exit 1 ;;
+esac
+./lab/run verify
