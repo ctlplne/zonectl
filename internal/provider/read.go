@@ -413,11 +413,11 @@ func (c Config) Lookup(ctx context.Context, authoritative bool, name string, typ
 		client.TsigSecret = map[string]string{key.name: key.secret}
 	}
 	sign()
-	r, _, err := client.ExchangeContext(ctx, m, addr)
+	r, err := exchange(ctx, client, m, addr)
 	if err == nil && r.Truncated {
 		client.Net = "tcp"
 		sign()
-		r, _, err = client.ExchangeContext(ctx, m, addr)
+		r, err = exchange(ctx, client, m, addr)
 	}
 	if err == nil && signed && r.IsTsig() == nil {
 		a.Source.Problem = "Unsigned authority response"

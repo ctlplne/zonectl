@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"regexp"
@@ -82,7 +81,7 @@ func (b BIND) transfer(ctx context.Context, zone string) ([]ddi.Record, uint32, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", b.Transfer)
+	raw, err := dialDNS(ctx, "tcp", b.Transfer)
 	if err != nil {
 		return nil, 0, errors.New("BIND 9 unavailable")
 	}
@@ -221,7 +220,7 @@ func (b BIND) send(ctx context.Context, m *dns.Msg) error {
 	}
 	m.SetTsig(key.name, key.algorithm, 300, time.Now().Unix())
 	client := dns.Client{Net: "tcp", Timeout: 5 * time.Second, TsigSecret: map[string]string{key.name: key.secret}}
-	r, _, err := client.ExchangeContext(ctx, m, b.update.endpoint)
+	r, err := exchange(ctx, client, m, b.update.endpoint)
 	if err != nil {
 		if errors.Is(err, dns.ErrAuth) {
 			return errors.New("BIND 9 rejected the update key")

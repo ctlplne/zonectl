@@ -4,7 +4,7 @@ console:
 	npm --prefix web run build
 test: console
 	go test ./...
-check: test
+check: test no-host-dns
 	go vet ./...
 	go test -race ./...
 	go build -trimpath -o build/zonectl ./cmd/zonectl
@@ -42,3 +42,14 @@ image: bundle
 .PHONY: chart
 chart:
 	python3 -B packaging/helm/package.py
+
+# DNS and DHCP test servers belong in the lab or in memory, never on this host.
+.PHONY: no-host-dns
+no-host-dns:
+	@! grep -rnE 'ListenPacket|dns\.ListenAndServe|dns\.Server\{[^}]*(Addr|PacketConn)|net\.Listen\("(tcp|udp)' --include='*.go' cmd internal lab terraform
+
+# Needs initdb, pg_ctl and psql on this host. PostgreSQL uses a private Unix
+# socket. No DNS or DHCP service starts.
+.PHONY: db-test
+db-test: console no-host-dns
+	go test -race -tags db -run 'Cancel|DeviceCheckAnd|FreezeAnd|WebhookSurvives|ValidationValues|MetricsFrom' ./cmd/zonectl

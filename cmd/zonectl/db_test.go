@@ -1,0 +1,533 @@
+//go:build db
+
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/miekg/dns"
+	"zonectl/internal/ddi"
+	"zonectl/internal/provider"
+	"zonectl/internal/standin"
+	"zonectl/internal/store"
+)
+
+// Run with make db-test. PostgreSQL is real and listens only on a Unix socket in
+// a private directory. Kea and Route 53 are imitations. DNS stays in memory.
+// This checks zonectl's own SQL, state and API. It says nothing about real
+// providers or clients, which only the lab covers.
+
+func postgres(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "zpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	data := filepath.Join(dir, "d")
+	run := func(name string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			log, _ := os.ReadFile(filepath.Join(dir, "log"))
+			t.Fatal(name, err, string(out), string(log))
+		}
+	}
+	run("initdb", "-D", data, "-A", "trust", "-U", "postgres", "--no-sync", "-E", "UTF8", "--locale=C")
+	run("pg_ctl", "-D", data, "-w", "-l", filepath.Join(dir, "log"), "-o", "-c listen_addresses='' -c fsync=off -k "+dir, "start")
+	t.Cleanup(func() {
+		exec.Command("pg_ctl", "-D", data, "-w", "-m", "immediate", "stop").Run()
+	})
+	cmd := exec.Command("psql", "-qX", "-v", "ON_ERROR_STOP=1", "-h", dir, "-U", "postgres", "-d", "postgres")
+	cmd.Stdin = strings.NewReader(store.Schema + "\nALTER ROLE zonectl_runtime LOGIN;\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	pool, err := pgxpool.New(context.Background(), "host="+dir+" user=zonectl_runtime dbname=postgres sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+type bench struct {
+	*Server
+	t       *testing.T
+	zones   *standin.Memory
+	cloud   *standin.Server
+	mu      sync.Mutex
+	kea     map[string]any
+	leases  []any
+	keaSets int
+	tokens  map[string]string
+	dnsDown atomic.Bool
+}
+
+func (b *bench) serveKea(path string) {
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadBytes('\n')
+			var in struct {
+				Command   string
+				Arguments map[string]any
+			}
+			json.Unmarshal(line, &in)
+			b.mu.Lock()
+			out := map[string]any{"result": 0}
+			switch in.Command {
+			case "config-get":
+				out["arguments"] = b.kea
+			case "lease4-get-all":
+				out["arguments"] = map[string]any{"leases": b.leases}
+			case "config-set":
+				b.kea = in.Arguments
+				b.keaSets++
+			}
+			json.NewEncoder(c).Encode(out)
+			b.mu.Unlock()
+			c.Close()
+		}
+	}()
+}
+
+type conns struct {
+	c    chan net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func (l *conns) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.c:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+func (l *conns) Close() error   { l.once.Do(func() { close(l.done) }); return nil }
+func (l *conns) Addr() net.Addr { return &net.TCPAddr{} }
+
+// serveDNS answers from the same records for the authority and the resolver.
+func (b *bench) serveDNS() {
+	l := &conns{c: make(chan net.Conn), done: make(chan struct{})}
+	restore := provider.SetDNSDialer(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if b.dnsDown.Load() {
+			return nil, errors.New("refused")
+		}
+		here, there := net.Pipe()
+		select {
+		case l.c <- there:
+			return here, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	srv := &dns.Server{Listener: l, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg).SetReply(q)
+		m.Authoritative, m.RecursionAvailable = true, true
+		x := q.Question[0]
+		zone := "lab.test."
+		if strings.HasSuffix(x.Name, "in-addr.arpa.") {
+			zone = "2.0.192.in-addr.arpa."
+		}
+		sets, _ := b.zones.List(zone)
+		found := false
+		for _, s := range sets {
+			if s.Name != strings.ToLower(x.Name) {
+				continue
+			}
+			found = true
+			if s.Type == dns.TypeToString[x.Qtype] {
+				for _, v := range s.Values {
+					if rr, err := dns.NewRR(s.Name + " 20 IN " + s.Type + " " + v); err == nil {
+						m.Answer = append(m.Answer, rr)
+					}
+				}
+			}
+		}
+		if len(m.Answer) == 0 {
+			if !found {
+				m.Rcode = dns.RcodeNameError
+			}
+			soa, _ := dns.NewRR(zone + " 20 IN SOA ns.lab.test. host.lab.test. 1 2 3 4 5")
+			m.Ns = []dns.RR{soa}
+		}
+		w.WriteMsg(m)
+	})}
+	go srv.ActivateAndServe()
+	b.t.Cleanup(func() { restore(); srv.Shutdown() })
+}
+
+func newBench(t *testing.T) *bench {
+	t.Helper()
+	dir := t.TempDir()
+	short, err := os.MkdirTemp("", "zk") // Unix socket paths have a short limit.
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(short) })
+	b := &bench{t: t, tokens: map[string]string{}}
+	soa := "ns1.example. host.example. 1 7200 900 1209600 86400"
+	b.zones = &standin.Memory{Zones: map[string][]standin.Set{
+		"lab.test.":             {{Name: "lab.test.", Type: "SOA", TTL: 900, Values: []string{soa}}, {Name: "plotter.lab.test.", Type: "A", TTL: 20, Values: []string{"192.0.2.46"}}},
+		"2.0.192.in-addr.arpa.": {{Name: "2.0.192.in-addr.arpa.", Type: "SOA", TTL: 900, Values: []string{soa}}},
+	}}
+	json.Unmarshal([]byte(`{"Dhcp4":{"dhcp-ddns":{"enable-updates":false},"subnet4":[{"id":7,"subnet":"192.0.2.0/24","valid-lifetime":28800,"pools":[{"pool":"192.0.2.100-192.0.2.149"}],
+	 "option-data":[{"name":"domain-name-servers","data":"192.0.2.10"},{"name":"domain-name","data":"lab.test"}],"reservations":[]}]}}`), &b.kea)
+	b.leases = []any{}
+	b.serveKea(short + "/k")
+	b.serveDNS()
+	b.cloud = &standin.Server{Provider: "route53", Store: b.zones, Zones: map[string]string{"ZFORWARD": "lab.test.", "ZREVERSE": "2.0.192.in-addr.arpa."},
+		Accounts: []standin.Account{{ID: "AKIASYNTHETICREAD", Secret: "synthetic-secret-read"}, {ID: "AKIASYNTHETICWRIT", Secret: "synthetic-secret-write", Write: true}}}
+	web := httptest.NewServer(b.cloud)
+	t.Cleanup(web.Close)
+	file := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	scope := ddi.Scope{Tenant: "demo", Site: "bench", Domain: "office", View: "internal", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 7}
+	b.Server = &Server{HoldSeconds: 5, Delegated: ddi.Range{First: "192.0.2.50", Last: "192.0.2.59"},
+		Provider: provider.Config{Scope: scope, Socket: short + "/k", Authority: "192.0.2.10:5300", Resolver: "192.0.2.10:53",
+			Cloud: &provider.Cloud{Provider: "route53", Forward: "ZFORWARD", Reverse: "ZREVERSE", Endpoint: web.URL, CredentialFile: file("read", `{"AccessKeyID":"AKIASYNTHETICREAD","SecretAccessKey":"synthetic-secret-read"}`)}},
+		Execution: provider.Grant{Scope: scope, Socket: short + "/k", Lock: filepath.Join(dir, "lock"), Exclusive: true, UpdateKeyFile: file("write", `{"AccessKeyID":"AKIASYNTHETICWRIT","SecretAccessKey":"synthetic-secret-write"}`)}}
+	if err := b.Provider.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Provider.Manage(b.Execution); err != nil {
+		t.Fatal(err)
+	}
+	for id, role := range map[string]string{"netops": "operator", "developer": "requester", "reviewer": "approver", "client": "observer", "trstctl": validatorRole} {
+		b.tokens[id] = "synthetic-token-for-" + id + strings.Repeat("0", 24)
+		b.Users = append(b.Users, User{id, role, digest(b.tokens[id])})
+	}
+	b.DB = store.DB{Scope: scope, Pool: postgres(t)}
+	b.do("netops", "refresh", "address,name,device,owner\n192.0.2.45,plotter.lab.test,02:00:00:00:00:45,Facilities\n", 200, nil)
+	return b
+}
+
+func (b *bench) do(who, path string, body any, want int, out any) string {
+	b.t.Helper()
+	method, raw := "GET", ""
+	switch v := body.(type) {
+	case nil:
+	case string:
+		method, raw = "POST", v
+	default:
+		x, _ := json.Marshal(v)
+		method, raw = "POST", string(x)
+	}
+	r := httptest.NewRequest(method, "http://"+endpoint+"/v1/"+path, strings.NewReader(raw))
+	r.Header.Set("Authorization", "Bearer "+b.tokens[who])
+	w := httptest.NewRecorder()
+	b.ServeHTTP(w, r)
+	if w.Code != want {
+		b.t.Fatalf("%s %s: %d, want %d: %s", who, path, w.Code, want, w.Body.String())
+	}
+	if out != nil {
+		if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
+			b.t.Fatal(err)
+		}
+	}
+	return w.Body.String()
+}
+
+type obj = map[string]any
+
+func (b *bench) approved(id, n string) store.Work {
+	b.t.Helper()
+	var w store.Work
+	b.do("developer", "request", obj{"ID": id, "Request": obj{"Name": "printer-" + n + ".lab.test", "Device": "02:00:00:00:00:" + n, "Owner": "Facilities", "Reason": "test", "RetireOn": "2099-01-01"}}, 200, &w)
+	b.do("reviewer", "approve", obj{"ID": id, "Revision": w.Revision}, 200, &w)
+	return w
+}
+func (b *bench) state(id string) string {
+	b.t.Helper()
+	var list []store.Work
+	b.do("netops", "changes", nil, 200, &list)
+	for _, w := range list {
+		if w.Plan.ID == id {
+			return w.State
+		}
+	}
+	return ""
+}
+func (b *bench) values(name string) string {
+	sets, _ := b.zones.List("lab.test.")
+	for _, s := range sets {
+		if s.Name == name {
+			return strings.Join(s.Values, " ")
+		}
+	}
+	return ""
+}
+func stamp(d time.Duration) string { return time.Now().UTC().Add(d).Format(time.RFC3339) }
+
+func TestCancelFreesTheClaim(t *testing.T) {
+	b := newBench(t)
+	w := b.approved("printer-07-001", "07")
+	b.do("netops", "schedule", obj{"ID": w.Plan.ID, "Revision": w.Revision, "Start": stamp(time.Hour), "Until": stamp(2 * time.Hour)}, 200, nil)
+	b.do("netops", "cancel", obj{"ID": w.Plan.ID, "Revision": w.Revision, "Reason": "x"}, 403, nil)
+	b.do("developer", "cancel", obj{"ID": w.Plan.ID, "Revision": strings.Repeat("0", 64), "Reason": "x"}, 409, nil)
+	b.do("developer", "cancel", obj{"ID": w.Plan.ID, "Revision": w.Revision, "Reason": "Wrong building"}, 200, &w)
+	b.do("developer", "cancel", obj{"ID": w.Plan.ID, "Revision": w.Revision, "Reason": "again"}, 200, nil)
+	if w.State != "cancelled" || !strings.Contains(b.do("netops", "evidence?id="+w.Plan.ID, nil, 200, nil), "Wrong building") {
+		t.Fatal(w.State)
+	}
+	var win windowReport
+	if b.do("netops", "windows", nil, 200, &win); win.Schedules[0].State != "cancelled" {
+		t.Fatal("schedule survived its request", win.Schedules)
+	}
+	b.do("netops", "apply", obj{"ID": w.Plan.ID, "Revision": w.Revision}, 409, nil)
+	again := b.approved("printer-07-002", "07")
+	if again.Plan.Claim.Address != w.Plan.Claim.Address || b.keaSets != 0 || b.cloud.Writes != 0 {
+		t.Fatal("address not free, or a provider was written", again.Plan.Claim, b.keaSets, b.cloud.Writes)
+	}
+	b.do("netops", "apply", obj{"ID": again.Plan.ID, "Revision": again.Revision}, 200, &again)
+	b.do("reviewer", "cancel", obj{"ID": again.Plan.ID, "Revision": again.Revision, "Reason": "late"}, 409, nil)
+	if b.state(again.Plan.ID) != "awaiting-observation" {
+		t.Fatal(b.state(again.Plan.ID))
+	}
+}
+
+func TestDeviceCheckAndVerification(t *testing.T) {
+	b := newBench(t)
+	w := b.approved("printer-07-001", "07")
+	b.do("netops", "apply", obj{"ID": w.Plan.ID, "Revision": w.Revision}, 200, &w)
+	var c ddi.DeviceCheck
+	if b.do("developer", "device?id="+w.Plan.ID, nil, 200, &c); !c.Complete || !c.Expected || len(c.Drift) != 0 {
+		t.Fatal(c)
+	}
+	b.do("developer", "device?id=missing-01", nil, 404, nil)
+	// An eight hour lease that was renewed an hour ago.
+	now := time.Now().Unix()
+	b.mu.Lock()
+	b.leases = []any{obj{"ip-address": "192.0.2.50", "hw-address": "02:00:00:00:00:07", "cltt": now - 3600, "valid-lft": 28800, "state": 0, "subnet-id": 7}}
+	b.mu.Unlock()
+	report := obj{"ID": w.Plan.ID, "Revision": w.Revision, "Device": "02:00:00:00:00:07", "Address": "192.0.2.50", "DNS": "192.0.2.10", "Domain": "lab.test", "Forward": "192.0.2.50", "Reverse": "printer-07.lab.test.", "Location": "bench/internal", "Bound": now - 18000, "Renewed": now - 3600, "Queried": now - 300, "Lifetime": 28800}
+	if got := b.do("client", "observe", report, 409, nil); !strings.Contains(got, "300 seconds old") {
+		t.Fatal(got)
+	}
+	report["Queried"] = now
+	b.do("client", "observe", report, 200, nil)
+	b.zones.Apply("lab.test.", []standin.Set{{Name: "printer-07.lab.test.", Type: "A"}}, []standin.Set{{Name: "printer-07.lab.test.", Type: "A", TTL: 20, Values: []string{"192.0.2.77"}}})
+	if b.do("developer", "device?id="+w.Plan.ID, nil, 200, &c); !strings.Contains(strings.Join(c.Drift, ";"), "A is 192.0.2.77") {
+		t.Fatal(c.Drift)
+	}
+	b.dnsDown.Store(true)
+	if b.do("developer", "device?id="+w.Plan.ID, nil, 200, &c); c.Complete || len(c.Drift) != 0 {
+		t.Fatal("judged without DNS", c)
+	}
+}
+
+func TestFreezeAndSchedule(t *testing.T) {
+	b := newBench(t)
+	ctx := context.Background()
+	w := b.approved("printer-07-001", "07")
+	b.do("developer", "freeze", obj{"ID": "freeze-01", "From": stamp(0), "Until": stamp(time.Hour), "Reason": "Holiday"}, 403, nil)
+	b.do("netops", "freeze", obj{"ID": "freeze-01", "From": stamp(0), "Until": stamp(time.Hour), "Reason": "Holiday"}, 200, nil)
+	if got := b.do("netops", "apply", obj{"ID": w.Plan.ID, "Revision": w.Revision}, 409, nil); !strings.Contains(got, "frozen until") || b.state(w.Plan.ID) != "approved" {
+		t.Fatal(got)
+	}
+	b.do("netops", "schedule", obj{"ID": w.Plan.ID, "Revision": w.Revision, "Start": stamp(0), "Until": stamp(time.Hour)}, 200, nil)
+	run := func(at time.Time) {
+		t.Helper()
+		if err := b.runDue(ctx, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(time.Now().Add(time.Second))
+	b.do("netops", "unfreeze", obj{"ID": "freeze-01", "Reason": "me"}, 403, nil)
+	b.do("reviewer", "unfreeze", obj{"ID": "freeze-01", "Reason": "Outage repair"}, 200, nil)
+	b.cloud.Set(func(s *standin.Server) {
+		s.Before = func(typ string) error {
+			if typ == "PTR" {
+				return errors.New("down")
+			}
+			return nil
+		}
+	})
+	run(time.Now().Add(time.Second))
+	var win windowReport
+	if b.do("netops", "windows", nil, 200, &win); win.Schedules[0].Attempts != 1 || win.Schedules[0].State != "running" || b.state(w.Plan.ID) != "publishing-PTR" {
+		t.Fatal(win.Schedules, b.state(w.Plan.ID))
+	}
+	b.do("netops", "freeze", obj{"ID": "freeze-02", "From": stamp(0), "Until": stamp(time.Hour), "Reason": "Again"}, 200, nil)
+	b.cloud.Set(func(s *standin.Server) { s.Before = nil })
+	run(time.Now().Add(30 * time.Second))
+	if b.state(w.Plan.ID) != "awaiting-observation" || b.keaSets != 1 || b.cloud.Writes != 2 {
+		t.Fatal("not finished exactly once", b.state(w.Plan.ID), b.keaSets, b.cloud.Writes)
+	}
+	b.do("reviewer", "unfreeze", obj{"ID": "freeze-02", "Reason": "done"}, 200, nil)
+	late := b.approved("printer-08-001", "08")
+	b.do("netops", "schedule", obj{"ID": late.Plan.ID, "Revision": late.Revision, "Start": stamp(time.Minute), "Until": stamp(2 * time.Minute)}, 200, nil)
+	run(time.Now().Add(3 * time.Minute))
+	run(time.Now().Add(4 * time.Minute))
+	b.do("netops", "windows", nil, 200, &win)
+	if s := win.Schedules[len(win.Schedules)-1]; s.State != "missed" || s.Attempts != 0 || b.state(late.Plan.ID) != "approved" {
+		t.Fatal(s, b.state(late.Plan.ID))
+	}
+	b.do("netops", "schedule", obj{"ID": late.Plan.ID, "Revision": late.Revision, "Start": stamp(0), "Until": stamp(time.Hour)}, 200, nil)
+	for i := range b.Users {
+		if b.Users[i].ID == "netops" {
+			b.Users[i].Role = "observer"
+		}
+	}
+	run(time.Now().Add(time.Second))
+	if b.state(late.Plan.ID) != "approved" {
+		t.Fatal("ran with authority that was taken away")
+	}
+}
+
+func TestWebhookSurvivesOutages(t *testing.T) {
+	b := newBench(t)
+	var mu sync.Mutex
+	var got []notice
+	var down atomic.Bool
+	secret := strings.Repeat("s", 32)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var at int64
+		for _, f := range strings.Split(r.Header.Get("Zonectl-Signature"), ",") {
+			if v, ok := strings.CutPrefix(f, "t="); ok {
+				json.Unmarshal([]byte(v), &at)
+			}
+		}
+		if signNotice([]byte(secret), raw, at) != r.Header.Get("Zonectl-Signature") {
+			t.Error("bad signature")
+		}
+		if strings.Contains(string(raw), "printer-07.lab") || strings.Contains(string(raw), "192.0.2") || strings.Contains(string(raw), "Facilities") {
+			t.Error("inventory value in a notice", string(raw))
+		}
+		var n notice
+		json.Unmarshal(raw, &n)
+		mu.Lock()
+		defer mu.Unlock()
+		if down.Load() && len(got) >= 1 {
+			w.WriteHeader(503)
+			return
+		}
+		got = append(got, n)
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	file := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(file, []byte(secret), 0600)
+	h := Webhook{Name: "tickets-01", URL: srv.URL, SecretFile: file}
+	send := func(want int, fails bool) {
+		t.Helper()
+		n, err := b.notify(context.Background(), h, http.DefaultClient)
+		if n != want || (err != nil) != fails {
+			t.Fatal(n, err)
+		}
+	}
+	send(0, false) // records the starting point
+	send(0, false)
+	w := b.approved("printer-07-001", "07")
+	down.Store(true)
+	send(1, true)
+	send(0, true)
+	down.Store(false)
+	b.do("netops", "apply", obj{"ID": w.Plan.ID, "Revision": w.Revision}, 200, nil)
+	send(2, false)
+	send(0, false)
+	var kinds []string
+	for i, n := range got {
+		kinds = append(kinds, n.Kind)
+		if n.ID != w.Plan.ID || n.Site != "bench" || i > 0 && n.Seq <= got[i-1].Seq {
+			t.Fatal("wrong or unordered notice", got)
+		}
+	}
+	if strings.Join(kinds, " ") != "proposed approved awaiting-observation" {
+		t.Fatal(kinds)
+	}
+}
+
+func TestValidationValues(t *testing.T) {
+	b := newBench(t)
+	b.Challenges = []ddi.ChallengeGrant{{User: "trstctl", Names: []string{"web.lab.test."}, Until: time.Now().Add(time.Hour)}}
+	name := "_acme-challenge.web.lab.test."
+	b.zones.Apply("lab.test.", nil, []standin.Set{{Name: name, Type: "TXT", TTL: 60, Values: []string{`"foreign"`}}})
+	order := func(id, letter string) obj {
+		return obj{"ID": id, "Host": "web.lab.test", "Value": strings.Repeat(letter, 43)}
+	}
+	var c ddi.Challenge
+	b.do("trstctl", "challenge", order("order-0001", "a"), 200, &c)
+	b.do("trstctl", "challenge", order("order-0001", "a"), 200, nil)
+	b.do("trstctl", "challenge", order("order-0002", "b"), 200, nil)
+	b.do("trstctl", "challenge", order("order-0003", "a"), 409, nil) // same value, other ID
+	b.do("trstctl", "challenge", order("order-0001", "c"), 409, nil) // same ID, other value
+	b.do("trstctl", "challenge", obj{"ID": "order-0009", "Host": "db.lab.test", "Value": strings.Repeat("d", 43)}, 403, nil)
+	b.do("trstctl", "inventory", nil, 403, nil)
+	if c.State != "published" || len(strings.Fields(b.values(name))) != 3 {
+		t.Fatal(c, b.values(name))
+	}
+	b.cloud.Set(func(s *standin.Server) { s.After = func(string) bool { return true } }) // the reply is lost
+	b.do("trstctl", "unchallenge", obj{"ID": "order-0001"}, 409, nil)
+	b.cloud.Set(func(s *standin.Server) { s.After = nil })
+	b.do("netops", "freeze", obj{"ID": "freeze-01", "From": stamp(0), "Until": stamp(time.Hour), "Reason": "Holiday"}, 200, nil)
+	b.do("trstctl", "unchallenge", obj{"ID": "order-0001"}, 200, &c)
+	b.do("trstctl", "challenge", order("order-0004", "e"), 409, nil)
+	if c.State != "removed" || b.values(name) != `"`+strings.Repeat("b", 43)+`" "foreign"` {
+		t.Fatal(c, b.values(name))
+	}
+	b.do("trstctl", "unchallenge", obj{"ID": "order-0099"}, 404, nil)
+	b.do("netops", "unchallenge", obj{"ID": "order-0002"}, 200, nil)
+	b.Challenges[0].Until = time.Now().Add(-time.Second)
+	b.do("trstctl", "challenge", order("order-0005", "f"), 403, nil)
+	var list []ddi.Challenge
+	if b.do("trstctl", "challenges", nil, 200, &list); len(list) != 2 || b.values(name) != `"foreign"` {
+		t.Fatal(list, b.values(name))
+	}
+}
+
+func TestMetricsFromTheDatabase(t *testing.T) {
+	b := newBench(t)
+	b.approved("printer-07-001", "07")
+	e, err := newEstate([]*Server{b.Server})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "http://"+endpoint+"/v1/metrics", nil)
+	r.Header.Set("Authorization", "Bearer "+b.tokens["netops"])
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, r)
+	site := `{tenant="demo",site="bench",view="internal"`
+	for _, want := range []string{"zonectl_devices" + site + "} 1\n", "zonectl_pool_addresses" + site + "} 50\n", "zonectl_changes" + site + `,state="approved"} 1`, "zonectl_waiting" + site + `,role="operator"} 1`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Fatal(want, w.Body.String())
+		}
+	}
+	if strings.Contains(w.Body.String(), "printer") || strings.Contains(w.Body.String(), "192.0.2") {
+		t.Fatal("inventory value in metrics")
+	}
+}

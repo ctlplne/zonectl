@@ -6,7 +6,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -157,13 +159,61 @@ func TestBINDSiteNeedsASeparateUpdateGrant(t *testing.T) {
 	}
 }
 
+// memory hands connections to a DNS server without any socket.
+type memory struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func (m *memory) Accept() (net.Conn, error) {
+	select {
+	case c := <-m.conns:
+		return c, nil
+	case <-m.done:
+		return nil, net.ErrClosed
+	}
+}
+func (m *memory) Close() error   { m.once.Do(func() { close(m.done) }); return nil }
+func (m *memory) Addr() net.Addr { return &net.TCPAddr{} }
+
+const testServer = "192.0.2.10:5300"
+
+// inMemory routes every DNS connection of the adapter to this server. dialled
+// lists the networks the adapter asked for.
+func inMemory(t *testing.T, srv *dns.Server) (dialled func() []string) {
+	t.Helper()
+	l := &memory{conns: make(chan net.Conn), done: make(chan struct{})}
+	srv.Listener = l
+	var mu sync.Mutex
+	var networks []string
+	old := dialDNS
+	dialDNS = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != testServer {
+			return nil, errors.New("refused")
+		}
+		mu.Lock()
+		networks = append(networks, network)
+		mu.Unlock()
+		here, there := net.Pipe()
+		select {
+		case l.conns <- there:
+			return here, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	started := make(chan struct{})
+	srv.NotifyStartedFunc = func() { close(started) }
+	go srv.ActivateAndServe()
+	<-started
+	t.Cleanup(func() { dialDNS = old; srv.Shutdown() })
+	return func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(networks) }
+}
+
 // serve answers one AXFR with the supplied secret and returns the address.
 func serve(t *testing.T, secret string, records []dns.RR) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := dns.NewServeMux()
 	mux.HandleFunc("lab.test.", func(w dns.ResponseWriter, q *dns.Msg) {
 		m := new(dns.Msg).SetReply(q)
@@ -181,10 +231,8 @@ func serve(t *testing.T, secret string, records []dns.RR) string {
 		}()
 		tr.Out(w, q, ch)
 	})
-	srv := &dns.Server{Listener: l, Handler: mux, TsigSecret: map[string]string{"internal-view.": secret}}
-	go srv.ActivateAndServe()
-	t.Cleanup(func() { srv.Shutdown() })
-	return l.Addr().String()
+	inMemory(t, &dns.Server{Handler: mux, TsigSecret: map[string]string{"internal-view.": secret}})
+	return testServer
 }
 
 func TestBINDTransferRequiresValidSignature(t *testing.T) {
@@ -208,31 +256,21 @@ func TestBINDTransferRequiresValidSignature(t *testing.T) {
 
 func TestBINDTransferRejectsUnsignedZone(t *testing.T) {
 	soa := rr(t, "lab.test. 300 IN SOA ns1.lab.test. hostmaster.lab.test. 9 3600 600 86400 60")
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := dns.NewServeMux()
 	mux.HandleFunc("lab.test.", func(w dns.ResponseWriter, q *dns.Msg) {
 		m := new(dns.Msg).SetReply(q)
 		m.Answer = []dns.RR{soa, rr(t, "printer-07.lab.test. 60 IN A 192.0.2.99"), soa}
 		w.WriteMsg(m)
 	})
-	srv := &dns.Server{Listener: l, Handler: mux}
-	go srv.ActivateAndServe()
-	t.Cleanup(func() { srv.Shutdown() })
+	inMemory(t, &dns.Server{Handler: mux})
 	key := writeKey(t, "key \"internal-view\" { algorithm hmac-sha256; secret \""+testSecret+"\"; };")
-	if _, _, err := (BIND{Transfer: l.Addr().String(), KeyFile: key}).transfer(context.Background(), "lab.test."); err == nil || err.Error() != "zone transfer signature rejected" {
+	if _, _, err := (BIND{Transfer: testServer, KeyFile: key}).transfer(context.Background(), "lab.test."); err == nil || err.Error() != "zone transfer signature rejected" {
 		t.Fatal("unsigned zone accepted", err)
 	}
 }
 
 // BIND 9.20 answers a bad key with NOTAUTH and a TSIG error record without a MAC.
 func TestBINDTransferReportsRejectedKey(t *testing.T) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := dns.NewServeMux()
 	mux.HandleFunc("lab.test.", func(w dns.ResponseWriter, q *dns.Msg) {
 		m := new(dns.Msg).SetRcode(q, dns.RcodeNotAuth)
@@ -242,32 +280,16 @@ func TestBINDTransferReportsRejectedKey(t *testing.T) {
 			w.Write(raw)
 		}
 	})
-	srv := &dns.Server{Listener: l, Handler: mux}
-	go srv.ActivateAndServe()
-	t.Cleanup(func() { srv.Shutdown() })
+	inMemory(t, &dns.Server{Handler: mux})
 	key := writeKey(t, "key \"internal-view\" { algorithm hmac-sha256; secret \""+testSecret+"\"; };")
-	if _, _, err := (BIND{Transfer: l.Addr().String(), KeyFile: key}).transfer(context.Background(), "lab.test."); err == nil || err.Error() != "zone transfer signature rejected" {
+	if _, _, err := (BIND{Transfer: testServer, KeyFile: key}).transfer(context.Background(), "lab.test."); err == nil || err.Error() != "zone transfer signature rejected" {
 		t.Fatal("rejected key reported as something else", err)
 	}
 }
 
 func TestBINDAuthorityLookupStaysSignedOverTCP(t *testing.T) {
-	var l net.Listener
-	var pc net.PacketConn
-	for try := 0; pc == nil; try++ {
-		var err error
-		if l, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
-			t.Fatal(err)
-		}
-		if pc, err = net.ListenPacket("udp", l.Addr().String()); err != nil {
-			pc = nil
-			l.Close()
-			if try > 20 {
-				t.Fatal("no matching TCP and UDP port")
-			}
-		}
-	}
 	var unsigned atomic.Bool
+	var queries atomic.Int32
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		m := new(dns.Msg).SetReply(q)
 		m.Authoritative = true
@@ -276,7 +298,7 @@ func TestBINDAuthorityLookupStaysSignedOverTCP(t *testing.T) {
 			w.WriteMsg(m)
 			return
 		}
-		if w.RemoteAddr().Network() == "udp" {
+		if queries.Add(1) == 1 { // the first query goes out over UDP
 			m.Truncated = true
 		} else {
 			m.Answer = []dns.RR{rr(t, "printer-07.lab.test. 60 IN A 192.0.2.50")}
@@ -286,16 +308,15 @@ func TestBINDAuthorityLookupStaysSignedOverTCP(t *testing.T) {
 		}
 		w.WriteMsg(m)
 	})
-	secrets := map[string]string{"internal-view.": testSecret}
-	for _, srv := range []*dns.Server{{Listener: l, Handler: handler, TsigSecret: secrets}, {PacketConn: pc, Handler: handler, TsigSecret: secrets}} {
-		go srv.ActivateAndServe()
-		t.Cleanup(func() { srv.Shutdown() })
-	}
+	dialled := inMemory(t, &dns.Server{Handler: handler, TsigSecret: map[string]string{"internal-view.": testSecret}})
 	key := writeKey(t, "key \"internal-view\" { algorithm hmac-sha256; secret \""+testSecret+"\"; };")
-	c := Config{BIND: &BIND{Transfer: l.Addr().String(), KeyFile: key}, Authority: l.Addr().String()}
+	c := Config{BIND: &BIND{Transfer: testServer, KeyFile: key}, Authority: testServer}
 	a := c.Lookup(context.Background(), true, "printer-07.lab.test.", dns.TypeA)
 	if a.Source.Problem != "" || len(a.Values) != 1 || a.Values[0] != "192.0.2.50" {
 		t.Fatal("signed TCP retry failed", a)
+	}
+	if got := dialled(); !slices.Equal(got, []string{"udp", "tcp"}) {
+		t.Fatal("expected a retry over TCP", got)
 	}
 	unsigned.Store(true)
 	if a = c.Lookup(context.Background(), true, "printer-07.lab.test.", dns.TypeA); a.Source.Problem == "" || len(a.Values) != 0 {
@@ -308,11 +329,7 @@ func TestBINDUpdateMessages(t *testing.T) {
 	var got atomic.Pointer[dns.Msg]
 	var rcode atomic.Int32
 	var silent atomic.Bool
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &dns.Server{Listener: l, TsigSecret: map[string]string{"update.": testSecret}, MsgAcceptFunc: func(dns.Header) dns.MsgAcceptAction { return dns.MsgAccept }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+	srv := &dns.Server{TsigSecret: map[string]string{"update.": testSecret}, MsgAcceptFunc: func(dns.Header) dns.MsgAcceptAction { return dns.MsgAccept }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		if w.TsigStatus() != nil || q.IsTsig() == nil {
 			return
 		}
@@ -325,10 +342,9 @@ func TestBINDUpdateMessages(t *testing.T) {
 		m.SetTsig("update.", dns.HmacSHA256, 300, int64(q.IsTsig().TimeSigned))
 		w.WriteMsg(m)
 	})}
-	go srv.ActivateAndServe()
-	t.Cleanup(func() { srv.Shutdown() })
+	inMemory(t, srv)
 	key := writeKey(t, "key \"update\" { algorithm hmac-sha256; secret \""+testSecret+"\"; };")
-	b := BIND{update: &bindUpdate{l.Addr().String(), key}}
+	b := BIND{update: &bindUpdate{testServer, key}}
 	ctx := context.Background()
 	if err := b.publish(ctx, "lab.test.", "printer-07.lab.test.", "A", "192.0.2.50", 20); err != nil {
 		t.Fatal(err)
