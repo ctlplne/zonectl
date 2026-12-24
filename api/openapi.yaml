@@ -181,6 +181,13 @@ paths:
                   IPv6: {type: boolean}
                   Validation: {type: boolean}
                   Move: {type: boolean, description: A next provider is configured}
+                  Templates:
+                    type: array
+                    description: Prepared values for requests
+                    items:
+                      type: object
+                      required: [Name, Owner, Reason, Days]
+                      properties: {Name: {type: string}, Owner: {type: string}, Reason: {type: string}, Days: {type: integer}}
         default: {$ref: '#/components/responses/Error'}
   /plan:
     get:
@@ -441,6 +448,53 @@ paths:
                 Check: {const: now}
       responses:
         '200': {$ref: '#/components/responses/Domains'}
+        default: {$ref: '#/components/responses/Error'}
+  /bulk:
+    post:
+      operationId: bulk
+      summary: Preview, request, approve, apply or read up to 100 devices as one batch
+      description: A requester previews and submits. All devices are claimed or none. Another person approves exactly the batch revision, for all devices or none. An operator applies it one device after another and repeats that until none is left. Every device keeps its own change, client check and retirement.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Action, Batch, Rows, Revision]
+              properties:
+                Action: {type: string, enum: [preview, submit, approve, apply, read]}
+                Batch: {type: string, pattern: '^[a-zA-Z0-9_-]{8,70}$'}
+                Rows: {type: string, description: 'CSV with the header name,device,owner,reason,retire_on for preview and submit. Empty otherwise'}
+                Revision: {type: string, description: Revision of the batch for approve and apply. Empty otherwise}
+      responses:
+        '200':
+          description: The batch as it is now, or the preview
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Batch, Revision, Rows, Counts, Next]
+                properties:
+                  Batch: {type: string}
+                  Revision: {type: string, description: Empty for a preview}
+                  Rows:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [ID, Name, Device, Address, State, Revision, Problem]
+                      properties:
+                        ID: {type: string}
+                        Name: {type: string}
+                        Device: {type: string}
+                        Address: {type: string}
+                        State: {type: string}
+                        Revision: {type: string}
+                        Problem: {type: string}
+                  Counts: {type: object, additionalProperties: {type: integer}}
+                  Next: {type: string}
         default: {$ref: '#/components/responses/Error'}
   /sighting:
     post:
@@ -1028,6 +1082,8 @@ components:
             LastState: {type: string}
             InTouch: {type: boolean}
         Relays: {$ref: '#/components/schemas/Strings'}
+        Shared: {type: string, description: Kea shared network that holds this subnet}
+        Nearby: {type: array, items: {$ref: '#/components/schemas/Assignment'}, description: Reservations of the other subnets in that shared network}
         Classes:
           type: array
           items:

@@ -47,15 +47,22 @@ type Zone struct {
 	}
 }
 type option4 struct{ Name, Data string }
+type relay4 struct {
+	Addresses []string `json:"ip-addresses"`
+	Legacy    string   `json:"ip-address"`
+}
+type network4 struct {
+	Name    string
+	Options []option4 `json:"option-data"`
+	Relay   relay4
+	Subnets []subnet4 `json:"subnet4"`
+}
 type subnet4 struct {
-	Lifetime int       `json:"valid-lifetime"`
-	Renew    int       `json:"renew-timer"`
-	Rebind   int       `json:"rebind-timer"`
-	Options  []option4 `json:"option-data"`
-	Relay    struct {
-		Addresses []string `json:"ip-addresses"`
-		Legacy    string   `json:"ip-address"`
-	}
+	Lifetime     int       `json:"valid-lifetime"`
+	Renew        int       `json:"renew-timer"`
+	Rebind       int       `json:"rebind-timer"`
+	Options      []option4 `json:"option-data"`
+	Relay        relay4
 	ID           int
 	Subnet       string
 	Pools        []struct{ Pool string }
@@ -75,9 +82,10 @@ type Config4 struct {
 			Name    string
 			Options []option4 `json:"option-data"`
 		} `json:"client-classes"`
-		Subnets []subnet4 `json:"subnet4"`
-		Options []option4 `json:"option-data"`
-		Global  []any     `json:"reservations"`
+		Subnets []subnet4  `json:"subnet4"`
+		Shared  []network4 `json:"shared-networks"`
+		Options []option4  `json:"option-data"`
+		Global  []any      `json:"reservations"`
 	}
 }
 type LeaseList struct {
@@ -309,11 +317,33 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	if len(conf.Dhcp4.Global) != 0 {
 		return d, errors.New("Kea global reservations are not supported")
 	}
-	at := slices.IndexFunc(conf.Dhcp4.Subnets, func(x subnet4) bool { return x.ID == c.Scope.SubnetID && x.Subnet == c.Scope.Prefix })
+	own := func(x subnet4) bool { return x.ID == c.Scope.SubnetID && x.Subnet == c.Scope.Prefix }
+	list, in := conf.Dhcp4.Subnets, network4{}
+	at := slices.IndexFunc(list, own)
+	for _, n := range conf.Dhcp4.Shared {
+		if at >= 0 {
+			break
+		}
+		if at = slices.IndexFunc(n.Subnets, own); at >= 0 {
+			list, in = n.Subnets, n
+		}
+	}
 	if at < 0 {
 		return d, errors.New("Kea scope mismatch")
 	}
-	sub := conf.Dhcp4.Subnets[at]
+	sub := list[at]
+	if in.Name != "" {
+		d.Shared = in.Name
+		// A device with reservations in two of these subnets gets either address.
+		for i, x := range list {
+			if i == at {
+				continue
+			}
+			for _, r := range x.Reservations {
+				d.Nearby = append(d.Nearby, ddi.Assignment{Address: r.IP, Device: strings.ToLower(r.MAC), Name: r.Hostname})
+			}
+		}
+	}
 	if err := conf.updatePolicy(&d); err != nil {
 		return ddi.DHCP{}, err
 	}
@@ -324,7 +354,7 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 		return ddi.DHCP{}, err
 	}
 	d.HA = status
-	if err := conf.policy(sub, &d); err != nil {
+	if err := conf.policy(in, sub, &d); err != nil {
 		return ddi.DHCP{}, err
 	}
 	for _, p := range sub.Pools {
@@ -358,15 +388,22 @@ func options4(opts []option4) map[string]string {
 	}
 	return out
 }
-func (conf Config4) policy(sub subnet4, d *ddi.DHCP) error {
-	// A subnet option replaces the inherited global option of the same name.
+func (conf Config4) policy(in network4, sub subnet4, d *ddi.DHCP) error {
+	// An option of the subnet replaces that of its shared network, which
+	// replaces the global one.
 	d.Options = options4(conf.Dhcp4.Options)
+	maps.Copy(d.Options, options4(in.Options))
 	maps.Copy(d.Options, options4(sub.Options))
-	if sub.Relay.Legacy != "" {
+	// Kea uses the relays of the shared network only if the subnet has none.
+	relay := sub.Relay
+	if len(relay.Addresses) == 0 && relay.Legacy == "" {
+		relay = in.Relay
+	}
+	if relay.Legacy != "" {
 		return errors.New("unsupported legacy relay configuration")
 	}
 	seen := map[string]bool{}
-	for _, r := range sub.Relay.Addresses {
+	for _, r := range relay.Addresses {
 		ip, err := netip.ParseAddr(r)
 		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || seen[r] {
 			return errors.New("invalid or duplicate DHCPv4 relay")

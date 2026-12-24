@@ -94,7 +94,9 @@ The subnet can be any IPv4 prefix from /16 to /30. Its reverse zone must contain
 
 ### Share a Kea server
 
-Kea can hold other subnets besides the one this site manages. zonectl finds its subnet by ID and prefix, shows the options it inherits from the global settings and leaves other subnets as they are. It stops if another subnet repeats the ID or overlaps the prefix, if its own subnet is inside a shared network, or if Kea has global reservations.
+Kea can hold other subnets besides the one this site manages. zonectl finds its subnet by ID and prefix, shows the options it inherits from the global settings and leaves other subnets as they are. It stops if another subnet repeats the ID or overlaps the prefix, or if Kea has global reservations.
+
+The subnet may be inside a Kea shared network. Its options then come from the subnet, the shared network and the global settings, in that order. Relays come from the shared network if the subnet has none. zonectl refuses a device that already has a reservation in another subnet of the same shared network, because Kea could then give it either address. Leases in those other subnets are not read.
 
 Kea replaces its whole configuration on every write and has no version check. All sites that write to one Kea server must therefore use the same `Lock` file, and no other tool may write to that server while zonectl has a grant. If the configuration changes between zonectl's read and its write, zonectl normally stops, but a very small window remains.
 
@@ -428,6 +430,28 @@ The check runs every six hours. Run it at once with `zonectl delegation`, and re
 - a DS record that matches no key, and key signatures that are invalid or end soon
 
 Each problem names the responsible owner. It opens once, appears in **All sites** and in [webhooks](#webhooks), and is repeated only when it becomes more or less serious. It counts as fixed only after a check in which every configured server answered. Run `./lab/domains` after a fresh `./lab/run managed` to rehearse this with a signed parent and child.
+
+## Request several devices
+
+A requester can ask for up to 100 devices with one file. Use **Request several devices** in the console, or `zonectl bulk`:
+
+```csv
+name,device,owner,reason,retire_on
+printer-21.lab.test,02:00:00:00:00:21,Facilities,New floor,2030-01-01
+printer-22.lab.test,02:00:00:00:00:22,Facilities,New floor,2030-01-01
+```
+
+```json
+{"Action": "preview", "Batch": "floor-three", "Rows": "THE_CSV_TEXT", "Revision": ""}
+```
+
+A **preview** shows the address each device would get, or why it cannot have one, and claims nothing. **Submit** claims every address or none. Another person **approves** exactly the batch they saw, again completely or not at all. An operator **applies** it one device after another. A device with a problem does not stop the others, unless three fail in a row. Repeat the step until none is left. Each device then has its own change, client check, history and retirement.
+
+To fill in what repeats, add templates to the site configuration. They appear in the request form:
+
+```json
+"Templates": [{"Name": "Printer", "Owner": "Facilities", "Reason": "New printer", "Days": 1460}]
+```
 
 ## Freeze and schedule changes
 

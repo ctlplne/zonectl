@@ -62,7 +62,7 @@ func configParts(raw map[string]any, scope ddi.Scope) (map[string]any, []any, er
 		return nil, nil, bad
 	}
 	subs, ok := cfg["subnet4"].([]any)
-	if !ok {
+	if !ok && cfg["subnet4"] != nil {
 		return nil, nil, bad
 	}
 	own, err := netip.ParsePrefix(scope.Prefix)
@@ -74,7 +74,7 @@ func configParts(raw map[string]any, scope ddi.Scope) (map[string]any, []any, er
 		return nil, nil, err
 	}
 	var sub map[string]any
-	for i, x := range append(slices.Clone(subs), shared...) {
+	for _, x := range append(slices.Clone(subs), shared...) {
 		s, ok := x.(map[string]any)
 		text, _ := s["subnet"].(string)
 		p, err := netip.ParsePrefix(text)
@@ -82,9 +82,6 @@ func configParts(raw map[string]any, scope ddi.Scope) (map[string]any, []any, er
 			return nil, nil, bad
 		}
 		if s["id"] == float64(scope.SubnetID) && text == scope.Prefix {
-			if i >= len(subs) {
-				return nil, nil, errors.New("this subnet is inside a Kea shared network, which is not supported")
-			}
 			if sub != nil {
 				return nil, nil, bad
 			}
@@ -143,7 +140,14 @@ func siteView(raw map[string]any, scope ddi.Scope) map[string]any {
 		out := []any{}
 		for _, n := range networks {
 			m := n.(map[string]any)
-			out = append(out, map[string]any{"name": m["name"], "subnet4": reduce(m["subnet4"])})
+			short := map[string]any{"name": m["name"], "subnet4": reduce(m["subnet4"])}
+			subs, _ := m["subnet4"].([]any)
+			if slices.ContainsFunc(subs, func(x any) bool { return x.(map[string]any)["id"] == float64(scope.SubnetID) }) {
+				// The settings of our own shared network apply to this subnet.
+				short = maps.Clone(m)
+				short["subnet4"] = reduce(m["subnet4"])
+			}
+			out = append(out, short)
 		}
 		cfg["shared-networks"] = out
 	}

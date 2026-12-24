@@ -45,7 +45,7 @@ jq '.Hold' /run/hold
 jq -e '.State=="on-hold" and .Hold.LeaseUntil>now and .Hold.HoldUntil>.Hold.LeaseUntil and .Hold.HoldUntil>.Hold.CacheUntil' /run/hold
 test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = "192.0.2.89"
 test -z "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.50)"
-jq -e '.Dhcp4.subnet4[0].reservations|length==1 and .[0]["ip-address"]=="192.0.2.46"' /run/kea/kea.conf
+jq -e '[.Dhcp4|..|objects|select(.id==7 and has("subnet"))][0].reservations|length==1 and .[0]["ip-address"]=="192.0.2.46"' /run/kea/kea.conf
 zonectl release /run/removal >/run/early
 jq -e '.State=="on-hold"' /run/early
 echo 'PASS managed values removed, sibling A and reservation preserved, active lease and cache hold retained'

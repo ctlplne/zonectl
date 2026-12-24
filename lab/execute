@@ -38,7 +38,7 @@ zonectl apply /run/approve | cmp /run/applied -
 test "$(grep -cx 'accepted A' /run/read-trace)" = 1
 test "$(grep -cx 'accepted PTR' /run/read-trace)" = 1
 test "$(grep -cx 'config-set' /run/read-trace)" = 1
-jq -e '.Dhcp4.subnet4[0].reservations|length==2 and any(.[]; .["ip-address"]=="192.0.2.50" and .["hw-address"]=="02:00:00:00:00:07")' /run/kea/kea.conf
+jq -e '[.Dhcp4|..|objects|select(.id==7 and has("subnet"))][0].reservations|length==2 and any(.[]; .["ip-address"]=="192.0.2.50" and .["hw-address"]=="02:00:00:00:00:07")' /run/kea/kea.conf
 zonectl evidence printer-07-001 >/run/evidence
 jq -e 'any(.[]; .Kind=="dispatch") and any(.[]; .Kind=="approved") and all(.[]; .Kind!="refresh")' /run/evidence
 echo 'PASS persisted reservation, one A, one PTR and no lease assertion before client observation'

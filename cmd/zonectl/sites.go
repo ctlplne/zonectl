@@ -128,6 +128,11 @@ func loadSite(path string, atSite bool) (*Server, error) {
 			return nil, err
 		}
 	}
+	for _, x := range s.Templates {
+		if err = x.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	for _, id := range s.Emergency {
 		if !seen["id:"+id] {
 			return nil, errors.New("an emergency user needs an entry in Users")

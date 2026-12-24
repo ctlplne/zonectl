@@ -411,6 +411,82 @@ el('request').onsubmit=async e=>{
   message('Claim held. A second operator must approve the displayed revision.')
  }catch(err){message(String(err))}
 }
+type BulkReport={Batch:string,Revision:string,Rows:{ID:string,Name:string,Device:string,Address:string,State:string,Problem:string}[],Counts:Record<string,number>,Next:string}
+let bulk={batch:'',rows:''}
+const bulkCall=(Action:string,Batch:string,Rows='',Revision='')=>api('bulk',JSON.stringify({Action,Batch,Rows,Revision})) as Promise<BulkReport>
+function drawBulk(b:BulkReport){
+ table('bulk-rows',['Device','MAC address','Address','State'],b.Rows.map(r=>[r.Name,r.Device,r.Address||'None',r.Problem||r.State||'Free now']))
+}
+el('bulk-form').onsubmit=async e=>{
+ e.preventDefault()
+ const file=input('bulk-csv').files?.[0]
+ if(!file)return
+ el('bulk-submit').hidden=true
+ try{
+  bulk={batch:'batch-'+crypto.randomUUID().slice(0,8),rows:await file.text()}
+  const b=await bulkCall('preview',bulk.batch,bulk.rows)
+  drawBulk(b)
+  el('bulk-submit').hidden=b.Rows.some(r=>r.Problem)
+  message(b.Next)
+ }catch(err){message((err as Error).message)}
+}
+el('bulk-submit').onclick=async()=>{
+ el('bulk-submit').hidden=true
+ try{
+  const b=await bulkCall('submit',bulk.batch,bulk.rows)
+  drawBulk(b)
+  await changes()
+  message(b.Rows.length+' devices requested as '+b.Batch+'. '+b.Next)
+ }catch(err){message((err as Error).message)}
+}
+// Changes that share a name and end in a number were requested together.
+function drawBatches(list:Work[],role:string|undefined){
+ const groups=new Map<string,Work[]>()
+ for(const w of list){
+  const name=/^(batch-.+)-\d{3}$/.exec(w.Plan.ID)?.[1]
+  if(name)groups.set(name,[...(groups.get(name)??[]),w])
+ }
+ const open=[...groups].filter(([,g])=>g.some(w=>!['verified','retired','cancelled'].includes(w.State)))
+ el('batches').replaceChildren()
+ if(!open.length)return
+ table('batches',['Batch','Devices','States','Action'],open.map(([name,g])=>[name,String(g.length),[...new Set(g.map(w=>w.State))].join(', '),'']))
+ const rows=el('batches').querySelectorAll<HTMLTableRowElement>('tbody tr')
+ open.forEach(([name,g],i)=>{
+  const action=role==='approver'&&g.some(w=>w.State==='proposed')?'approve':role==='operator'&&g.some(w=>['approved','reserving','persisting','publishing-A','publishing-PTR'].includes(w.State))?'apply':''
+  if(!action)return
+  const button=document.createElement('button')
+  button.type='button'
+  button.textContent=(action==='approve'?'Approve all of ':'Apply all of ')+name
+  button.onclick=async()=>{
+   button.disabled=true
+   try{
+    const now=await bulkCall('read',name)
+    // The person decides on what this page shows, not on something newer.
+    if(now.Rows.length!==g.length||now.Rows.some(r=>!g.some(w=>w.Plan.ID===r.ID&&w.State===r.State&&w.Plan.Claim.Address===r.Address)))throw Error('This batch changed. Reload it and look again.')
+    const b=await bulkCall(action,name,'',now.Revision)
+    await changes()
+    const bad=b.Rows.filter(r=>r.Problem)
+    message(b.Next+(bad.length?' '+bad.map(r=>r.Name+' '+r.Problem).join(' '):''))
+   }catch(err){message((err as Error).message);button.disabled=false}
+  }
+  rows[i].cells[3].append(button)
+ })
+}
+type Prepared={Name:string,Owner:string,Reason:string,Days:number}
+function offerTemplates(list:Prepared[]){
+ const choice=el('template') as HTMLSelectElement
+ el('template-choice').hidden=!list.length
+ choice.replaceChildren(...['',...list.map(t=>t.Name)].map(name=>{const o=document.createElement('option');o.value=name;o.textContent=name||'None';return o}))
+ choice.onchange=()=>{
+  const t=list.find(x=>x.Name===choice.value)
+  if(!t)return
+  const form=(el('request') as HTMLFormElement).elements
+  const set=(name:string,value:string)=>(form.namedItem(name) as HTMLInputElement).value=value
+  set('Owner',t.Owner)
+  set('Reason',t.Reason)
+  set('RetireOn',new Date(Date.now()+t.Days*864e5).toISOString().slice(0,10))
+ }
+}
 type Registered={Name:string,Registrar:string,Owner:string,Expires:string,Renewal:string,Nameservers:string[]}
 type ParentSide={Server:string,Problem:string,Delegated:boolean,Nameservers:string[],DS:string[]}
 type ServerSide={Server:string,Problem:string,Serial:number,Nameservers:string[],Keys:number,Linked:string[]}
@@ -587,6 +663,8 @@ async function changes(){
  const actionRole=readOnly?undefined:user.Role
  el('observer').hidden=actionRole!=='observer'
  el('request-panel').hidden=actionRole!=='requester'
+ el('bulk-panel').hidden=actionRole!=='requester'
+ offerTemplates(user.Templates??[])
  el('views').hidden=!user.Views
  views=user.Views?await api('views'):[]
  if(user.Views)drawViews()
@@ -602,6 +680,7 @@ async function changes(){
  drawDomains(await api('domains') as DomainReport,user.Role)
  const windows=await drawWindows(user.Role)
  const list:Work[]=await api('changes')
+ drawBatches(list,actionRole)
  const dest=el('proposals')
  // Keep the reader's place when the list refreshes after an action.
  const refocus=keepFocus()

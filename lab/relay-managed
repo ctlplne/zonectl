@@ -1,6 +1,7 @@
 #!/bin/sh
 # Complete device lifecycle behind a stock DHCP relay. Run after
-# ./lab/run relay-managed and finish with ./lab/run clean.
+# ./lab/run relay-managed and finish with ./lab/run clean. With the argument
+# shared, the subnet first moves into a Kea shared network.
 set -eu
 cd "$(dirname "$0")/.."
 ./lab/run verify
@@ -9,6 +10,31 @@ router=zonectl-ddi-device
 leaf=zonectl-ddi-downstream
 server=zonectl-ddi-service
 docker exec "$server" sh -ec 'jq -e ".Execution.Exclusive==true" /run/zc/config >/dev/null; jq -e ".Dhcp4|has(\"client-classes\")|not" /run/kea/kea.conf >/dev/null'
+if [ "${1:-}" = shared ]; then
+ docker exec -i "$server" sh -es <<'INNER'
+umask 077
+# The network, not the subnet, now holds the relay and the router option.
+jq '.Dhcp4 |= (.subnet4[0] as $own | .subnet4=[] | .["shared-networks"]=[{"name":"floor","relay":$own.relay,
+ "option-data":[$own["option-data"][]|select(.name=="routers")],
+ "subnet4":[{"id":9,"subnet":"198.18.64.0/26","user-context":{"owner":"another team"},"pools":[{"pool":"198.18.64.10 - 198.18.64.20"}],"reservations":[{"hw-address":"02:00:00:00:00:64","ip-address":"198.18.64.5","hostname":"badge"}]},
+  ($own|del(.relay)|.["option-data"]|=map(select(.name!="routers")))]}])' /run/kea/kea.conf >/run/kea/shared.conf
+kea-dhcp4 -t /run/kea/shared.conf >/run/shared.log 2>&1 || { tail /run/shared.log; exit 1; }
+pid=$(cat /run/kea.pid); test "$(cat /proc/$pid/comm)" = kea-dhcp4; kill "$pid"
+for i in $(seq 1 20); do if [ ! -e "/proc/$pid" ]; then break; fi; sleep 1; done
+mv /run/kea/shared.conf /run/kea/kea.conf
+kea-dhcp4 -c /run/kea/kea.conf >>/run/kea.log 2>&1 &
+echo $! >/run/kea.pid
+for i in $(seq 1 20); do if [ -S /run/kea/dhcp4.sock ]; then break; fi; sleep 1; done
+sleep 1; chmod 600 /run/kea/dhcp4.sock
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl refresh /lab/plan.csv | jq -e '.Snapshot.Network|.Shared=="floor" and .Options.routers=="192.0.2.1" and .Nearby[0].Name=="badge"' >/dev/null
+jq '.ID="printer-64-001"|.Request.Name="printer-64.lab.test"|.Request.Device="02:00:00:00:00:64"' /lab/request.json >/run/twice
+if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/twice >/run/x 2>&1; then exit 1; fi
+grep -q 'already has a reservation at 198.18.64.5' /run/x
+jq -S '.Dhcp4["shared-networks"][0].subnet4[0]' /run/kea/kea.conf >/run/neighbour
+echo 'PASS the subnet is managed inside a shared network, with inherited relay and router, and a device reserved next door was refused'
+INNER
+fi
 docker cp lab/relay-hook "$leaf:/run/relay-hook"
 relay(){
  docker exec -d "$router" sh -ec 'echo $$ >/run/relay.pid; exec dhcrelay -4 -d --no-pid -a -id down0 -iu ddi0 198.18.0.1 >>/run/relay.log 2>&1'
@@ -88,4 +114,8 @@ test "$(docker exec "$server" cat /run/relay-phase)" = reused
 station 02:00:00:00:00:08 printer-08.lab.test
 attest
 echo 'PASS after the hold, a different device behind the relay received .50 and was verified'
+if [ "${1:-}" = shared ]; then
+ docker exec "$server" sh -c 'jq -S ".Dhcp4[\"shared-networks\"][0].subnet4[0]" /run/kea/kea.conf | jq -S "{id,subnet,pools,reservations,\"user-context\"}" >/run/now; jq -S "{id,subnet,pools,reservations,\"user-context\"}" /run/neighbour >/run/was; jq -e --slurpfile w /run/was "(.id==\$w[0].id) and (.[\"user-context\"]==\$w[0][\"user-context\"]) and (.reservations[0][\"ip-address\"]==\"198.18.64.5\") and (.reservations|length)==1" /run/now >/dev/null'
+ echo 'PASS the other team subnet in the shared network kept its settings'
+fi
 ./lab/run verify

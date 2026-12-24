@@ -139,6 +139,11 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 			used[a.Address] = true
 		}
 	}
+	for _, a := range s.Network.Nearby {
+		if a.Device == mac {
+			return plan, errors.New("this device already has a reservation at " + a.Address + " in the same shared network " + s.Network.Shared + ". Remove that first")
+		}
+	}
 	if s.IPAM.identifies(name, mac) {
 		return plan, collision
 	}

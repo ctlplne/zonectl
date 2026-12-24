@@ -50,9 +50,13 @@ type ClientClass struct {
 	Options map[string]string
 }
 type DHCP struct {
-	DDNS                         bool          `json:",omitempty"`
-	HA                           *KeaStatus    `json:",omitempty"`
-	Relays                       []string      `json:",omitempty"`
+	DDNS   bool       `json:",omitempty"`
+	HA     *KeaStatus `json:",omitempty"`
+	Relays []string   `json:",omitempty"`
+	// Shared names the Kea shared network of this subnet. Nearby lists the
+	// reservations of the other subnets in it.
+	Shared                       string        `json:",omitempty"`
+	Nearby                       []Assignment  `json:",omitempty"`
 	Classes                      []ClientClass `json:",omitempty"`
 	Lifetime, Renew, Rebind      int
 	Options                      map[string]string

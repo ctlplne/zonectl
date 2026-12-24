@@ -86,6 +86,9 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if snap.Network.HA != nil || snap.Peer != nil {
 			bundle.Exceptions = append(bundle.Exceptions, "Rebuild the Kea pair separately. Peer observations are historical and cannot restore replication or lease authority.")
 		}
+		if snap.Network.Shared != "" {
+			bundle.Exceptions = append(bundle.Exceptions, "This subnet belongs to the Kea shared network "+snap.Network.Shared+". The network and its other subnets are not reconstructed.")
+		}
 		if len(snap.Network.Relays) > 0 || len(snap.Network.Classes) > 0 {
 			bundle.Exceptions = append(bundle.Exceptions, "Relays and client classes require manual migration. Class tests, relay process configuration and option inheritance are not reconstructed.")
 		}

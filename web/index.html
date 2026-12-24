@@ -163,8 +163,16 @@
 <label>Owner <input name="Owner" required></label>
 <label>Reason <input name="Reason" required></label>
 <label>Retire on <input name="RetireOn" type="date" required></label>
+<p id="template-choice" hidden><label for="template">Fill in from a template</label> <select id="template"></select></p>
 <button>Submit request</button>
 </form></details>
+<details id="bulk-panel"><summary>Request several devices</summary>
+<p>Choose a CSV file with the columns name, device, owner, reason and retire_on, for up to 100 devices. A preview claims nothing. Submitting claims every address or none.</p>
+<form id="bulk-form"><label>Device list <input id="bulk-csv" type="file" accept=".csv" required></label>
+<button>Preview these devices</button> <button id="bulk-submit" type="button" hidden>Submit all of them</button></form>
+<div id="bulk-rows"></div>
+</details>
+<div id="batches"></div>
 <form id="observer" hidden><label>Client report <input id="report" type="file" accept=".json" required></label>
 <button>Verify observations</button></form>
 <div id="proposals"></div>

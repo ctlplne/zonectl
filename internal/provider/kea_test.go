@@ -119,17 +119,75 @@ func TestOneSubnetOnASharedKeaServer(t *testing.T) {
 		}
 	}
 	for name, x := range map[string][2]string{
-		"missing subnet":        {`"id":7`, `"id":70`},
-		"moved subnet":          {"192.0.2.0/24", "192.0.3.0/24"},
-		"repeated ID":           {`"id":8`, `"id":7`},
-		"overlap":               {"198.18.32.0/22", "192.0.0.0/22"},
-		"overlap in a network":  {"198.18.64.0/26", "192.0.2.64/26"},
-		"inside shared network": {`"id":9,"subnet":"198.18.64.0/26"`, `"id":7,"subnet":"192.0.2.0/24"`},
-		"global reservation":    {`"valid-lifetime":4000`, `"reservations":[{"hw-address":"02:00:00:00:00:01"}]`},
+		"missing subnet":           {`"id":7`, `"id":70`},
+		"moved subnet":             {"192.0.2.0/24", "192.0.3.0/24"},
+		"repeated ID":              {`"id":8`, `"id":7`},
+		"overlap":                  {"198.18.32.0/22", "192.0.0.0/22"},
+		"overlap in a network":     {"198.18.64.0/26", "192.0.2.64/26"},
+		"twice, once in a network": {`"id":9,"subnet":"198.18.64.0/26"`, `"id":7,"subnet":"192.0.2.0/24"`},
+		"global reservation":       {`"valid-lifetime":4000`, `"reservations":[{"hw-address":"02:00:00:00:00:01"}]`},
 	} {
 		s, _ := keaStub(t, strings.Replace(sharedKea, x[0], x[1], 1))
 		if _, err := keaSite(s).Network(ctx); err == nil {
 			t.Fatal("accepted", name)
 		}
+	}
+}
+
+const floorKea = `{"Dhcp4":{"dhcp-ddns":{"enable-updates":false},"valid-lifetime":4000,
+ "option-data":[{"name":"domain-name-servers","data":"192.0.2.10"},{"name":"domain-name","data":"corp.test"},{"name":"ntp-servers","data":"192.0.2.1"}],
+ "subnet4":[{"id":8,"subnet":"198.18.32.0/22"}],
+ "shared-networks":[{"name":"floor","relay":{"ip-addresses":["192.0.2.1"]},"option-data":[{"name":"domain-name","data":"floor.test"},{"name":"routers","data":"192.0.2.1"}],"subnet4":[
+  {"id":9,"subnet":"198.18.64.0/26","user-context":{"keep":"me"},"reservations":[{"hw-address":"02:00:00:00:00:AA","ip-address":"198.18.64.5","hostname":"badge"}]},
+  {"id":7,"subnet":"192.0.2.0/24","pools":[{"pool":"192.0.2.100-192.0.2.149"}],"option-data":[{"name":"domain-name","data":"lab.test"}]}]},
+  {"name":"other","option-data":[{"name":"routers","data":"198.18.96.1"}],"subnet4":[{"id":10,"subnet":"198.18.96.0/26"}]}]}}`
+
+func TestSubnetInASharedNetwork(t *testing.T) {
+	ctx := context.Background()
+	socket, live := keaStub(t, floorKea)
+	c := keaSite(socket)
+	n, err := c.Network(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"domain-name": "lab.test", "domain-name-servers": "192.0.2.10", "ntp-servers": "192.0.2.1", "routers": "192.0.2.1"}
+	if n.Shared != "floor" || ddi.Fingerprint(n.Options) != ddi.Fingerprint(want) || len(n.Relays) != 1 || n.Relays[0] != "192.0.2.1" || len(n.Nearby) != 1 || n.Nearby[0].Device != "02:00:00:00:00:aa" {
+		t.Fatalf("%+v", n)
+	}
+	a := ddi.Assignment{Address: "192.0.2.50", Device: "02:00:00:00:00:07", Name: "printer-07.lab.test."}
+	if err := c.Reserve(ctx, a, n.ConfigDigest); err != nil {
+		t.Fatal(err)
+	}
+	var before map[string]any
+	json.Unmarshal([]byte(floorKea), &before)
+	nets := func(m map[string]any) []any { return m["Dhcp4"].(map[string]any)["shared-networks"].([]any) }
+	got, was := nets(live()), nets(before)
+	mine := got[0].(map[string]any)["subnet4"].([]any)
+	if len(mine[1].(map[string]any)["reservations"].([]any)) != 1 || ddi.Fingerprint(mine[0]) != ddi.Fingerprint(was[0].(map[string]any)["subnet4"].([]any)[0]) || ddi.Fingerprint(got[1]) != ddi.Fingerprint(was[1]) {
+		t.Fatal("wrote outside its own subnet", got)
+	}
+	after, err := c.Network(ctx)
+	if err != nil || after.SettingsDigest != n.SettingsDigest {
+		t.Fatal("own reservation changed the policy digest", err)
+	}
+	for name, x := range map[string]struct {
+		old, new string
+		same     bool
+	}{
+		"option of our network":         {"floor.test", "floor2.test", false},
+		"relay of our network":          {`"ip-addresses":["192.0.2.1"]`, `"ip-addresses":["192.0.2.2"]`, false},
+		"reservation beside us":         {"198.18.64.5", "198.18.64.6", true},
+		"option of another network":     {"198.18.96.1", "198.18.96.2", true},
+		"another subnet in our network": {"198.18.64.0/26", "198.18.64.0/27", false},
+	} {
+		s, _ := keaStub(t, strings.Replace(floorKea, x.old, x.new, 1))
+		m, err := keaSite(s).Network(ctx)
+		if err != nil || (m.SettingsDigest == n.SettingsDigest) != x.same {
+			t.Error(name, err)
+		}
+	}
+	s, _ := keaStub(t, strings.Replace(floorKea, `"pools":[{"pool":"192.0.2.100-192.0.2.149"}],`, `"relay":{"ip-addresses":["192.0.2.3"]},`, 1))
+	if m, err := keaSite(s).Network(ctx); err != nil || len(m.Relays) != 1 || m.Relays[0] != "192.0.2.3" {
+		t.Fatal("the subnet's own relay must win", m.Relays, err)
 	}
 }

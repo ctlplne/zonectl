@@ -1,0 +1,64 @@
+#!/bin/sh
+# Several devices in one batch, a request template and a report from an outside
+# probe. Run after ./lab/run managed, then finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+docker cp lab/. "$server:/lab/"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+python3 - <<'PY'
+import hashlib,json,secrets
+token=secrets.token_hex(32); open('/run/zc/lisbon','w').write(token)
+c=json.load(open('/run/zc/config'))
+c['Users'].append(dict(ID='lisbon',Role='probe',Digest=hashlib.sha256(token.encode()).hexdigest()))
+c['Templates']=[dict(Name='Printer',Owner='Facilities',Reason='New printer',Days=365)]
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/config
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+{ echo name,device,owner,reason,retire_on; for n in 21 22 23 24; do echo "printer-$n.lab.test,02:00:00:00:00:$n,Facilities,New floor,2030-01-01"; done; } >/run/devices.csv
+call(){ jq -n --arg a "$1" --rawfile rows "${3:-/dev/null}" --arg r "${2:-}" '{Action:$a,Batch:"batch-floor-3",Rows:$rows,Revision:$r}' >/run/bulk; }
+call preview '' /run/devices.csv
+as developer bulk /run/bulk | jq -e '[.Rows[].Address]==["192.0.2.50","192.0.2.51","192.0.2.52","192.0.2.53"] and .Revision==""' >/dev/null
+test "$(zonectl changes | jq length)" = 0
+call submit '' /run/devices.csv
+rev=$(as developer bulk /run/bulk | jq -r .Revision)
+call approve "$rev"; as reviewer bulk /run/bulk | jq -e '.Counts.approved==4' >/dev/null
+# One name gets a rival before the operator starts.
+sh /lab/foreign add lab.test printer-23 A 60 192.0.2.77 >/dev/null
+call apply "$rev"
+zonectl bulk /run/bulk >/run/result
+jq -e '.Counts=={"approved":1,"awaiting-observation":3} and (.Rows[2].Problem!="")' /run/result >/dev/null || { cat /run/result; exit 1; }
+test "$(dig +short @192.0.2.10 -p 5300 printer-23.lab.test A)" = 192.0.2.77
+for n in 21:50 22:51 24:53; do
+ test "$(dig +short @192.0.2.10 -p 5300 "printer-${n%:*}.lab.test" A)" = "192.0.2.${n#*:}"
+ test "$(dig +short @192.0.2.10 -p 5300 -x "192.0.2.${n#*:}")" = "printer-${n%:*}.lab.test."
+done
+test "$(jq '.Dhcp4.subnet4[0].reservations|length' /run/kea/kea.conf)" = 4
+pdnsutil --config-dir=/run/pdns delete-rrset lab.test printer-23 A >/dev/null 2>&1
+zonectl bulk /run/bulk | jq -e '.Counts=={"awaiting-observation":4}' >/dev/null
+echo 'PASS four devices were claimed, approved and published as one batch. A rival name held up only its own device'
+jq -n --arg t "$(date -u +%FT%TZ)" '{Location:"Lisbon office",Server:"192.0.2.10:53",Name:"printer-21.lab.test",Type:"A",Status:"NOERROR",Values:"192.0.2.99",Observed:$t}' >/run/report
+if zonectl sighting /run/report >/dev/null 2>&1; then exit 1; fi
+if as lisbon changes >/dev/null 2>&1; then exit 1; fi
+as lisbon sighting /run/report | jq -e .Stored >/dev/null
+zonectl device batch-floor-3-001 >/run/device
+jq -e '.Complete and .Drift==[] and .Elsewhere[0].Location=="Lisbon office" and (.Elsewhere[0].Agrees|not)' /run/device >/dev/null
+echo 'PASS an outside probe reported another answer. It is shown beside the live check and changes nothing'
+INNER
+docker exec "$server" cat /run/device | ruby api/response.rb device
+browser=$(docker run -d --pull never --rm --name zonectl-bulk-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/bulk.cjs "$browser:/tmp/bulk.cjs"
+for role in netops developer reviewer; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/bulk.cjs
+docker exec "$server" sh -c 'test "$(dig +short @192.0.2.10 -p 5300 printer-32.lab.test A)" = 192.0.2.55'
+./lab/run verify
