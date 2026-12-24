@@ -32,9 +32,9 @@ func (s *Server) planInputs(ctx context.Context, t *store.Tx, except string, liv
 	}
 	var ipam *ddi.IPAM
 	switch {
-	case s.Provider.NetBox == nil && prior.IPAM != nil:
-		return ddi.Snapshot{}, nil, errors.New("the saved plan came from NetBox. Save a new plan for this site")
-	case s.Provider.NetBox != nil && live:
+	case prior.IPAM != nil && prior.IPAM.Source.System != s.Provider.PlanSystem():
+		return ddi.Snapshot{}, nil, errors.New("the saved plan came from " + prior.IPAM.Source.System + ". Save a new plan for this site")
+	case s.Provider.PlanSystem() != "" && live:
 		if ipam, err = s.livePlan(ctx, prior.IPAM); err != nil {
 			return ddi.Snapshot{}, nil, err
 		}

@@ -32,7 +32,7 @@ Use - for an input file to read the body from stdin after any token line.
   identity | inventory | history | changes | export | validation | views
   search TERM | evidence CHANGE_ID | dhcp6 [ADDRESS_OR_PREFIX]
   preview PLAN.csv | refresh PLAN.csv | capacity WORKSHEET.json
-  netbox [REVISION.json]
+  plan [REVISION.json] (address plan from NetBox or a DDI product)
   request FILE.json | approve FILE.json | apply FILE.json | observe FILE.json
   retire FILE.json | review FILE.json | withdraw FILE.json | release FILE.json
 

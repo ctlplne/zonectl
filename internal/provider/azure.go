@@ -181,8 +181,8 @@ func (a azure) list(ctx context.Context, z cloudZone) ([]ddi.Record, error) {
 	if !a.private && strings.EqualFold(zone.Properties.ZoneType, "Private") {
 		return nil, errors.New("Azure DNS zone visibility does not match this site")
 	}
-	// Public zones list every type under /recordsets, private zones under /ALL.
-	path := a.path + z.id + "/recordsets"
+	// Every type is listed under /all for public and /ALL for private zones.
+	path := a.path + z.id + "/all"
 	if a.private {
 		path = a.path + z.id + "/ALL"
 	}

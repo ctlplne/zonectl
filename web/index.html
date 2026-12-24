@@ -52,15 +52,15 @@
 <ul id="space-notes"></ul>
 </details>
 <section id="netbox" hidden aria-labelledby="netbox-title">
-<h2 id="netbox-title">Address plan from NetBox</h2>
-<p>NetBox owns this site's plan. zonectl reads it and never changes it. Held addresses stay unavailable for new devices.</p>
-<button id="netbox-read" type="button">Read NetBox</button>
-<button id="netbox-save" type="button" hidden>Save this NetBox plan</button>
+<h2 id="netbox-title">External address plan</h2>
+<p><span id="plan-owner"></span> owns this site's plan. zonectl reads it and never changes it. Held addresses stay unavailable for new devices.</p>
+<button id="netbox-read" type="button">Read the plan</button>
+<button id="netbox-save" type="button" hidden>Save this plan</button>
 <p id="netbox-status" role="status"></p>
 <div id="netbox-detail" hidden>
 <h3>Differences from the saved plan</h3>
 <div id="netbox-changes"></div>
-<h3>Held in NetBox</h3>
+<h3>Held addresses</h3>
 <div id="netbox-held"></div>
 <h3>Devices</h3>
 <div id="netbox-rows"></div>

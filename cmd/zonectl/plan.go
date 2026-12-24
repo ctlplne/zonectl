@@ -11,39 +11,38 @@ import (
 	"zonectl/internal/store"
 )
 
-type netboxReport struct {
+type planReport struct {
 	Plan    ddi.IPAM
 	Saved   string
 	Changes []ddi.IPAMChange
 }
 
-var errPlanChanged = errors.New("NetBox changed since the saved plan. Read and save it again")
-
-// livePlan re-reads NetBox and requires the content that was saved. Callers use
+// livePlan reads the external plan again and requires the content that was saved. Callers use
 // it before they allocate, approve or start a change.
 func (s *Server) livePlan(ctx context.Context, saved *ddi.IPAM) (*ddi.IPAM, error) {
 	if saved == nil {
-		return nil, errors.New("save the NetBox plan before requesting an address")
+		return nil, errors.New("save the " + s.Provider.PlanSystem() + " plan before requesting an address")
 	}
 	now, err := s.Provider.ReadPlan(ctx, s.Delegated)
 	if err != nil {
 		return nil, err
 	}
 	if now.Revision != saved.Revision {
-		return nil, errPlanChanged
+		return nil, errors.New(s.Provider.PlanSystem() + " changed since the saved plan. Read and save it again")
 	}
 	return &now, nil
 }
 
-// netbox reads the external plan. POST saves it only if the operator reviewed
-// the same revision. NetBox itself is never changed.
-func (s *Server) netbox(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
+// externalPlan reads the external plan. POST saves it only if the operator reviewed
+// the same revision. The product itself is never changed.
+func (s *Server) externalPlan(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
 	if u.Role != "operator" {
 		send(w, 403, "Requires a network operator.")
 		return
 	}
-	if s.Provider.NetBox == nil {
-		send(w, 404, "No NetBox source configured.")
+	product := s.Provider.PlanSystem()
+	if product == "" {
+		send(w, 404, "No external address plan configured.")
 		return
 	}
 	var revision string
@@ -53,11 +52,11 @@ func (s *Server) netbox(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	}
 	plan, err := s.Provider.ReadPlan(ctx, s.Delegated)
 	if err != nil {
-		send(w, 409, "NetBox plan is unavailable. "+err.Error()+".")
+		send(w, 409, product+" plan is unavailable. "+err.Error()+".")
 		return
 	}
 	if r.Method == http.MethodGet {
-		out := netboxReport{Plan: plan}
+		out := planReport{Plan: plan}
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error {
 			var last ddi.Snapshot
 			if e := t.Latest("refresh", &last); e != nil && !errors.Is(e, pgx.ErrNoRows) {
@@ -78,11 +77,11 @@ func (s *Server) netbox(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if revision != plan.Revision {
-		send(w, 409, "NetBox changed after your review. Read it again.")
+		send(w, 409, product+" changed after your review. Read it again.")
 		return
 	}
 	if len(plan.Rows) == 0 {
-		send(w, 409, "NetBox has no complete device assignment in this prefix. An empty plan does not show that addresses are free.")
+		send(w, 409, product+" has no complete device assignment in this prefix. An empty plan does not show that addresses are free.")
 		return
 	}
 	var result Report

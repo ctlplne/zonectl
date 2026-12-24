@@ -29,7 +29,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 			return e
 		}
 		snap := s.Provider.Collect(ctx, last.Plan)
-		// Exit must not depend on NetBox. Keep the saved read with its own times.
+		// Exit must not depend on another product. Keep the saved read with its own times.
 		snap.IPAM = last.IPAM
 		if !snap.Complete(time.Now()) {
 			return errors.New("cannot read all sources")
@@ -59,13 +59,13 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from "+snap.DNS+". Zone settings, access policy, signing, health checks, tags and the account are not exported.")
 		}
 		if snap.IPAM != nil {
-			bundle.Exceptions = append(bundle.Exceptions, "The address plan is the last saved NetBox read and may be older than the provider data. NetBox remains its owner.")
+			bundle.Exceptions = append(bundle.Exceptions, "The address plan is the last saved read of "+snap.IPAM.Source.System+" and may be older than the provider data. That product remains its owner.")
 			for _, o := range snap.IPAM.Occupied {
-				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("NetBox %s holds %s - %s and is not a device assignment. %s", o.Object, o.First, o.Last, o.Reason))
+				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s holds %s - %s and is not a device assignment. %s", snap.IPAM.Source.System, o.Object, o.First, o.Last, o.Reason))
 			}
 			for _, row := range snap.IPAM.Rows {
 				if len(row.Unmapped) > 0 {
-					bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("NetBox ip-address/%d has values that stay in NetBox: %s", row.ID, strings.Join(row.Unmapped, ", ")))
+					bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s has values that stay there: %s", snap.IPAM.Source.System, row.Record(), strings.Join(row.Unmapped, ", ")))
 				}
 			}
 		}

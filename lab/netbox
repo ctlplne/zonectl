@@ -101,24 +101,24 @@ refused(){
  if "$@" >/run/nb-refused 2>&1; then echo "accepted: $*"; exit 1; fi
  if ! grep -q "$want" /run/nb-refused; then echo "expected: $want"; cat /run/nb-refused; exit 1; fi
 }
-save(){ zonectl netbox >/run/nb-read; jq '{Revision:.Plan.Revision}' /run/nb-read >/run/nb-revision; zonectl netbox /run/nb-revision >/run/nb-saved; }
+save(){ zonectl plan >/run/nb-read; jq '{Revision:.Plan.Revision}' /run/nb-read >/run/nb-revision; zonectl plan /run/nb-revision >/run/nb-saved; }
 LIB
 . /run/nb-lib.sh
 cp -p config config.csv
 tls up
 site other-ca
-refused 'certificate is not trusted' zonectl netbox
+refused 'certificate is not trusted' zonectl plan
 site netbox-ca
 INNER
 guest import <<'INNER'
 . /run/nb-lib.sh
-refused 'Requires a network operator' as developer netbox
+refused 'Requires a network operator' as developer plan
 refused 'came from NetBox\|save the NetBox plan' as developer request /lab/request.json
 refused 'NetBox owns' zonectl refresh /lab/plan.csv
 zonectl preview /lab/plan.csv >/dev/null
 zonectl history >/run/nb-h0
 start=$(date +%s%3N)
-zonectl netbox >/run/nb-read
+zonectl plan >/run/nb-read
 echo "NetBox read in $(($(date +%s%3N)-start)) ms"
 zonectl history | cmp /run/nb-h0 -
 jq -e '
@@ -131,7 +131,7 @@ jq -e '
  any(.Plan.Occupied[]; .First=="192.0.2.254") and
  all(.Plan.Occupied[]; .First!="192.0.2.54")' /run/nb-read >/dev/null
 echo '{"Revision":"0000000000000000000000000000000000000000000000000000000000000000"}' >/run/nb-wrong
-refused 'after your review' zonectl netbox /run/nb-wrong
+refused 'after your review' zonectl plan /run/nb-wrong
 zonectl history | cmp /run/nb-h0 -
 save
 jq -e '.Snapshot.IPAM.Occupied|length==109' /run/nb-saved >/dev/null
@@ -154,7 +154,7 @@ PY
 guest edit <<'INNER'
 . /run/nb-lib.sh
 refused 'Prerequisites changed' as reviewer approve /run/approve
-zonectl netbox | jq -e '(.Plan.Revision!=.Saved) and any(.Plan.Occupied[]; .First=="192.0.2.54")' >/dev/null
+zonectl plan | jq -e '(.Plan.Revision!=.Saved) and any(.Plan.Occupied[]; .First=="192.0.2.54")' >/dev/null
 save
 refused 'Prerequisites changed' as reviewer approve /run/approve
 echo 'PASS a NetBox edit on the claimed address stopped approval before and after it was saved'
@@ -169,7 +169,7 @@ refused 'Prerequisites changed' as reviewer approve /run/approve
 save
 as reviewer approve /run/approve >/dev/null
 tls down
-refused 'NetBox unavailable' zonectl netbox
+refused 'NetBox unavailable' zonectl plan
 refused 'provider state' zonectl apply /run/approve
 zonectl changes | jq -e '.[0].State=="approved"' >/dev/null
 zonectl evidence printer-07-001 | jq -e 'all(.[]; .Kind!="dispatch")' >/dev/null
@@ -191,7 +191,7 @@ INNER
 ./lab/attest
 guest exit <<'INNER'
 . /run/nb-lib.sh
-zonectl netbox >/run/nb-read
+zonectl plan >/run/nb-read
 jq -e 'any(.Changes[]; .Address=="192.0.2.54" and .Kind=="claim missing")' /run/nb-read >/dev/null
 tls down
 zonectl export >/run/nb-export
@@ -199,7 +199,7 @@ jq -e '(.Inventory.IPAM.Rows[0].ID>0) and any(.Exceptions[]; contains("ip-range/
 tls up
 echo 'PASS verified claim reported as missing from NetBox. Export worked without NetBox and kept its record IDs'
 INNER
-for file in nb-read:netbox nb-saved:inventory nb-capacity:capacity nb-export:export; do
+for file in nb-read:plan nb-saved:inventory nb-capacity:capacity nb-export:export; do
  docker exec "$server" cat "/run/${file%%:*}" | ruby api/response.rb "${file##*:}"
 done
 browser=$(docker run -d --pull never --rm --name zonectl-netbox-browser-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
@@ -219,7 +219,7 @@ p.object_types.remove(ObjectType.objects.get_for_model(IPAddress))
 PY
 guest denied <<'INNER'
 . /run/nb-lib.sh
-refused 'refused this token' zonectl netbox
+refused 'refused this token' zonectl plan
 jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
 refused 'refused this token' as developer request /run/next
 echo 'PASS lost view permission blocked allocation and did not look like an empty plan'

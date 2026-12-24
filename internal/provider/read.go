@@ -23,12 +23,13 @@ import (
 )
 
 type Config struct {
-	BIND                                      *BIND   `json:",omitempty"`
-	NetBox                                    *NetBox `json:",omitempty"`
-	Cloud                                     *Cloud  `json:",omitempty"`
-	PeerSocket                                string  `json:",omitempty"`
-	Views                                     []View  `json:",omitempty"`
-	Secondary                                 string  `json:",omitempty"`
+	BIND                                      *BIND     `json:",omitempty"`
+	NetBox                                    *NetBox   `json:",omitempty"`
+	External                                  *External `json:",omitempty"`
+	Cloud                                     *Cloud    `json:",omitempty"`
+	PeerSocket                                string    `json:",omitempty"`
+	Views                                     []View    `json:",omitempty"`
+	Secondary                                 string    `json:",omitempty"`
 	Scope                                     ddi.Scope
 	API, KeyFile, Socket, Authority, Resolver string
 }
@@ -113,6 +114,14 @@ func (c Config) Validate() error {
 		}
 	} else if api, e := netip.ParseAddrPort(c.API); e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
 		return errors.New("expected loopback API, absolute Kea socket and secret file")
+	}
+	if c.External != nil {
+		if c.NetBox != nil {
+			return errors.New("one site has one address plan owner")
+		}
+		if e := c.External.validate(); e != nil {
+			return e
+		}
 	}
 	if c.NetBox != nil {
 		if e := c.NetBox.validate(); e != nil {

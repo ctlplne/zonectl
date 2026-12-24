@@ -220,8 +220,11 @@ type netboxInterface struct {
 // ReadPlan reads the site prefix from NetBox. The delegated range identifies
 // a NetBox object that describes zonectl's own reservation range.
 func (c Config) ReadPlan(ctx context.Context, delegated ddi.Range) (ddi.IPAM, error) {
+	if c.External != nil {
+		return c.externalPlan(ctx, delegated)
+	}
 	if c.NetBox == nil {
-		return ddi.IPAM{}, errors.New("no NetBox source configured")
+		return ddi.IPAM{}, errors.New("no external plan configured")
 	}
 	ctx, cancel := context.WithTimeout(ctx, netboxBudget)
 	defer cancel()

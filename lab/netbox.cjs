@@ -19,7 +19,7 @@ async function run(){
   await login('netops')
   assert.equal(await page.getByRole('button',{name:'Save observations'}).isVisible(),false)
   // Keyboard only for the read and the save.
-  const read=page.getByRole('button',{name:'Read NetBox',exact:true})
+  const read=page.getByRole('button',{name:'Read the plan',exact:true})
   await read.focus()
   await page.keyboard.press('Enter')
   const status=page.locator('#netbox-status')
@@ -28,7 +28,7 @@ async function run(){
   assert.match(await page.locator('#netbox-held').innerText(),/no visible interface with a primary unicast MAC/)
   assert.match(await page.locator('#netbox-rows').innerText(),/plotter\.lab\.test\.[\s\S]*description/)
   assert.match(await page.locator('#netbox-changes').innerText(),/192\.0\.2\.54\s+claim missing/)
-  const save=page.getByRole('button',{name:'Save this NetBox plan',exact:true})
+  const save=page.getByRole('button',{name:'Save this plan',exact:true})
   await save.focus()
   await page.keyboard.press('Enter')
   await page.getByRole('status').filter({hasText:/findings at last check/}).waitFor()

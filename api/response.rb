@@ -67,12 +67,12 @@ if __FILE__==$0
     response = DOC.fetch('paths').fetch('/'+ARGV[0]).fetch('get').fetch('responses').fetch('200')
   when 'sites'
     response = DOC.fetch('paths').fetch('/sites').fetch('get').fetch('responses').fetch('200')
-  when 'netbox'
-    response = DOC.fetch('paths').fetch('/netbox').fetch('get').fetch('responses').fetch('200')
+  when 'plan'
+    response = DOC.fetch('paths').fetch('/plan').fetch('get').fetch('responses').fetch('200')
   when 'capacity'
     response = DOC.fetch('paths').fetch('/capacity').fetch('post').fetch('responses').fetch('200')
   else
-    abort 'Use inventory, sites, overview, find, netbox, capacity or export and pipe the response on stdin'
+    abort 'Use inventory, sites, overview, find, plan, capacity or export and pipe the response on stdin'
   end
   begin
     value = JSON.parse(STDIN.binmode.read.force_encoding('UTF-8'))

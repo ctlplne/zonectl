@@ -37,9 +37,9 @@ paths = doc.fetch('paths')
 capacity = body(paths.fetch('/capacity').fetch('post'))
 exact_fields(capacity,%w[Block Bits Used Excluded Target TargetUsed])
 raise 'open worksheet' unless capacity['additionalProperties']==false
-netbox = body(paths.fetch('/netbox').fetch('post'))
-exact_fields(netbox,%w[Revision])
-raise 'open plan revision' unless netbox['additionalProperties']==false
+plan = body(paths.fetch('/plan').fetch('post'))
+exact_fields(plan,%w[Revision])
+raise 'open plan revision' unless plan['additionalProperties']==false
 proposal = body(paths.fetch('/request').fetch('post'))
 request = proposal.fetch('properties').fetch('Request')
 exact_fields(proposal,%w[ID Request])

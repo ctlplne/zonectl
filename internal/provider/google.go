@@ -109,7 +109,7 @@ func (g google) list(ctx context.Context, z cloudZone) ([]ddi.Record, error) {
 	}
 	var records []ddi.Record
 	seen := map[string]bool{}
-	query := url.Values{"maxResults": {"500"}}
+	query := url.Values{"maxResults": {"100"}}
 	for {
 		var page struct {
 			Sets []googleSet `json:"rrsets"`

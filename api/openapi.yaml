@@ -162,27 +162,27 @@ paths:
                 properties:
                   ID: {type: string}
                   Role: {enum: [operator, requester, approver, observer]}
-                  NetBox: {type: boolean, description: NetBox owns the address plan for this site}
+                  PlanSource: {type: string, description: Product that owns the address plan for this site or an empty string}
                   Views: {type: boolean}
                   IPv6: {type: boolean}
                   Validation: {type: boolean}
         default: {$ref: '#/components/responses/Error'}
-  /netbox:
+  /plan:
     get:
-      operationId: readNetBox
-      summary: Operator reads the site prefix from NetBox and compares it with the saved plan
-      description: Sends only GET requests to the configured server and VRF. Saves nothing.
+      operationId: readPlan
+      summary: Operator reads the site prefix from the product that owns the address plan and compares it with the saved plan
+      description: Sends only GET requests to the configured server, apart from the BlueCat sign-in. Saves nothing.
       responses:
         '200':
           description: Complete read. Any missing page or changed total is an error.
           content:
             application/json:
-              schema: {$ref: '#/components/schemas/NetBoxReport'}
+              schema: {$ref: '#/components/schemas/PlanReport'}
         default: {$ref: '#/components/responses/Error'}
     post:
-      operationId: saveNetBox
-      summary: Operator saves the NetBox plan they reviewed with fresh provider observations
-      description: NetBox is read again. A different revision is refused. NetBox is never changed.
+      operationId: savePlan
+      summary: Operator saves the external plan they reviewed with fresh provider observations
+      description: The product is read again. A different revision is refused. The product is never changed.
       requestBody:
         required: true
         content:
@@ -679,8 +679,9 @@ components:
       properties:
         Source: {$ref: '#/components/schemas/Source'}
         Version: {type: string}
-        Routing: {type: string, description: global or the VRF ID and name}
-        PrefixID: {type: integer, minimum: 1}
+        Routing: {type: string, description: routing table, view, configuration or space}
+        PrefixID: {type: integer, minimum: 0, description: NetBox prefix ID or 0}
+        Network: {type: string, description: Network record of products other than NetBox}
         Revision: {type: string, pattern: '^[0-9a-f]{64}$', description: Digest of the content without the observation time}
         Rows:
           type: array
@@ -693,10 +694,11 @@ components:
               Device: {type: string}
               Owner: {type: string}
               Tags: {type: string}
-              ID: {type: integer, minimum: 1, description: NetBox IP address ID}
-              Node: {type: string, description: Device or virtual machine name}
+              ID: {type: integer, minimum: 0, description: NetBox IP address ID or 0}
+              Ref: {type: string, description: Record reference of products other than NetBox}
+              Node: {type: string, description: Device or virtual machine name if known}
               Interface: {type: string}
-              Unmapped: {type: array, items: {type: string}, description: Field names whose values stay in NetBox}
+              Unmapped: {type: array, items: {type: string}, description: Field names whose values are not imported}
         Occupied:
           type: array
           items:
@@ -705,17 +707,17 @@ components:
             properties:
               First: {type: string, format: ipv4}
               Last: {type: string, format: ipv4}
-              Object: {type: string, description: NetBox object type and ID}
+              Object: {type: string, description: Object type and ID}
               Name: {type: string}
               Device: {type: string}
               Reason: {type: string}
         Notes: {type: array, items: {type: string}}
-    NetBoxReport:
+    PlanReport:
       type: object
       required: [Plan, Saved, Changes]
       properties:
         Plan: {$ref: '#/components/schemas/IPAM'}
-        Saved: {type: string, description: Revision of the saved NetBox plan or an empty string}
+        Saved: {type: string, description: Revision of the saved external plan or an empty string}
         Changes:
           type: array
           items:

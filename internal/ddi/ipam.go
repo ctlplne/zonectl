@@ -3,6 +3,7 @@ package ddi
 import (
 	"errors"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +19,7 @@ type Occupied struct {
 type IPAMRow struct {
 	Assignment
 	ID              int64
+	Ref             string `json:",omitempty"`
 	Node, Interface string
 	Unmapped        []string
 }
@@ -27,16 +29,30 @@ type IPAMRow struct {
 type IPAM struct {
 	Source           Source
 	Version, Routing string
-	PrefixID         int64
-	Revision         string
-	Rows             []IPAMRow
-	Occupied         []Occupied
-	Notes            []string
+	// Network identifies the network record of products without numeric IDs.
+	Network  string `json:",omitempty"`
+	PrefixID int64
+	Revision string
+	Rows     []IPAMRow
+	Occupied []Occupied
+	Notes    []string
+}
+
+// Record names the external object behind a row.
+func (r IPAMRow) Record() string {
+	if r.Ref != "" {
+		return r.Ref
+	}
+	return "ip-address/" + strconv.FormatInt(r.ID, 10)
 }
 
 // Seal records the content revision after a complete read.
 func (i *IPAM) Seal() {
-	i.Revision = Fingerprint([]any{i.PrefixID, i.Routing, i.Rows, i.Occupied, i.Notes})
+	content := []any{i.PrefixID, i.Routing, i.Rows, i.Occupied, i.Notes}
+	if i.Network != "" {
+		content = append(content, i.Network)
+	}
+	i.Revision = Fingerprint(content)
 }
 
 // Plan returns only the rows that name a single device.

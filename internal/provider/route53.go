@@ -36,7 +36,10 @@ func newRoute53(r *remote, raw []byte, private bool) (cloudAPI, error) {
 		key.sign(req, body, "us-east-1", "route53", time.Now().UTC())
 		return nil
 	}
-	r.throttled = func(out reply) bool { return out.status == 400 && awsError(out) == "Throttling" }
+	r.throttled = func(out reply) bool {
+		code := awsError(out)
+		return out.status == 400 && (code == "Throttling" || code == "ThrottlingException" || code == "PriorRequestNotComplete")
+	}
 	return route53{r, private}, nil
 }
 

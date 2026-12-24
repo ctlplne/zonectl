@@ -110,7 +110,7 @@ func inventorySearch(s ddi.Snapshot, jobs []store.Work, query string, now time.T
 	}
 	if s.IPAM != nil {
 		for _, r := range s.IPAM.Rows {
-			add(s.IPAM.Source.System, strings.TrimSpace(fmt.Sprintf("ip-address/%d · %s %s", r.ID, r.Node, r.Interface)), "", r.Assignment)
+			add(s.IPAM.Source.System, strings.Trim(r.Record()+" · "+r.Node+" "+r.Interface, " ·"), "", r.Assignment)
 		}
 		for _, o := range s.IPAM.Occupied {
 			detail := "Held · " + o.Object + " · " + o.Reason

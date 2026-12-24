@@ -118,12 +118,12 @@ If your team keeps addresses in NetBox, let NetBox own this site's plan. zonectl
 
 One NetBox address becomes one device when it is active, has no role, has a DNS name in this zone, has an owner and is assigned to an interface with a primary MAC address. Everything else is **held**. This includes incomplete, reserved, deprecated and duplicate addresses, shared roles such as VIPs, IP ranges and child prefixes. A held address is never offered to a new device, and a held name or MAC cannot be requested. A NetBox range or child prefix that exactly matches this site's reservation range does not hold it.
 
-Open **Address plan from NetBox**, select **Read NetBox** and check the differences, held addresses and fields left in NetBox. Then select **Save this NetBox plan**. From the command line, use the following steps.
+Open **External address plan**, select **Read the plan** and check the differences, held addresses and fields left in NetBox. Then select **Save this plan**. From the command line, use the following steps.
 
 ```sh
-zonectl netbox > read.json
+zonectl plan > read.json
 jq '{Revision: .Plan.Revision}' read.json > revision.json
-zonectl netbox revision.json
+zonectl plan revision.json
 ```
 
 Saving reads NetBox again and stops if anything changed after your review. While NetBox owns the plan, you can preview a CSV but cannot save one.
@@ -133,6 +133,23 @@ Requests, approvals and the first write of a change each read NetBox again. If N
 Export works without NetBox. It contains the last saved read, the NetBox record IDs and every held record. Values of unmapped fields stay in NetBox.
 
 Run `./lab/netbox` after a fresh `./lab/run managed`. It starts NetBox 4.4.5 with its own PostgreSQL and Valkey on loopback inside the service guest and completes one device change with a real DHCP client. The three images must already be present locally. Run `./lab/run clean` afterward.
+
+## Use Infoblox, BlueCat or EfficientIP as the address plan
+
+These imports follow the same rules as NetBox. The product owns the plan, zonectl only reads it, and every address it cannot import as one complete device is held. Put this object in the site profile instead of `NetBox`.
+
+```json
+"External": {"Product": "infoblox", "URL": "https://gm.example/wapi/v2.12", "Space": "default", "OwnerField": "Owner", "CredentialFile": "/run/zonectl/ddi.json"}
+```
+
+- `Product` is `infoblox`, `bluecat` or `efficientip`.
+- `Space` is the network view, the configuration or the IP space.
+- `OwnerField` is the extensible attribute, user-defined field or class parameter that holds the owner.
+- `CredentialFile` holds `{"Username": "...", "Password": "..."}` for a read-only account. zonectl sends only GET requests, plus one POST to sign in to BlueCat.
+
+zonectl reads the network twice and stops if the two reads differ. It holds any state it does not recognize.
+
+**Test status:** these three imports were tested only against imitations of the APIs. Some BlueCat and EfficientIP field names are not in public documentation and are unconfirmed. Compare the result with the product before you rely on it.
 
 ## Connect an existing BIND 9 server
 

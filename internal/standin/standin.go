@@ -575,7 +575,7 @@ func (s *Server) azure(w http.ResponseWriter, r *http.Request, body []byte) erro
 			zoneType = "Private"
 		}
 		return answer(w, 200, map[string]any{"name": part[0], "properties": map[string]any{"numberOfRecordSets": len(sets), "zoneType": zoneType}})
-	case r.Method == "GET" && len(part) == 2 && (part[1] == "recordsets" && !s.Private || part[1] == "ALL" && s.Private):
+	case r.Method == "GET" && len(part) == 2 && (part[1] == "all" && !s.Private || part[1] == "ALL" && s.Private):
 		from, _ := strconv.Atoi(r.URL.Query().Get("$skiptoken"))
 		list, next := s.page(sets, from)
 		value := []any{}
