@@ -45,7 +45,7 @@ Stop the management process with Ctrl-C. Restart with the same database and conf
 
 Fresh installations already have subnet isolation. For the original preview schema without `subnet_id`, stop management writers and preserve the previous binary and configuration. Take a full database backup and rehearse the upgrade on a separate restore first. Run `zonectl upgrade-sql` from the new binary, inspect the SQL and apply it once as the bootstrap administrator with `psql -X -v ON_ERROR_STOP=1 -d zonectl`. A missing or conflicting subnet binding stops the transaction. Retain the backup and investigate the original history before proceeding. Never assign an ID by guessing.
 
-A database from an earlier version also needs the current indexes. Run `zonectl index-sql | psql -X -v ON_ERROR_STOP=1 -d zonectl` as the bootstrap administrator. This is safe while zonectl runs and safe to repeat. Without the index, zonectl still works but views across many sites are slow.
+A database from an earlier version also needs the current indexes and tables. Run `zonectl update-sql | psql -X -v ON_ERROR_STOP=1 -d zonectl` as the bootstrap administrator. It keeps all data, locks the tables only for a moment and is safe to repeat. Without it, zonectl still works, but views across many sites are slow and remote sites are not available.
 
 The migration adds the Kea subnet ID to row-level security on observations, jobs and claims. Address and device uniqueness still applies across the routing domain. Start the new API and compare the scoped history and work with the pre-upgrade copy. Keep provider writes disabled until inventory and lease state are reconciled. A return to the original schema requires restoring the pre-upgrade database together with its matching binary and configuration. Keep any newer state separately for reconciliation.
 
@@ -310,6 +310,29 @@ In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixtur
 The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. These operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
 
 Each proposal holds its chosen address. Approval and retries recheck that exact address and the original prerequisites. A free lower address is available to future requests. If the claim is missing or disagrees with the plan, reconcile it before attempting the change.
+
+## Manage remote sites
+
+A branch often has its own DNS and DHCP servers that management cannot reach. Run a small worker beside them. It is the same program, opens no port and connects only to the PostgreSQL database at the head office. DNS and DHCP at the branch keep working without the worker, the line or the head office.
+
+1. Bring the database up to date with `zonectl update-sql`.
+2. Write one server configuration for the site and add `"Remote": true`. Use the same file at both places. The head office ignores the sockets, keys and lock file in it.
+3. Create a database login that can only reach this site: `zonectl worker-sql server.json worker_branch | psql -X -d zonectl`. Give it a password or a client certificate, and allow it in `pg_hba.conf` from the branch address with `hostssl` only.
+4. At the branch, start the worker as an unprivileged user:
+
+```sh
+export ZONECTL_DB='host=db.example dbname=zonectl user=worker_branch sslmode=verify-full sslrootcert=/run/zonectl/db-ca.crt passfile=/run/zonectl/pgpass'
+zonectl worker server.json
+```
+
+People use the console and commands at the head office as before. Saved data, history, search, freezes and schedules need no worker. Everything that reads or changes the branch's servers goes through it. If the worker is missing, zonectl says so at once and changes nothing. An operation that nobody starts within 40 seconds is withdrawn, so nothing runs late.
+
+- **One worker acts at a time.** It holds the site for 30 seconds and renews every 8. Start a second one on another machine as a standby. It takes over when the first one stops or loses its connection. Every write checks a number that rises with each takeover, so a worker that was only stalled cannot continue beside its replacement. Point both at the same Kea and DNS servers.
+- **An interrupted change continues.** Repeat it, and the new worker reads the live state first and sends only what is missing.
+- **A stolen branch login reaches one site.** PostgreSQL itself ties the login to the site, whatever the program asks for. Remove access with `DROP ROLE` and delete its row from `zonectl.worker_logins`.
+- **The head office is trusted.** A worker accepts the user and role that management recorded, and checks the role again before it acts. Whoever can write to the central database can give orders to every site.
+
+`Worker` in **All sites** and the metric `zonectl_worker_connected` show whether each worker is connected. Run `./lab/workers` after a fresh `./lab/run managed` to rehearse a crash, a cut line and a takeover.
 
 ## Sign in with your organization
 

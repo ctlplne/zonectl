@@ -15,5 +15,12 @@ var SubnetUpgrade string
 //go:embed index.sql
 var IndexUpgrade string
 
+//go:embed workers.sql
+var workers string
+
+// Update brings a database of an earlier version up to date. Every statement
+// is safe to repeat.
+var Update = IndexUpgrade + "\n" + workers
+
 // Schema is the administrator's complete installation for a new database.
-var Schema = initial + "\n" + SubnetUpgrade + "\n" + IndexUpgrade
+var Schema = initial + "\n" + SubnetUpgrade + "\n" + Update

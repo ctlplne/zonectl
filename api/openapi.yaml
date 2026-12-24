@@ -59,7 +59,7 @@ paths:
                 type: array
                 items:
                   type: object
-                  required: [ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role, Problem, Saved, Current, Devices, Held, Findings, Changes, Attention, Frozen, Next]
+                  required: [ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role, Problem, Saved, Current, Devices, Held, Findings, Changes, Attention, Frozen, Worker, Next]
                   properties:
                     ID: {type: string, pattern: '^[0-9a-f]{12}$'}
                     Tenant: {type: string}
@@ -77,6 +77,7 @@ paths:
                     Held: {type: integer, minimum: 0}
                     Findings: {type: integer, minimum: 0, description: Findings at the time of the saved observation}
                     Changes: {type: object, additionalProperties: {type: integer, minimum: 1}, description: Number of changes in each state}
+                    Worker: {type: string, enum: ['', connected, absent], description: Empty unless the site is remote}
                     Next: {type: string}
                     Frozen: {type: string, description: Reason that no new change may start or an empty string}
                     Attention:

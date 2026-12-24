@@ -1,0 +1,143 @@
+#!/bin/sh
+# A head office with the database and management, and a branch with DNS, DHCP
+# and a site worker. Run after ./lab/run managed, then finish with ./lab/run
+# clean. The office container joins the same internal network and has no way to
+# reach the branch's servers except through the worker.
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+./lab/run verify
+branch=zonectl-ddi-service
+office=zonectl-ddi-office
+device=zonectl-ddi-device
+net=zonectl-ddi-v1
+docker run -d --pull never --name "$office" --label org.zonectl.lab=isolated-v1 --network "$net" --ip 198.51.100.20 zonectl-lab:bookworm >/dev/null
+docker exec "$office" sh -c 'test -z "$(ip -4 route show default; ip -6 route show default)"'
+docker cp lab "$office:/lab"
+docker cp build/zonectl-linux "$office:/usr/local/bin/zonectl"
+# The branch keeps its servers and loses its own management and database.
+docker exec "$branch" sh -ec 'kill "$(cat /run/api.pid)"; sleep 1; pg_ctlcluster 15 main stop; ! curl -s http://127.0.0.1:8771/ >/dev/null'
+docker exec "$branch" tar -C /run -cf - zc/config zc/netops zc/developer zc/reviewer zc/client | docker exec -i "$office" tar -C /run -xf -
+docker exec -i "$office" sh -es <<'INNER'
+umask 077
+useradd --system zonectl_runtime
+mkdir -p /run/pki; cd /run/pki
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=lab-ca -keyout ca.key -out ca.crt 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=office -keyout db.key -out db.csr 2>/dev/null
+echo 'subjectAltName=IP:198.51.100.20' >san
+openssl x509 -req -in db.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile san -out db.crt 2>/dev/null
+install -o postgres -g postgres -m 600 db.key /etc/postgresql/15/main/server.key
+install -o postgres -g postgres -m 644 db.crt /etc/postgresql/15/main/server.crt
+cat >>/etc/postgresql/15/main/postgresql.conf <<END
+listen_addresses = '198.51.100.20'
+ssl = on
+ssl_cert_file = '/etc/postgresql/15/main/server.crt'
+ssl_key_file = '/etc/postgresql/15/main/server.key'
+password_encryption = 'scram-sha-256'
+END
+echo 'hostssl zonectl worker_bench 198.51.100.10/32 scram-sha-256' >>/etc/postgresql/15/main/pg_hba.conf
+pg_ctlcluster 15 main start
+runuser -u postgres -- createdb zonectl
+sql(){ runuser -u postgres -- psql -qXAt -v ON_ERROR_STOP=1 -d zonectl; }
+zonectl schema | sql
+zonectl update-sql | sql
+python3 - <<'PY'
+import json
+c=json.load(open('/run/zc/config')); c['Remote']=True
+json.dump(c,open('/run/zc/config','w'))
+PY
+zonectl worker-sql /run/zc/config worker_bench | sql
+openssl rand -hex 24 | tr -d '\n' >/run/pki/password
+printf "ALTER ROLE worker_bench PASSWORD '%s';\n" "$(cat /run/pki/password)" | sql
+chown zonectl_runtime /run/zc /run/zc/config
+sh /lab/api
+for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+if zonectl refresh /lab/plan.csv >/run/x 2>&1; then exit 1; fi
+grep -q 'not connected' /run/x
+zonectl overview | jq -e '.[0].Worker=="absent"' >/dev/null
+test ! -e /run/zc/writer.sock
+echo 'PASS the office has no DNS or DHCP access, and it says that the branch worker is missing'
+INNER
+docker exec "$office" cat /run/pki/ca.crt | docker exec -i "$branch" sh -c 'cat >/run/zc/office-ca.crt; chmod 644 /run/zc/office-ca.crt'
+docker exec "$office" cat /run/pki/password | docker exec -i "$branch" sh -c 'umask 077; { printf "198.51.100.20:5432:zonectl:worker_bench:"; cat; echo; } >/run/zc/pgpass; chown zonectl_runtime /run/zc/pgpass /run/zc/config'
+docker exec -i "$branch" sh -es <<'INNER'
+cat >/run/worker.sh <<'END'
+runuser -u zonectl_runtime -- env ZONECTL_DB='host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt passfile=/run/zc/pgpass connect_timeout=5' zonectl worker /run/zc/config >>/run/worker.log 2>&1 &
+echo $! >/run/api.pid
+END
+sh /run/worker.sh
+INNER
+at_office(){ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$office" sh -es; }
+at_office <<'INNER'
+umask 077
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+for i in $(seq 1 20); do if zonectl overview | jq -e '.[0].Worker=="connected"' >/dev/null; then break; fi; sleep 1; done
+zonectl refresh /lab/plan.csv | jq -e '(.Snapshot.Sources|length)==4 and all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
+as developer request /lab/request.json | jq '{ID:.Plan.ID,Revision}' >/run/approve
+if as developer apply /run/approve >/dev/null 2>&1; then exit 1; fi
+as reviewer approve /run/approve >/dev/null
+INNER
+# The worker dies right after the branch's DNS server accepted the A record.
+docker exec "$branch" touch /run/interrupt-after-A
+at_office <<'INNER'
+if zonectl apply /run/approve >/run/x 2>&1; then echo 'a dead worker succeeded'; exit 1; fi
+zonectl changes | jq -e '.[0].State=="publishing-A"' >/dev/null
+INNER
+docker exec "$branch" sh -c 'test ! -e /run/interrupt-after-A; ! pgrep -x zonectl >/dev/null; sh /run/worker.sh'
+at_office <<'INNER'
+begin=$(date +%s)
+for i in $(seq 1 60); do if zonectl apply /run/approve >/run/x 2>&1; then break; fi; sleep 1; done
+jq -e '.State=="awaiting-observation"' /run/x >/dev/null
+echo "The replacement worker finished the change $(( $(date +%s)-begin )) seconds later"
+INNER
+test "$(docker exec "$branch" grep -cx 'accepted A' /run/read-trace)" = 1
+test "$(docker exec "$branch" grep -cx 'accepted PTR' /run/read-trace)" = 1
+echo 'PASS a worker died after an accepted write. Its replacement took over with a new fence and wrote nothing twice'
+# Cut the line between office and branch.
+docker network disconnect "$net" "$office"
+docker exec "$branch" sh -c 'test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50'
+docker cp lab/lease-hook "$device:/run/lease-hook"
+docker exec "$device" sh -ec 'ip -4 addr flush dev ddi0; ip link set ddi0 down; ip link set ddi0 address 02:00:00:00:00:07; ip link set ddi0 up; : >/run/observations; : >/run/client.leases'
+docker exec -d "$device" sh -ec 'echo $$ >/run/client.pid; exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/client.log 2>&1'
+docker exec "$device" sh -ec 'for i in $(seq 1 45); do if grep -q "^RENEW 192.0.2.50 " /run/observations; then break; fi; sleep 1; done; grep -q "^BOUND 192.0.2.50 " /run/observations; grep -q "^RENEW 192.0.2.50 " /run/observations; test "$(dig +short @192.0.2.10 printer-07.lab.test A)" = 192.0.2.50'
+at_office <<'INNER'
+for i in $(seq 1 40); do if zonectl overview | jq -e '.[0].Worker=="absent"' >/dev/null; then break; fi; sleep 1; done
+zonectl changes | jq -e '.[0].State=="awaiting-observation"' >/dev/null
+if zonectl device printer-07-001 >/run/x 2>&1; then exit 1; fi
+grep -q 'not connected' /run/x
+INNER
+echo 'PASS with the line cut, a client got and renewed its lease and resolved names. The office still read its history and refused live work'
+docker network connect --ip 198.51.100.20 "$net" "$office"
+at_office <<'INNER'
+for i in $(seq 1 60); do if zonectl overview | jq -e '.[0].Worker=="connected"' >/dev/null; then break; fi; sleep 1; done
+zonectl device printer-07-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
+INNER
+sleep 9 # at least one more renewal
+docker exec "$device" sh -ec '
+ set -- $(grep "^RENEW " /run/observations | tail -1)
+ bound=$(grep "^BOUND " /run/observations | tail -1 | cut -d" " -f6)
+ name=$(dig +time=2 +tries=1 +short @"$3" -x "$2")
+ jq -n --arg mac "$(cat /sys/class/net/ddi0/address)" --arg ip "$2" --arg domain "$4" --arg ns "$3" --arg name "$name" --arg a "$(dig +time=2 +tries=1 +short @"$3" "$name" A)" --argjson life "$5" --argjson bound "$bound" --argjson renewed "$6" "{Device:\$mac,Address:\$ip,Domain:\$domain,DNS:\$ns,Forward:\$a,Reverse:\$name,Lifetime:\$life,Bound:\$bound,Renewed:\$renewed,Queried:(now|floor),Location:\"bench/internal\"}"
+' | docker exec -i "$office" sh -c 'umask 077; jq -s ".[0]*.[1]" /run/approve - >/run/client-report'
+at_office <<'INNER'
+ZONECTL_TOKEN_FILE=/run/zc/client zonectl observe /run/client-report | jq -e '.State=="verified"' >/dev/null
+zonectl metrics | grep -q '^zonectl_worker_connected{.*} 1$'
+zonectl overview >/run/overview
+zonectl history | jq -e 'all(.[]|select(.Kind=="dispatch"); .Actor=="netops")' >/dev/null
+echo 'PASS the worker reconnected by itself, and the client was verified through it'
+INNER
+docker exec "$office" cat /run/overview | ruby api/response.rb overview
+# What a stolen branch login can see.
+docker exec -i "$branch" sh -es <<'INNER'
+q(){ PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt' -qXAt -v ON_ERROR_STOP=1 -c 'SET ROLE zonectl_runtime' -c "$1" 2>&1; }
+test "$(q 'SELECT count(*) FROM zonectl.worker_logins')" = 1
+test "$(q "SELECT set_config('zonectl.tenant','red',false); SELECT count(*) FROM zonectl.events" | tail -1)" = 0
+if q 'DROP TABLE zonectl.events' >/dev/null; then exit 1; fi
+if PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=disable' -c 'select 1' >/dev/null 2>&1; then echo 'accepted a connection without TLS'; exit 1; fi
+if grep -q -f /run/zc/netops /run/worker.log || grep -q 'printer-07\.lab\|192\.0\.2\.' /run/worker.log; then echo 'secret or inventory value in the worker log'; exit 1; fi
+kill "$(cat /run/api.pid)"
+echo 'PASS the branch login reaches only its own site and only over verified TLS'
+INNER
+docker rm -f "$office" >/dev/null
+./lab/run verify

@@ -16,6 +16,12 @@ import (
 type DB struct {
 	Pool  *pgxpool.Pool
 	Scope ddi.Scope
+	// Lease is set in a worker. Every write then checks that it still holds.
+	Lease Lease
+	// Remote sites have a worker, whose presence is part of their head.
+	Remote bool
+	// Leases tells that this database has the tables for workers.
+	Leases bool
 }
 type Event struct {
 	Seq                  int64
@@ -40,9 +46,10 @@ func (db DB) key() string {
 func guard(ctx context.Context, tx pgx.Tx) error {
 	var ok bool
 	err := tx.QueryRow(ctx, `SELECT current_user='zonectl_runtime' AND NOT rolsuper AND NOT rolbypassrls
- AND (SELECT count(*)=3 AND bool_and(relforcerowsecurity AND relrowsecurity AND relowner<>r.oid) FROM pg_class
+ AND NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname=session_user AND (rolsuper OR rolbypassrls))
+ AND (SELECT count(*) FILTER (WHERE relname IN ('events','claims','work'))=3 AND bool_and(relforcerowsecurity AND relrowsecurity AND relowner<>r.oid) FROM pg_class
  WHERE EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=pg_class.oid AND attname='subnet_id' AND attnotnull AND NOT attisdropped)
- AND relnamespace='zonectl'::regnamespace AND relname IN ('events','claims','work'))
+ AND relnamespace='zonectl'::regnamespace AND relname IN ('events','claims','work','jobs','site_lease'))
  FROM pg_roles r WHERE rolname=current_user`).Scan(&ok)
 	if err != nil {
 		return err
@@ -76,6 +83,16 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 			return err
 		}
 	}
+	if write && db.Lease.Fence != 0 {
+		// The site lock above keeps the lease unchanged until this commits.
+		var held bool
+		if err = tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM zonectl.site_lease WHERE holder=$1 AND fence=$2 AND until>clock_timestamp())", db.Lease.Holder, db.Lease.Fence).Scan(&held); err != nil {
+			return err
+		}
+		if !held {
+			return ErrFenced
+		}
+	}
 	if err = fn(&Tx{tx, ctx, s.Tenant, key}); err != nil {
 		return err
 	}
@@ -87,6 +104,7 @@ type Head struct {
 	Saved, Work int64
 	Freezes     []ddi.Freeze
 	Alerts      []ddi.DomainAlert
+	Worker      bool // a worker holds this remote site
 }
 
 const latestSeq = "SELECT coalesce((SELECT seq FROM zonectl.events WHERE kind=$1 ORDER BY seq DESC LIMIT 1),0)"
@@ -110,6 +128,9 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 		b.Queue(latestSeq, "refresh")
 		b.Queue(workSeq, WorkStates)
 		b.Queue(byKind, append([]string{"domain-alert"}, windowKinds...))
+		if db.Remote {
+			b.Queue(workerSeen)
+		}
 	}
 	tx, err := sites[0].Pool.Begin(ctx)
 	if err != nil {
@@ -153,6 +174,11 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 		}
 		if out[i].Alerts, err = ddi.DomainAlerts(alerts); err != nil {
 			return nil, err
+		}
+		if sites[i].Remote {
+			if err = r.QueryRow().Scan(&out[i].Worker); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, r.Close()

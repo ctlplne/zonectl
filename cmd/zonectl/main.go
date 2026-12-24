@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,9 +45,11 @@ type Server struct {
 	Login       *Login                 `json:",omitempty"`
 	// Emergency names users whose tokens are for use when the login is down.
 	Emergency []string `json:",omitempty"`
-	DB        store.DB `json:"-"`
-	cache     *siteCache
-	logins    *logins
+	// Remote sites have a worker beside their DNS and DHCP servers.
+	Remote bool     `json:",omitempty"`
+	DB     store.DB `json:"-"`
+	cache  *siteCache
+	logins *logins
 }
 type Report struct {
 	Snapshot ddi.Snapshot
@@ -108,6 +111,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, "Sign in with a valid token.")
 		return
 	}
+	s.dispatch(w, r, u)
+}
+
+// dispatch checks the role and runs one operation. A site worker enters here
+// with the user that management authenticated.
+func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 	if u.Role == monitorRole {
 		send(w, 403, "This token can only read metrics.")
 		return
@@ -123,6 +132,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	if s.Remote && slices.Contains(needsSite, r.Method+" "+r.URL.Path) {
+		s.forward(ctx, w, r, u)
+		return
+	}
+	if r.Method == http.MethodPost && slices.Contains(needsSite, "POST "+r.URL.Path) {
+		if err := s.DB.Alone(ctx); err != nil {
+			problem := "Unable to complete this operation. Check the database and scope."
+			if errors.Is(err, store.ErrFenced) {
+				problem = "A worker holds this site, so this program must not change it. Set Remote for this site and restart."
+			}
+			send(w, 503, problem)
+			return
+		}
+	}
 	var result any
 	var err error
 	switch r.Method + " " + r.URL.Path {
@@ -298,7 +321,7 @@ func run(args []string) error {
 		return errors.New("use zonectl help for available commands")
 	}
 	switch args[0] {
-	case "init", "schema", "upgrade-sql", "index-sql", "help", "--help", "-h":
+	case "init", "schema", "upgrade-sql", "index-sql", "update-sql", "worker-sql", "help", "--help", "-h":
 		return setup(args)
 	}
 	if args[0] == "login" {
@@ -306,6 +329,12 @@ func run(args []string) error {
 			return errors.New("use zonectl login NAME TOKEN_FILE")
 		}
 		return signIn(args[1], args[2], os.Stdin, os.Stderr)
+	}
+	if args[0] == "worker" {
+		if len(args) < 2 {
+			return errors.New("provide one server configuration for each site")
+		}
+		return runWorker(args[1:])
 	}
 	if args[0] == "serve" {
 		if len(args) < 2 {

@@ -1,0 +1,51 @@
+-- Remote site workers. Safe to repeat. Run as the bootstrap administrator. It
+-- briefly locks the zonectl tables.
+BEGIN;
+CREATE TABLE IF NOT EXISTS zonectl.site_lease (
+ tenant text NOT NULL, scope text NOT NULL,
+ subnet_id bigint NOT NULL DEFAULT nullif(current_setting('zonectl.subnet_id',true),'')::bigint,
+ holder text NOT NULL, fence bigint NOT NULL, until timestamptz NOT NULL,
+ PRIMARY KEY (tenant,scope,subnet_id)
+);
+CREATE TABLE IF NOT EXISTS zonectl.jobs (
+ seq bigint GENERATED ALWAYS AS IDENTITY,
+ tenant text NOT NULL, scope text NOT NULL,
+ subnet_id bigint NOT NULL DEFAULT nullif(current_setting('zonectl.subnet_id',true),'')::bigint,
+ id text NOT NULL, actor text NOT NULL, role text NOT NULL,
+ method text NOT NULL, target text NOT NULL, body bytea NOT NULL,
+ created timestamptz NOT NULL DEFAULT clock_timestamp(), expires timestamptz NOT NULL,
+ fence bigint, code int, reply bytea, finished timestamptz,
+ PRIMARY KEY (tenant,scope,subnet_id,id)
+);
+CREATE INDEX IF NOT EXISTS jobs_by_age ON zonectl.jobs (tenant,scope,subnet_id,seq);
+-- A login listed here can only ever reach the one site named beside it, no
+-- matter which scope it asks for.
+CREATE TABLE IF NOT EXISTS zonectl.worker_logins (
+ login name PRIMARY KEY, tenant text NOT NULL, scope text NOT NULL, subnet_id bigint NOT NULL
+);
+DO $$
+DECLARE t text;
+BEGIN
+ FOREACH t IN ARRAY ARRAY['site_lease','jobs','worker_logins'] LOOP
+  EXECUTE format('ALTER TABLE zonectl.%I ENABLE ROW LEVEL SECURITY',t);
+  EXECUTE format('ALTER TABLE zonectl.%I FORCE ROW LEVEL SECURITY',t);
+ END LOOP;
+ DROP POLICY IF EXISTS own_login ON zonectl.worker_logins;
+ CREATE POLICY own_login ON zonectl.worker_logins FOR SELECT TO zonectl_runtime USING (login=session_user);
+ FOREACH t IN ARRAY ARRAY['site_lease','jobs'] LOOP
+  EXECUTE format('DROP POLICY IF EXISTS scope_guard ON zonectl.%I',t);
+  EXECUTE format('CREATE POLICY scope_guard ON zonectl.%I FOR ALL TO zonectl_runtime USING (
+      tenant=current_setting(''zonectl.tenant'',true) AND scope=current_setting(''zonectl.scope'',true)
+      AND subnet_id=nullif(current_setting(''zonectl.subnet_id'',true),'''')::bigint)',t);
+ END LOOP;
+ FOREACH t IN ARRAY ARRAY['events','claims','work','site_lease','jobs'] LOOP
+  EXECUTE format('DROP POLICY IF EXISTS worker_guard ON zonectl.%I',t);
+  EXECUTE format('CREATE POLICY worker_guard ON zonectl.%I AS RESTRICTIVE FOR ALL TO zonectl_runtime USING (
+      NOT EXISTS (SELECT FROM zonectl.worker_logins)
+      OR (tenant,scope,subnet_id) IN (SELECT w.tenant,w.scope,w.subnet_id FROM zonectl.worker_logins w))',t);
+ END LOOP;
+END $$;
+GRANT SELECT,INSERT,UPDATE ON zonectl.site_lease TO zonectl_runtime;
+GRANT SELECT,INSERT,UPDATE,DELETE ON zonectl.jobs TO zonectl_runtime;
+GRANT SELECT ON zonectl.worker_logins TO zonectl_runtime;
+COMMIT;

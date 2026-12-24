@@ -25,6 +25,7 @@ var metricHelp = [][3]string{
 	{"zonectl_changes", "gauge", "Device changes in each state."},
 	{"zonectl_waiting", "gauge", "Changes that wait for each role."},
 	{"zonectl_domain_problems", "gauge", "Open problems of registered domains at each level."},
+	{"zonectl_worker_connected", "gauge", "1 if the worker of a remote site is connected."},
 	{"zonectl_frozen", "gauge", "1 while new changes are frozen."},
 	{"zonectl_pool_addresses", "gauge", "Addresses in the dynamic pools of the saved observation."},
 	{"zonectl_pool_leases", "gauge", "Active leases in the dynamic pools at the time of the saved observation."},
@@ -55,6 +56,9 @@ func (s siteSummary) samples() []sample {
 	}
 	add := func(name, more string, v float64) { out = append(out, sample{name, site + more, v}) }
 	add("zonectl_frozen", "", bit(s.Frozen != ""))
+	if s.Worker != "" {
+		add("zonectl_worker_connected", "", bit(s.Worker == "connected"))
+	}
 	for state, n := range s.Changes {
 		add("zonectl_changes", ",state="+quoteLabel(state), float64(n))
 	}

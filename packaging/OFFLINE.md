@@ -32,7 +32,7 @@ The package holds the operator guide at `/usr/share/zonectl/README.md`. Follow i
 2. Freeze changes, wait until no change is in progress, and stop zonectl. DNS and DHCP keep working.
 3. Back up the database, the site configuration and the credential files.
 4. Install the new form over the old one and start zonectl.
-5. Run `zonectl index-sql` as the guide describes. Compare the history with the one from before.
+5. Run `zonectl update-sql` as the guide describes. Compare the history with the one from before.
 
 To go back while the database schema is unchanged, stop zonectl and install the old form again. If the release notes name a schema change, restore the backup from step 3 as well, and compare live DNS and DHCP with the history before you allow changes.
 

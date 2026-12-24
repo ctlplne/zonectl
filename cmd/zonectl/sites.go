@@ -56,7 +56,11 @@ type siteEntry struct {
 
 func siteID(s ddi.Scope) string { return ddi.Fingerprint(s)[:12] }
 
-func loadServer(path string) (*Server, error) {
+// loadServer reads one site. Management of a remote site has no use for the
+// credential files, so only a program at the site checks them.
+func loadServer(path string) (*Server, error) { return loadSite(path, false) }
+
+func loadSite(path string, atSite bool) (*Server, error) {
 	data, err := secret.ReadSettings(path)
 	if err != nil {
 		return nil, err
@@ -83,8 +87,10 @@ func loadServer(path string) (*Server, error) {
 	for _, h := range s.Webhooks {
 		files = append(files, h.SecretFile)
 	}
-	if err = secret.Check(files...); err != nil {
-		return nil, err
+	if atSite || !s.Remote {
+		if err = secret.Check(files...); err != nil {
+			return nil, err
+		}
 	}
 	if len(s.Users) == 0 {
 		return nil, errors.New("no operators configured")
@@ -359,37 +365,34 @@ func databaseLimit(ctx context.Context, conf *pgxpool.Config) (int, error) {
 	return n * 4 / 5, err
 }
 
-func serve(paths []string) error {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+func loadServers(paths []string, atSite bool) ([]*Server, error) {
 	var servers []*Server
 	for _, path := range paths {
-		s, err := loadServer(path)
+		s, err := loadSite(path, atSite)
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		servers = append(servers, s)
 	}
-	estate, err := newEstate(servers)
-	if err != nil {
-		return err
-	}
-	ctx := context.Background()
+	return servers, nil
+}
+
+// openPool connects with up to want connections, within what the database
+// allows. An explicit pool_max_conns stays as the operator set it.
+func openPool(ctx context.Context, want int) (*pgxpool.Pool, error) {
 	conf, err := pgxpool.ParseConfig(os.Getenv("ZONECTL_DB"))
 	if err != nil {
-		return errors.New("invalid database config")
+		return nil, errors.New("invalid database config")
 	}
-	// Keep connections beyond every site's limit for readiness checks and
-	// cross-site reads. An
-	// explicit pool_max_conns stays as the operator set it.
-	hooks := 0
-	for _, s := range servers {
-		hooks += len(s.Webhooks)
+	// A worker logs in with its own name, which the database ties to one site.
+	conf.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		_, err := c.Exec(ctx, "SET ROLE zonectl_runtime")
+		return err
 	}
 	if !strings.Contains(os.Getenv("ZONECTL_DB"), "pool_max_conns") {
-		want := siteSlots*len(servers) + overviewReads + hooks + 1
 		allowed, err := databaseLimit(ctx, conf)
 		if err != nil {
-			return errors.New("check database availability, runtime identity and isolation policies")
+			return nil, errors.New("check database availability, runtime identity and isolation policies")
 		}
 		conf.MaxConns = int32(max(4, min(want, allowed)))
 		if allowed < want {
@@ -398,13 +401,48 @@ func serve(paths []string) error {
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, conf)
 	if err != nil {
-		return errors.New("invalid database config")
+		return nil, errors.New("invalid database config")
+	}
+	return pool, nil
+}
+
+func serve(paths []string) error {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	servers, err := loadServers(paths, false)
+	if err != nil {
+		return err
+	}
+	estate, err := newEstate(servers)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	// Keep connections beyond every site's limit for readiness checks and
+	// cross-site reads.
+	hooks := 0
+	for _, s := range servers {
+		hooks += len(s.Webhooks)
+	}
+	pool, err := openPool(ctx, siteSlots*len(servers)+overviewReads+hooks+1)
+	if err != nil {
+		return err
 	}
 	defer pool.Close()
 	for _, s := range servers {
-		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool}
+		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool, Remote: s.Remote}
 		if err = s.DB.Do(ctx, false, func(*store.Tx) error { return nil }); err != nil {
 			return errors.New("check database availability, runtime identity and isolation policies")
+		}
+		// One subnet has one writer. A worker and direct management of the same
+		// site would undo each other.
+		held := false
+		err = s.DB.Do(ctx, false, func(t *store.Tx) (e error) { held, e = t.Worker(); return e })
+		s.DB.Leases = err == nil
+		switch {
+		case s.Remote && err != nil:
+			return errors.New("a remote site needs the tables from zonectl update-sql")
+		case !s.Remote && err == nil && held:
+			return errors.New("a worker holds site " + s.Provider.Scope.Site + ". Set Remote for it, or stop the worker")
 		}
 	}
 	estate.ready = func(ctx context.Context) error {
@@ -413,6 +451,9 @@ func serve(paths []string) error {
 	for _, site := range estate.sites {
 		for _, h := range site.Webhooks {
 			go site.deliver(ctx, h)
+		}
+		if site.Remote {
+			continue // The worker runs schedules and domain checks.
 		}
 		go site.domainWatch(ctx, site.slots, domainTick)
 		if site.Execution.Exclusive {

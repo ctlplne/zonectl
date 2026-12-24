@@ -187,6 +187,9 @@ func (s *Server) scheduler(ctx context.Context, slot chan struct{}, every time.D
 func (s *Server) runDue(ctx context.Context, now time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	if err := s.DB.Alone(ctx); err != nil {
+		return errors.New("a worker holds this site, or the database is unavailable")
+	}
 	var list []ddi.Schedule
 	var hold string
 	err := s.DB.Do(ctx, false, func(t *store.Tx) error {

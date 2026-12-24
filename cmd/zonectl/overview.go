@@ -33,6 +33,7 @@ type siteSummary struct {
 	Changes   map[string]int
 	Attention []ddi.Attention
 	Frozen    string
+	Worker    string // empty, connected or absent
 	Next      string
 
 	complete     bool
@@ -57,10 +58,10 @@ const unreadable = "This site could not be read. Its data is missing here."
 
 func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *store.Head) siteSummary {
 	last, work, ok := s.current(head)
-	frozenBy := ""
+	frozenBy, held := "", false
 	var alerts []ddi.DomainAlert
 	if ok {
-		alerts = head.Alerts
+		alerts, held = head.Alerts, head.Worker
 		if f := ddi.Active(head.Freezes, now); f != nil {
 			frozenBy = frozen(f)
 		}
@@ -75,12 +76,23 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 		if alerts, err = t.DomainAlerts(); err != nil {
 			return err
 		}
+		if s.Remote {
+			if held, err = t.Worker(); err != nil {
+				return err
+			}
+		}
 		frozenBy, err = blocked(t, now)
 		return err
 	}); err != nil {
 		return siteSummary{siteEntry: e, Problem: unreadable, Changes: map[string]int{}, Attention: []ddi.Attention{}, Next: "Check the database, then reload."}
 	}
 	out := siteSummary{siteEntry: e, Changes: work.states, Attention: []ddi.Attention{}, Frozen: frozenBy}
+	if s.Remote {
+		out.Worker = "absent"
+		if held {
+			out.Worker = "connected"
+		}
+	}
 	for _, j := range work.jobs {
 		if a, ok := j.Plan.Next(j.State, now); ok {
 			out.Attention = append(out.Attention, a)
@@ -110,6 +122,8 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 		out.Held = len(snap.IPAM.Occupied)
 	}
 	switch {
+	case out.Worker == "absent":
+		out.Next = "The worker of this site is not connected. Saved data stays readable. Live checks and changes wait for it."
 	case !last.complete:
 		out.Next = "The last read was incomplete. Check the sources and save again."
 	case len(out.Attention) > 0:

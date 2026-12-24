@@ -1,0 +1,270 @@
+//go:build db
+
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"zonectl/internal/store"
+)
+
+// admin runs SQL as the bootstrap administrator.
+func admin(t *testing.T, pool *pgxpool.Pool, sql string) string {
+	t.Helper()
+	cmd := exec.Command("psql", "-qXAt", "-v", "ON_ERROR_STOP=1", "-h", pool.Config().ConnConfig.Host, "-U", "postgres", "-d", "postgres")
+	cmd.Stdin = strings.NewReader(sql)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatal(err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// login connects as another database user, like a worker does.
+func login(t *testing.T, pool *pgxpool.Pool, user string) *pgxpool.Pool {
+	t.Helper()
+	conf := pool.Config().Copy()
+	conf.ConnConfig.User = user
+	conf.AfterConnect = func(ctx context.Context, c *pgx.Conn) error {
+		_, err := c.Exec(ctx, "SET ROLE zonectl_runtime")
+		return err
+	}
+	out, err := pgxpool.NewWithConfig(t.Context(), conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(out.Close)
+	return out
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for range 200 {
+		if ok() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("no ", what)
+}
+
+func TestSiteWorkers(t *testing.T) {
+	b := newBench(t)
+	pool := b.DB.Pool
+	admin(t, pool, store.Update) // safe to repeat
+	sql, err := store.WorkerLogin(b.Provider.Scope, "worker_bench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin(t, pool, sql)
+	for _, bad := range []string{"", "a", "zonectl_runtime", "x; DROP", "pg_site", "Upper"} {
+		if _, err := store.WorkerLogin(b.Provider.Scope, bad); err == nil {
+			t.Error("accepted login", bad)
+		}
+	}
+
+	// The worker has the providers. Management has only the database.
+	site := *b.Server
+	site.DB = store.DB{Scope: b.Provider.Scope, Pool: login(t, pool, "worker_bench")}
+	b.Remote, b.DB.Remote = true, true
+	b.Provider.Socket, b.Provider.Cloud = "/nonexistent", nil
+	start := func(s Server, name string) (stop func()) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { s.keep(ctx, name, 20*time.Millisecond); close(done) }()
+		return func() { cancel(); <-done }
+	}
+	present := func() (ok bool) {
+		b.DB.Do(t.Context(), false, func(tx *store.Tx) (e error) { ok, e = tx.Worker(); return e })
+		return ok
+	}
+	jobs := func() string { return admin(t, pool, "SELECT count(*) FROM zonectl.jobs") }
+
+	if out := b.do("developer", "request", obj{"ID": "printer-07-001", "Request": obj{"Name": "printer-07.lab.test", "Device": "02:00:00:00:00:07", "Owner": "Facilities", "Reason": "test", "RetireOn": "2099-01-01"}}, 503, nil); !strings.Contains(out, "not connected") || jobs() != "0" {
+		t.Fatal(out, jobs())
+	}
+	b.do("netops", "changes", nil, 200, nil) // saved data needs no worker
+
+	stopA := start(site, "worker-a")
+	waitFor(t, "worker", present)
+	w := b.approved("printer-07-001", "07")
+	decision := obj{"ID": w.Plan.ID, "Revision": w.Revision}
+	b.do("developer", "apply", decision, 403, nil) // the site checks roles as well
+	b.do("netops", "apply", decision, 200, &w)
+	if w.State != "awaiting-observation" || b.values("printer-07.lab.test.") != "192.0.2.50" || jobs() != "0" {
+		t.Fatal(w.State, jobs())
+	}
+	if h := b.do("netops", "history", nil, 200, nil); !strings.Contains(h, `"Actor":"netops","Kind":"dispatch"`) {
+		t.Fatal("the change is not recorded under the operator's name")
+	}
+
+	// A second worker stands by and cannot act beside the first one.
+	if _, err := site.DB.Acquire(t.Context(), "worker-b"); !errors.Is(err, store.ErrFenced) {
+		t.Fatal("two workers for one site", err)
+	}
+	// Management that still thinks it owns the servers must not act either.
+	own := site
+	direct := &bench{t: t, Server: &own, tokens: b.tokens}
+	direct.DB = store.DB{Scope: b.Provider.Scope, Pool: pool, Leases: true}
+	if out := direct.do("netops", "apply", decision, 503, nil); !strings.Contains(out, "worker holds this site") {
+		t.Fatal(out)
+	}
+	if err := direct.runDue(t.Context(), time.Now()); err == nil {
+		t.Fatal("a second scheduler ran beside the worker")
+	}
+	stopB := start(site, "worker-b")
+	stopA()
+	waitFor(t, "replacement", present)
+	if admin(t, pool, "SELECT holder||fence FROM zonectl.site_lease") != "worker-b2" {
+		t.Fatal(admin(t, pool, "SELECT holder||fence FROM zonectl.site_lease"))
+	}
+	b.approved("printer-08-001", "08")
+	stopB()
+
+	// A worker that lost its lease can neither record nor finish anything.
+	old := site.DB
+	if old.Lease, err = old.Acquire(t.Context(), "stalled"); err != nil {
+		t.Fatal(err)
+	}
+	put := func(id, who, role, method, target, body string) {
+		t.Helper()
+		if err := b.DB.Do(t.Context(), true, func(tx *store.Tx) error {
+			return tx.Submit(store.Job{ID: id, Actor: who, Role: role, Method: method, Target: target, Body: []byte(body)}, time.Minute)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("job-1", "netops", "operator", "GET", "/v1/device?id=printer-07-001", "")
+	var job store.Job
+	if err := old.Do(t.Context(), true, func(tx *store.Tx) (e error) { job, _, e = tx.Take(old.Lease.Fence); return e }); err != nil || job.ID != "job-1" {
+		t.Fatal(job, err)
+	}
+	admin(t, pool, "UPDATE zonectl.site_lease SET until=now()-interval '1 second'")
+	for name, f := range map[string]func(*store.Tx) error{
+		"event":  func(tx *store.Tx) error { return tx.Append("netops", "dispatch", rand.Text(), obj{"ID": "late"}) },
+		"answer": func(tx *store.Tx) error { return tx.Finish("job-1", old.Lease.Fence, 200, nil) },
+	} {
+		if err := old.Do(t.Context(), true, f); !errors.Is(err, store.ErrFenced) {
+			t.Fatal("a stalled worker stored an", name, err)
+		}
+	}
+	stopC := start(site, "worker-c") // it repeats the unfinished job
+	waitFor(t, "repeated job", func() bool {
+		return admin(t, pool, "SELECT code FROM zonectl.jobs WHERE id='job-1'") == "200"
+	})
+	// Only listed operations run at a site, whatever is in the queue.
+	put("job-2", "netops", "operator", "POST", "/v1/freeze", `{"ID":"freeze-01"}`)
+	put("job-3", "netops", "operator", "GET", "/v1/history", "")
+	put("job-4", "prometheus", monitorRole, "GET", "/v1/export", "")
+	waitFor(t, "refusals", func() bool {
+		return admin(t, pool, "SELECT string_agg(code::text,',' ORDER BY id) FROM zonectl.jobs WHERE id>'job-1'") == "400,400,403"
+	})
+	stopC()
+
+	// Work that nobody started disappears, and the queue has a limit.
+	admin(t, pool, "DELETE FROM zonectl.jobs; UPDATE zonectl.site_lease SET until=now()+interval '1 hour'")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	b.t.Run("abandoned", func(t *testing.T) {
+		r, rec := request("POST", "/v1/apply", b.tokens["netops"], `{"ID":"printer-08-001"}`)
+		b.ServeHTTP(rec, r.WithContext(ctx))
+		if rec.Code != 503 || !strings.Contains(rec.Body.String(), "Nothing was changed") || jobs() != "0" {
+			t.Fatal(rec.Code, rec.Body, jobs())
+		}
+	})
+	for range 100 {
+		put(rand.Text(), "netops", "operator", "GET", "/v1/export", "")
+	}
+	if out := b.do("netops", "export", nil, 503, nil); !strings.Contains(out, "Too many") {
+		t.Fatal(out)
+	}
+	admin(t, pool, "UPDATE zonectl.jobs SET expires=now()-interval '1 hour'")
+	put("fresh", "netops", "operator", "GET", "/v1/export", "")
+	if jobs() != "1" {
+		t.Fatal("old work stays in the queue", jobs())
+	}
+}
+
+func TestWorkerLoginReachesOneSite(t *testing.T) {
+	b := newBench(t)
+	pool := b.DB.Pool
+	other := b.Provider.Scope
+	other.Tenant = "rival"
+	secret := func(tx *store.Tx) error { return tx.Append("ops", "refresh", rand.Text(), obj{"Secret": "rival data"}) }
+	if err := (store.DB{Scope: other, Pool: pool}).Do(t.Context(), true, secret); err != nil {
+		t.Fatal(err)
+	}
+	for scope, name := range map[string]string{"demo": "worker_demo", "rival": "worker_rival"} {
+		s := b.Provider.Scope
+		s.Tenant = scope
+		sql, _ := store.WorkerLogin(s, name)
+		admin(t, pool, sql)
+	}
+	stolen := login(t, pool, "worker_demo")
+	count := func(p *pgxpool.Pool, tenant string) (n int) {
+		s := b.Provider.Scope
+		s.Tenant = tenant
+		if err := (store.DB{Scope: s, Pool: p}).Do(t.Context(), false, func(tx *store.Tx) error {
+			return tx.QueryRow(t.Context(), "SELECT count(*) FROM zonectl.events").Scan(&n)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if count(pool, "rival") != 1 || count(stolen, "rival") != 0 || count(stolen, "demo") != 1 {
+		t.Fatal("wrong isolation", count(pool, "rival"), count(stolen, "rival"), count(stolen, "demo"))
+	}
+	rival := store.DB{Scope: other, Pool: stolen}
+	if err := rival.Do(t.Context(), true, secret); err == nil {
+		t.Fatal("wrote into another tenant")
+	}
+	if _, err := rival.Acquire(t.Context(), "x"); err == nil {
+		t.Fatal("took another tenant's site")
+	}
+	if err := rival.Do(t.Context(), true, func(tx *store.Tx) error { return tx.Submit(store.Job{ID: "x"}, time.Minute) }); err == nil {
+		t.Fatal("queued work for another tenant")
+	}
+	conn, err := stolen.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var seen int
+	conn.QueryRow(t.Context(), "SELECT count(*) FROM zonectl.worker_logins").Scan(&seen)
+	if seen != 1 {
+		t.Fatal("sees other logins", seen)
+	}
+	for _, sql := range []string{"DELETE FROM zonectl.worker_logins", "UPDATE zonectl.worker_logins SET tenant='rival'", "INSERT INTO zonectl.worker_logins VALUES ('x','rival','x',1)", "SET ROLE postgres", "SET SESSION AUTHORIZATION postgres",
+		"DROP POLICY worker_guard ON zonectl.events", "ALTER TABLE zonectl.events DISABLE ROW LEVEL SECURITY"} {
+		if _, err := conn.Exec(t.Context(), sql); err == nil {
+			t.Error("allowed", sql)
+		}
+	}
+	// A session that could return to an administrator role is refused.
+	if err := (store.DB{Scope: b.Provider.Scope, Pool: login(t, pool, "postgres")}).Do(t.Context(), false, func(*store.Tx) error { return nil }); err == nil {
+		t.Fatal("accepted a superuser session")
+	}
+	// A database without the new tables keeps working for direct sites.
+	admin(t, pool, "DROP TABLE zonectl.jobs, zonectl.site_lease; DROP TABLE zonectl.worker_logins CASCADE")
+	b.do("netops", "changes", nil, 200, nil)
+	admin(t, pool, store.Update)
+	if count(pool, "demo") != 1 {
+		t.Fatal("the update lost data")
+	}
+}
+
+func request(method, path, token, body string) (*http.Request, *httptest.ResponseRecorder) {
+	r := httptest.NewRequest(method, "http://"+endpoint+path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+token)
+	return r, httptest.NewRecorder()
+}
