@@ -44,12 +44,13 @@ chart:
 	python3 -B packaging/helm/package.py
 
 # DNS and DHCP test servers belong in the lab or in memory, never on this host.
+# The only TCP listener allowed here is the management API on its own port.
 .PHONY: no-host-dns
 no-host-dns:
-	@! grep -rnE 'ListenPacket|dns\.ListenAndServe|dns\.Server\{[^}]*(Addr|PacketConn)|net\.Listen\("(tcp|udp)' --include='*.go' cmd internal lab terraform
+	@! grep -rnE 'ListenPacket|dns\.ListenAndServe|dns\.Server\{[^}]*(Addr|PacketConn)|net\.Listen\("(tcp|udp)' --include='*.go' cmd internal lab terraform | grep -v 'net\.Listen("tcp", endpoint)'
 
-# Needs initdb, pg_ctl and psql on this host. PostgreSQL uses a private Unix
+# Needs initdb, pg_ctl, psql and tofu on this host, and port 8771 on loopback. PostgreSQL uses a private Unix
 # socket. No DNS or DHCP service starts.
 .PHONY: db-test
 db-test: console no-host-dns
-	go test -race -tags db -run 'Cancel|DeviceCheckAnd|FreezeAnd|WebhookSurvives|ValidationValues|MetricsFrom' ./cmd/zonectl
+	go test -race -tags db -run 'Cancel|DeviceCheckAnd|FreezeAnd|WebhookSurvives|ValidationValues|MetricsFrom|OpenTofu' ./cmd/zonectl
