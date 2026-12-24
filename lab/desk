@@ -75,6 +75,10 @@ def station(site, browser, action):
     if mac not in ('02:00:00:00:00:07', '02:00:00:00:00:08'):
         raise ValueError('A printer must be connected first.')
     # Select a single already-published change. Never approve, apply or upload here.
+    ready = subprocess.run(['docker', 'exec', '-e', 'ZONECTL_TOKEN_FILE=/run/zc/netops', site, 'sh', '-ec',
+        'zonectl changes | jq -e --arg mac "$1" \'any(.[]; .State=="awaiting-observation" and .Plan.Claim.Device==$mac)\'', 'sh', mac], stdout=subprocess.DEVNULL)
+    if ready.returncode:
+        raise ValueError('printer-'+mac[-2:]+' has no published change that waits for a client check. Request, approve and apply it on the page first.')
     docker('exec', '-e', 'ZONECTL_TOKEN_FILE=/run/zc/netops', site, 'sh', '-ec', """
         umask 077
         zonectl changes >/run/desk-changes

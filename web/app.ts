@@ -138,6 +138,7 @@ function signedIn(text:string){
 function resetSite(){
  session++
  drafts.clear()
+ freezes=[]
  resetMove()
  resetCapacity()
  resetSearch()
@@ -602,18 +603,38 @@ function keepFocus(){
   if(now&&now!==old){now.focus();now.setSelectionRange(at,at)}
  }
 }
+// A freeze starts and ends by the clock, so its text must not wait for a reload.
+let freezes:FreezeEntry[]=[]
+function drawFreezeNow(){
+ const now=Date.now(),open=freezes.filter(f=>!f.LiftedBy)
+ const active=open.filter(f=>Date.parse(f.From)<=now&&now<Date.parse(f.Until)).sort((a,b)=>Date.parse(b.Until)-Date.parse(a.Until))[0]
+ const next=open.filter(f=>Date.parse(f.From)>now).sort((a,b)=>Date.parse(a.From)-Date.parse(b.From))[0]
+ el('freeze-now').textContent=active?'New changes are frozen until '+active.Until+'. '+active.Reason:next?'No freeze is in force now. The next one starts at '+next.From+'. '+next.Reason:'No freeze is in force.'
+ document.querySelectorAll<HTMLElement>('[data-freeze]').forEach(x=>{
+  const f=freezes.find(f=>f.ID===x.dataset.freeze)
+  if(f&&!f.LiftedBy)x.textContent=Date.parse(f.From)>now?'Planned':now<Date.parse(f.Until)?'In force':'Ended'
+ })
+}
+setInterval(drawFreezeNow,5000)
 async function drawWindows(role:string){
  const w=await api('windows') as WindowReport
- const next=w.Freezes.find(f=>!f.LiftedBy&&Date.parse(f.From)>Date.parse(w.Now))
- el('freeze-now').textContent=w.Active?'New changes are frozen until '+w.Active.Until+'. '+w.Active.Reason:next?'No freeze is in force now. The next one starts at '+next.From+'. '+next.Reason:'No freeze is in force.'
+ freezes=w.Freezes
+ drawFreezeNow()
  el('freeze-panel').hidden=!['operator','approver'].includes(role)
- const freezes=w.Freezes.filter(f=>f.LiftedBy||Date.parse(f.Until)>Date.parse(w.Now)).slice(-20)
+ const shown=w.Freezes.filter(f=>f.LiftedBy||Date.parse(f.Until)>Date.parse(w.Now)).slice(-20)
  const refocus=keepFocus()
  el('freeze-list').replaceChildren()
- if(freezes.length){
-  table('freeze-list',['Freeze','Reason','Set by','Status'],freezes.map(f=>[f.From+'\n'+f.Until,f.Reason,f.By,f.LiftedBy?'Lifted by '+f.LiftedBy+'\n'+f.LiftedCause:Date.parse(f.From)>Date.parse(w.Now)?'Planned':'In force']))
+ if(shown.length){
+  table('freeze-list',['Freeze','Reason','Set by','Status'],shown.map(f=>[f.From+'\n'+f.Until,f.Reason,f.By,f.LiftedBy?'Lifted by '+f.LiftedBy+'\n'+f.LiftedCause:Date.parse(f.From)>Date.parse(w.Now)?'Planned':'In force']))
   const rows=el('freeze-list').querySelectorAll<HTMLTableRowElement>('tbody tr')
-  freezes.forEach((f,i)=>{
+  shown.forEach((f,i)=>{
+   if(!f.LiftedBy){
+    // Only this part changes with the clock. The button beside it stays.
+    const state=document.createElement('span')
+    state.dataset.freeze=f.ID
+    state.textContent=rows[i].cells[3].textContent
+    rows[i].cells[3].replaceChildren(state)
+   }
    if(f.LiftedBy||role!=='approver')return
    const {field,wrap}=textField('Reason to lift','lift/'+f.ID)
    const button=document.createElement('button')

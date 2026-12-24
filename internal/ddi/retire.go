@@ -208,7 +208,11 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 	}
 	for _, l := range s.Network.Leases {
 		if l.Device == p.Claim.Device && l.State == 0 && l.End > now.Unix() {
-			h.Notes = append(h.Notes, "The old device was still connected, at "+l.Address+", when this was checked. Turn it off, or request it again if it stays.")
+			if l.Address == p.Claim.Address {
+				h.Notes = append(h.Notes, "The old device still uses this address. Turn it off, or request it again if it stays.")
+			} else {
+				h.Notes = append(h.Notes, "The old device is still online and has moved to "+l.Address+". That does not affect "+p.Claim.Address+". Request the device again if it stays.")
+			}
 		}
 		if l.Address != p.Claim.Address {
 			continue
