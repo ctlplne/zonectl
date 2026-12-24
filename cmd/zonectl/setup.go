@@ -27,6 +27,7 @@ Installation
 
 Operator commands use ZONECTL_TOKEN_FILE or --token-stdin before the command.
 Use - for an input file to read the body from stdin after any token line.
+  overview | find TERM (every site your token can use)
   sites (set ZONECTL_SITE to an ID when your token serves several)
   identity | inventory | history | changes | export | validation | views
   search TERM | evidence CHANGE_ID | dhcp6 [ADDRESS_OR_PREFIX]

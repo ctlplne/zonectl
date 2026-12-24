@@ -5,6 +5,17 @@
 <form id="login"><label>Access token <input type="password" id="token" required autocomplete="off"></label><button>Connect</button><button id="disconnect" type="button" hidden>Disconnect</button></form></header>
 <main><p role="status" id="message">Connect with a local operator token to view inventory.</p>
 <p id="site-choice" hidden><label for="site">Site</label> <select id="site"></select></p>
+<section id="estate" hidden aria-labelledby="estate-title">
+<h2 id="estate-title">All sites</h2>
+<p>Saved data from every site you can use. Nothing here contacts a DNS or DHCP server.</p>
+<div id="estate-sites"></div>
+<h3>Needs attention</h3>
+<p id="estate-status" role="status"></p>
+<div id="estate-work"></div>
+<form id="find-form"><label for="find">Search all sites</label> <input type="search" id="find" required maxlength="256" autocomplete="off" placeholder="Name, IP, prefix, MAC, owner or #tag"><button>Search all sites</button></form>
+<p id="find-status" role="status"></p>
+<div id="find-results"></div>
+</section>
 <section id="workspace" hidden>
 <div class="tools"><h1>Address inventory</h1><button id="reload">Reload</button><button id="history">Export history</button><button id="export" hidden>Export configuration</button></div>
 <section id="lookup" aria-labelledby="lookup-title">

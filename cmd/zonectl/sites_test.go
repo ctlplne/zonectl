@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
+	"zonectl/internal/store"
 )
 
 func digest(token string) string {
@@ -116,5 +118,43 @@ func TestEstateRefusesUnsafeCombinations(t *testing.T) {
 	}
 	if _, err := newEstate([]*Server{grant(east(), "/k", "/l"), half()}); err != nil {
 		t.Fatal("observing an overlapping subnet", err)
+	}
+}
+
+// Without a database every site is unreadable. Each one must still be listed.
+func TestCrossSiteReadsNameUnreadableSites(t *testing.T) {
+	ops := User{"ops", "operator", digest(sharedToken)}
+	e, err := newEstate([]*Server{
+		testSite("a", "east", "192.0.2.0/24", "2.0.192.in-addr.arpa.", 7, ops),
+		testSite("a", "west", "198.18.32.0/22", "18.198.in-addr.arpa.", 8, ops),
+		testSite("b", "secret", "192.0.2.0/24", "2.0.192.in-addr.arpa.", 7, User{"x", "operator", digest(otherToken)}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, _ := pgxpool.ParseConfig("host=/nonexistent user=x dbname=x")
+	pool, err := pgxpool.NewWithConfig(context.Background(), conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	for _, s := range e.sites {
+		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool}
+	}
+	for _, path := range []string{"overview", "find?q=printer"} {
+		r := httptest.NewRequest("GET", "http://"+endpoint+"/v1/"+path, nil)
+		r.Header.Set("Authorization", "Bearer "+sharedToken)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, r)
+		var got []struct{ Site, Problem string }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got) != 2 || got[0].Site != "east" || got[1].Site != "west" || got[0].Problem == "" || got[1].Problem == "" || strings.Contains(w.Body.String(), "secret") {
+			t.Fatal(path, w.Code, w.Body.String())
+		}
+	}
+	r := httptest.NewRequest("GET", "http://"+endpoint+"/v1/find?q=", nil)
+	r.Header.Set("Authorization", "Bearer "+sharedToken)
+	w := httptest.NewRecorder()
+	if e.ServeHTTP(w, r); w.Code != 400 {
+		t.Fatal("accepted an empty search", w.Code)
 	}
 }

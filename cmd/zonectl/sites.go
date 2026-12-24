@@ -33,6 +33,7 @@ const (
 // only ever reaches the sites that list its digest.
 type Estate struct {
 	sites []*estateSite
+	reads chan struct{}
 	ready func(context.Context) error
 }
 type estateSite struct {
@@ -94,7 +95,7 @@ func newEstate(servers []*Server) (*Estate, error) {
 	if len(servers) == 0 || len(servers) > maxSites {
 		return nil, fmt.Errorf("configure 1 to %d sites", maxSites)
 	}
-	e := &Estate{}
+	e := &Estate{reads: make(chan struct{}, overviewReads)}
 	people := map[string][2]string{}
 	locks := map[string]string{}
 	for _, s := range servers {
@@ -157,17 +158,20 @@ func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	list := []siteEntry{}
 	for _, s := range e.sites {
 		if u, ok := s.user(r); ok {
-			c := s.Provider.Scope
 			allowed = append(allowed, s)
-			list = append(list, siteEntry{s.id, c.Tenant, c.Site, c.Domain, c.View, c.Prefix, c.Zone, u.ID, u.Role})
+			list = append(list, entry(s, u))
 		}
 	}
 	if len(allowed) == 0 {
 		send(w, 401, "Sign in with a valid token.")
 		return
 	}
-	if r.Method+" "+r.URL.Path == "GET /v1/sites" {
+	switch r.Method + " " + r.URL.Path {
+	case "GET /v1/sites":
 		send(w, 200, list)
+		return
+	case "GET /v1/overview", "GET /v1/find":
+		e.crossSite(w, r, allowed, list)
 		return
 	}
 	var site *estateSite
@@ -221,10 +225,11 @@ func serve(paths []string) error {
 	if err != nil {
 		return errors.New("invalid database config")
 	}
-	// Keep connections beyond every site's limit for readiness checks. An
+	// Keep connections beyond every site's limit for readiness checks and
+	// cross-site reads. An
 	// explicit pool_max_conns stays as the operator set it.
 	if !strings.Contains(os.Getenv("ZONECTL_DB"), "pool_max_conns") {
-		conf.MaxConns = max(conf.MaxConns, int32(siteSlots*len(servers)+2))
+		conf.MaxConns = max(conf.MaxConns, int32(siteSlots*len(servers)+overviewReads+1))
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, conf)
 	if err != nil {

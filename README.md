@@ -82,6 +82,8 @@ export ZONECTL_SITE=0123456789ab
 
 API clients send the same ID in the `Zonectl-Site` header. A token never sees sites that do not list it. The server refuses to start if one token would serve two tenants or two people, or if two sites could change the same addresses.
 
+When a token serves several sites, the console opens with **All sites**. It lists each site with the age of its saved data, its findings and the changes that are waiting, with the role that has to act. Devices appear 30 days before their retirement date. **Search all sites** looks through the saved data of every site. Use `zonectl overview` and `zonectl find TERM` from the command line. These views never contact a provider, so check the age of the data. A site that cannot be read is named, not left out. A search without a match does not show that an address is free.
+
 Each site handles three requests at a time and queues the rest, so a slow provider at one site does not hold up the others. The database pool grows with the number of sites. To set your own limit, add `pool_max_conns` to `ZONECTL_DB`.
 
 ### Prefixes and reverse zones

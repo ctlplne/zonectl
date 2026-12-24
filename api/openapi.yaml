@@ -33,6 +33,104 @@ paths:
                     User: {type: string}
                     Role: {type: string, enum: [operator, requester, approver, observer]}
         default: {$ref: '#/components/responses/Error'}
+  /overview:
+    get:
+      operationId: overview
+      summary: Summarize saved data and waiting changes at every site this token can use
+      description: Contacts no provider. Needs no Zonectl-Site header. A site that cannot be read stays in the list with a Problem.
+      responses:
+        '200':
+          description: One summary for each site
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role, Problem, Saved, Current, Devices, Held, Findings, Changes, Attention, Next]
+                  properties:
+                    ID: {type: string, pattern: '^[0-9a-f]{12}$'}
+                    Tenant: {type: string}
+                    Site: {type: string}
+                    Domain: {type: string}
+                    View: {type: string}
+                    Prefix: {type: string}
+                    Zone: {type: string}
+                    User: {type: string}
+                    Role: {type: string, enum: [operator, requester, approver, observer]}
+                    Problem: {type: string, description: Nonempty when this site could not be read. Its other values are then unknown.}
+                    Saved: {type: [string, 'null'], description: RFC 3339 time of the last saved observation}
+                    Current: {type: boolean, description: True while every saved observation is still fresh}
+                    Devices: {type: integer, minimum: 0}
+                    Held: {type: integer, minimum: 0}
+                    Findings: {type: integer, minimum: 0, description: Findings at the time of the saved observation}
+                    Changes: {type: object, additionalProperties: {type: integer, minimum: 1}, description: Number of changes in each state}
+                    Next: {type: string}
+                    Attention:
+                      type: array
+                      items:
+                        type: object
+                        required: [ID, Name, Address, Owner, State, Role, Action]
+                        properties:
+                          ID: {$ref: '#/components/schemas/ID'}
+                          Name: {type: string}
+                          Address: {type: string, format: ipv4}
+                          Owner: {type: string}
+                          State: {type: string}
+                          Role: {type: string, enum: [operator, requester, approver, observer]}
+                          Action: {type: string}
+                          Due: {type: string, description: Retirement date when it is near or past}
+        default: {$ref: '#/components/responses/Error'}
+  /find:
+    get:
+      operationId: find
+      summary: Search saved data at every site this token can use
+      description: Uses the same terms as /search. Each site returns at most 200 entries. No match does not show that an address is free.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+      responses:
+        '200':
+          description: One result for each site
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role, Problem, Current, Matches, Truncated, Entries]
+                  properties:
+                    ID: {type: string, pattern: '^[0-9a-f]{12}$'}
+                    Tenant: {type: string}
+                    Site: {type: string}
+                    Domain: {type: string}
+                    View: {type: string}
+                    Prefix: {type: string}
+                    Zone: {type: string}
+                    User: {type: string}
+                    Role: {type: string, enum: [operator, requester, approver, observer]}
+                    Problem: {type: string, description: Nonempty when this site could not be read. Its other values are then unknown.}
+                    Current: {type: boolean}
+                    Matches: {type: integer, minimum: 0}
+                    Truncated: {type: boolean}
+                    Entries:
+                      type: array
+                      items:
+                        type: object
+                        required: [Address, Name, Device, Owner, Kind, Detail, Matched]
+                        properties:
+                          Address: {type: string}
+                          Name: {type: string}
+                          Device: {type: string}
+                          Owner: {type: string}
+                          Tags: {type: string}
+                          Kind: {type: string}
+                          Detail: {type: string}
+                          ChangeID: {type: string}
+                          Matched: {type: boolean, description: False for a record that is only related to a match}
+        default: {$ref: '#/components/responses/Error'}
   /ready:
     get:
       operationId: ready

@@ -153,6 +153,18 @@ begin=$(date +%s%3N)
 for i in 1 2 3; do echo "$sheet" | ZONECTL_SITE=$bench zonectl capacity - >/run/bench-capacity; done
 took=$(( $(date +%s%3N)-begin ))
 zonectl ready >/dev/null
+# Cross-site reads use saved data, so the stalled site must not delay them.
+begin=$(date +%s%3N)
+zonectl overview >/run/overview
+zonectl find 02:00:00:00:00:09 >/run/find
+cross=$(( $(date +%s%3N)-begin ))
+test "$cross" -lt 3000
+jq -e 'length==2 and all(.[]; .Problem=="") and
+ (.[0].Attention|length==1 and .[0].State=="awaiting-observation" and .[0].Role=="observer") and
+ .[1].Changes=={"verified":1} and .[1].Attention==[] and .[1].Devices==1' /run/overview >/dev/null
+jq -e 'length==2 and .[0].Matches==0 and .[1].Matches>=1 and any(.[1].Entries[]; .Address=="198.18.32.255" and .ChangeID=="printer-09-001")' /run/find >/dev/null
+ZONECTL_TOKEN_FILE=/run/zc/guest zonectl find printer | jq -e 'length==1 and .[0].Matches==0' >/dev/null
+echo "PASS overview and search across sites took $cross ms during the stall and stayed inside the tenant"
 sleep 6
 kill -CONT "$(cat /run/estate-proxy.pid)"
 wait
@@ -167,7 +179,7 @@ done
 test "$failed" -ge 3
 echo "PASS three live reads on one site took $took ms while twelve waited on a stalled site. $failed of those failed closed and the rest matched a clean read"
 INNER
-docker exec "$server" cat /run/sites | ruby api/response.rb sites
+for kind in sites overview find; do docker exec "$server" cat "/run/$kind" | ruby api/response.rb "$kind"; done
 docker exec "$server" cat /run/annex-inventory | ruby api/response.rb inventory
 browser=$(docker run -d --pull never --rm --name zonectl-estate-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
 trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT

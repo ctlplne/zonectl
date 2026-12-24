@@ -37,3 +37,4 @@ th{background:#e4eeeb;font-size:.9rem}pre{overflow:auto}summary{cursor:pointer}
 #space-status{font-weight:600}
 #space-notes:empty,#space-status:empty,#space-split:empty{display:none}
 @media(max-width:650px){#capacity{grid-template-columns:1fr}}
+#estate{margin-bottom:2rem}#estate-sites,#estate-work,#find-results{overflow:auto}#find{flex:1;min-width:12rem}#find-results td{overflow-wrap:anywhere}

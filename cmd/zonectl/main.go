@@ -274,7 +274,7 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use dhcp6 with an optional IPv6 address or prefix")
 		}
-	case "search":
+	case "search", "find":
 		if len(args) != 2 || !validSearch(strings.TrimSpace(args[1])) {
 			return errors.New("provide one search term")
 		}
@@ -300,7 +300,7 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use netbox to read, or netbox with a revision file to save")
 		}
-	case "ready", "sites", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "overview", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}

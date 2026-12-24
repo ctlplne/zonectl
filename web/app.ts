@@ -145,9 +145,79 @@ function resetSite(){
  current=undefined
  el('workspace').hidden=true
 }
+type Waiting={ID:string,Name:string,Address:string,Owner:string,State:string,Role:string,Action:string,Due?:string}
+type Summary=SiteEntry&{Problem:string,Saved:string|null,Current:boolean,Devices:number,Held:number,Findings:number,Attention:Waiting[],Next:string}
+type SiteMatches=SiteEntry&{Problem:string,Current:boolean,Matches:number,Truncated:boolean,Entries:InventoryEntry[]}
+let findSequence=0
+function clearFind(){
+ findSequence++
+ el('find-status').textContent=''
+ el('find-results').replaceChildren()
+}
+function clearEstate(){
+ clearFind()
+ input('find').value=''
+ el('estate').hidden=true
+ el('estate-status').textContent=''
+ for(const id of ['estate-sites','estate-work'])el(id).replaceChildren()
+}
+function openSite(id:string){
+ const choice=el('site') as HTMLSelectElement
+ choice.value=id
+ choice.dispatchEvent(new Event('change'))
+ choice.focus()
+}
+// Put an open button in the last cell of each row.
+function openButtons(table:string,rows:SiteEntry[]){
+ const cells=el(table).querySelectorAll<HTMLTableRowElement>('tbody tr')
+ rows.forEach((s,i)=>{
+  const button=document.createElement('button')
+  button.type='button'
+  button.textContent='Open '+s.Site
+  button.onclick=()=>openSite(s.ID)
+  cells[i].cells[cells[i].cells.length-1].append(button)
+ })
+}
+async function drawEstate(){
+ const list=await api('overview') as Summary[]
+ const age=(s:Summary)=>s.Problem||(s.Saved?s.Saved+(s.Current?'\nCurrent':'\nExpired'):'Never saved')
+ table('estate-sites',['Site','Your role','Last saved','Devices','Findings','Next step','Open'],
+  list.map(s=>[s.Site+'\n'+s.Prefix+' '+s.View,s.Role,age(s),s.Problem?'Unknown':s.Devices+(s.Held?' and '+s.Held+' held':''),s.Problem?'Unknown':String(s.Findings),s.Next,'']))
+ openButtons('estate-sites',list)
+ const work=list.flatMap(s=>s.Attention.map(a=>({s,a})))
+ const missing=list.filter(s=>s.Problem).length
+ el('estate-status').textContent=(work.length?work.length+' changes are waiting.':missing?'No waiting changes were found at the sites that could be read.':'No changes are waiting.')+(missing?' '+missing+' of '+list.length+' sites could not be read.':'')
+ if(work.length){
+  table('estate-work',['Site','Device','Waiting for','Action','Open'],work.map(({s,a})=>[s.Site,a.Name+'\n'+a.Address,a.Role+(a.Role===s.Role?' (you)':''),a.Action+(a.Due?'\nRetire on '+a.Due:''),'']))
+  openButtons('estate-work',work.map(x=>x.s))
+ }
+ el('estate').hidden=false
+}
+el('find-form').onsubmit=async e=>{
+ e.preventDefault()
+ clearFind()
+ const sequence=findSequence
+ const term=input('find').value.trim()
+ if(!term){el('find-status').textContent='Enter a search term.';return}
+ el('find-status').textContent='Searching saved data at every site.'
+ try{
+  const list=await api('find?q='+encodeURIComponent(term)) as SiteMatches[]
+  if(sequence!==findSequence)return
+  const rows=list.flatMap(s=>s.Entries.filter(x=>x.Matched).map(x=>({s,x})))
+  const missing=list.filter(s=>s.Problem).map(s=>s.Site)
+  const cut=list.filter(s=>s.Truncated).map(s=>s.Site)
+  const hits=list.filter(s=>s.Matches).length
+  el('find-status').textContent=(rows.length?list.reduce((n,s)=>n+s.Matches,0)+' records at '+hits+(hits===1?' site.':' sites.'):'No saved record matches. That does not show an address is free.')+
+   (missing.length?' Not searched: '+missing.join(', ')+'.':'')+(cut.length?' More results at '+cut.join(', ')+'. Open the site to see them all.':'')
+  if(!rows.length)return
+  table('find-results',['Site','Address and name','Owner and device','Source','Detail','Open'],rows.map(({s,x})=>[s.Site,[x.Address,x.Name].filter(Boolean).join('\n'),[x.Owner,x.Device].filter(Boolean).join('\n'),x.Kind+(s.Current?'':'\nExpired'),x.Detail,'']))
+  openButtons('find-results',rows.map(r=>r.s))
+ }catch(error){if(sequence===findSequence)el('find-status').textContent=String(error)}
+}
 // One token can serve several sites. Each choice clears the previous site's data.
 async function loadSites(){
  site=''
+ clearEstate()
  el('site-choice').hidden=true
  const choice=el('site') as HTMLSelectElement
  choice.replaceChildren()
@@ -161,7 +231,10 @@ async function loadSites(){
    choice.append(option)
   }
   el('site-choice').hidden=list.length<2
-  if(list.length>1)site=list[0].ID
+  if(list.length>1){
+   site=list[0].ID
+   await drawEstate()
+  }
   await loadInventoryReport()
  }catch(e){message(String(e))}
 }
