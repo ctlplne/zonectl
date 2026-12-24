@@ -87,9 +87,9 @@ paths:
                         properties:
                           ID: {$ref: '#/components/schemas/ID'}
                           Name: {type: string}
-                          Address: {type: string, format: ipv4}
+                          Address: {type: string, description: IPv4 address of the device. Empty for a domain}
                           Owner: {type: string}
-                          State: {type: string}
+                          State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain}
                           Role: {type: string, enum: [operator, requester, approver, observer]}
                           Action: {type: string}
                           Due: {type: string, description: Retirement date when it is near or past}
@@ -328,6 +328,46 @@ paths:
                     anyOf: [{$ref: '#/components/schemas/Freeze'}, {type: 'null'}]
                   Freezes: {type: array, items: {$ref: '#/components/schemas/Freeze'}}
                   Schedules: {type: array, items: {$ref: '#/components/schemas/Schedule'}}
+        default: {$ref: '#/components/responses/Error'}
+  /domains:
+    get:
+      operationId: domains
+      summary: Registered domains, their last delegation check and open problems
+      responses:
+        '200': {$ref: '#/components/responses/Domains'}
+        default: {$ref: '#/components/responses/Error'}
+  /register:
+    post:
+      operationId: register
+      summary: Operator replaces the domain register
+      description: The register states who is responsible and when each registration ends. zonectl never renews, pays for or transfers a domain.
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema:
+              type: string
+              description: Header domain,registrar,owner,expires,renewal,nameservers. Renewal is automatic, manual or ending. Separate nameservers with spaces. A header alone empties the register
+      responses:
+        '200': {$ref: '#/components/responses/Domains'}
+        default: {$ref: '#/components/responses/Error'}
+  /delegation:
+    post:
+      operationId: delegation
+      summary: Operator checks every watched domain now
+      description: Asks only the parent servers, domain servers and RDAP addresses in the site configuration, and records the result. The same check runs by itself every six hours.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Check]
+              properties:
+                Check: {const: now}
+      responses:
+        '200': {$ref: '#/components/responses/Domains'}
         default: {$ref: '#/components/responses/Error'}
   /freeze:
     post:
@@ -902,6 +942,82 @@ components:
         By: {type: string}
         State: {type: string, enum: [pending, published, removing, removed]}
         Updated: {type: string, format: date-time}
+    Names: {type: array, items: {type: string}}
+    AddressMap:
+      type: object
+      additionalProperties: {type: array, items: {type: string}}
+    Registration:
+      type: object
+      additionalProperties: false
+      required: [Name, Registrar, Owner, Expires, Renewal, Nameservers]
+      properties:
+        Name: {type: string}
+        Registrar: {type: string}
+        Owner: {type: string}
+        Expires: {type: string, format: date}
+        Renewal: {type: string, enum: [automatic, manual, ending]}
+        Nameservers: {$ref: '#/components/schemas/Names'}
+    DomainCheck:
+      type: object
+      additionalProperties: false
+      required: [Name, Source, Parents, Servers]
+      properties:
+        Name: {type: string}
+        Source: {$ref: '#/components/schemas/Source'}
+        Parents:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [Server, Problem, Delegated, Nameservers, Glue, DS]
+            properties:
+              Server: {type: string}
+              Problem: {type: string}
+              Delegated: {type: boolean}
+              Nameservers: {$ref: '#/components/schemas/Names'}
+              Glue: {$ref: '#/components/schemas/AddressMap'}
+              DS: {$ref: '#/components/schemas/Names'}
+        Servers:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [Server, Problem, Serial, Nameservers, Addresses, Keys, Matched, Linked]
+            properties:
+              Server: {type: string}
+              Problem: {type: string}
+              Serial: {type: integer, minimum: 0}
+              Nameservers: {$ref: '#/components/schemas/Names'}
+              Addresses: {$ref: '#/components/schemas/AddressMap'}
+              Keys: {type: integer, minimum: 0}
+              Matched: {type: array, items: {type: string}, description: DS values that belong to a published key}
+              Linked: {type: array, items: {type: string}, description: Matched values whose key also signs the key set now}
+              SignedUntil: {type: string, format: date-time}
+        Registry:
+          type: object
+          additionalProperties: false
+          required: [Source, Registrar, Expires, Nameservers, Status]
+          properties:
+            Source: {$ref: '#/components/schemas/Source'}
+            Registrar: {type: string}
+            Expires: {type: string}
+            Nameservers: {$ref: '#/components/schemas/Names'}
+            Status: {$ref: '#/components/schemas/Names'}
+    DomainAlert:
+      type: object
+      additionalProperties: false
+      required: [ID, Domain, Owner, Level, Problem, Action, State, Since, Confirmed]
+      properties:
+        ID: {$ref: '#/components/schemas/ID'}
+        Domain: {type: string}
+        Owner: {type: string}
+        Level: {type: string, enum: [urgent, warning, notice]}
+        Problem: {type: string}
+        Action: {type: string}
+        State: {type: string, enum: [open, fixed]}
+        Since: {type: string, format: date-time}
+        Fixed: {type: string, format: date-time}
+        Confirmed: {type: boolean, description: False if the last check could not show whether an open problem still exists}
     Freeze:
       type: object
       required: [ID, Reason, By, From, Until]
@@ -1092,6 +1208,31 @@ components:
             HoldUntil: {type: integer}
             Reasons: {type: [array, 'null'], items: {type: string}}
   responses:
+    Domains:
+      description: Rebuilt from the event history. Fixed problems stay in the list for 90 days
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [Checked, Stale, Domains, Alerts, Next]
+            properties:
+              Checked: {type: [string, 'null'], format: date-time}
+              Stale: {type: boolean, description: True if watched domains have no check from the last 12 hours}
+              Domains:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [Name, Registration, Check]
+                  properties:
+                    Name: {type: string}
+                    Registration:
+                      anyOf: [{$ref: '#/components/schemas/Registration'}, {type: 'null'}]
+                    Check:
+                      anyOf: [{$ref: '#/components/schemas/DomainCheck'}, {type: 'null'}]
+              Alerts: {type: array, items: {$ref: '#/components/schemas/DomainAlert'}}
+              Next: {type: string}
     Error:
       description: Invalid or unauthorized request, conflict or unavailable service
       content:

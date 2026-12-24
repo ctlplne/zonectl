@@ -36,6 +36,7 @@ type siteSummary struct {
 	Next      string
 
 	complete     bool
+	alerts       []string
 	pool, leased int
 }
 type siteMatches struct {
@@ -57,7 +58,9 @@ const unreadable = "This site could not be read. Its data is missing here."
 func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *store.Head) siteSummary {
 	last, work, ok := s.current(head)
 	frozenBy := ""
+	var alerts []ddi.DomainAlert
 	if ok {
+		alerts = head.Alerts
 		if f := ddi.Active(head.Freezes, now); f != nil {
 			frozenBy = frozen(f)
 		}
@@ -69,6 +72,9 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 		if work, err = s.work(t); err != nil {
 			return err
 		}
+		if alerts, err = t.DomainAlerts(); err != nil {
+			return err
+		}
 		frozenBy, err = blocked(t, now)
 		return err
 	}); err != nil {
@@ -78,6 +84,15 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 	for _, j := range work.jobs {
 		if a, ok := j.Plan.Next(j.State, now); ok {
 			out.Attention = append(out.Attention, a)
+		}
+	}
+	for _, a := range alerts {
+		if a.State != "open" {
+			continue
+		}
+		out.alerts = append(out.alerts, a.Level)
+		if a.Level != "notice" {
+			out.Attention = append(out.Attention, ddi.Attention{ID: a.ID, Name: a.Domain, Owner: a.Owner, State: ddi.DomainState, Role: "operator", Action: a.Problem + " " + a.Action})
 		}
 	}
 	ddi.SortAttention(out.Attention)

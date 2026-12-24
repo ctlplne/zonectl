@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
+	"zonectl/internal/secret"
 )
 
 // BIND names the transfer endpoint for one view and a tsig-keygen key file.
@@ -57,9 +57,9 @@ func (b BIND) validate() error {
 func (b BIND) readKey() (tsigKey, error) { return readTSIG(b.KeyFile) }
 
 func readTSIG(path string) (tsigKey, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := secret.Read(path)
 	if err != nil || len(raw) > 4096 {
-		return tsigKey{}, errors.New("missing TSIG key")
+		return tsigKey{}, secret.Reason(err, "missing TSIG key")
 	}
 	m := keyFile.FindSubmatch(raw)
 	if m == nil {

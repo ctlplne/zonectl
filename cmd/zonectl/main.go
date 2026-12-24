@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
+	"zonectl/internal/secret"
 	"zonectl/internal/store"
 	"zonectl/web"
 )
@@ -37,9 +38,10 @@ type Server struct {
 	Provider    provider.Config
 	Delegated   ddi.Range
 	Users       []User
-	Webhooks    []Webhook            `json:",omitempty"`
-	Challenges  []ddi.ChallengeGrant `json:",omitempty"`
-	DB          store.DB             `json:"-"`
+	Webhooks    []Webhook              `json:",omitempty"`
+	Challenges  []ddi.ChallengeGrant   `json:",omitempty"`
+	Domains     []provider.DomainWatch `json:",omitempty"`
+	DB          store.DB               `json:"-"`
 	cache       *siteCache
 }
 type Report struct {
@@ -124,6 +126,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case "GET /v1/challenges", "POST /v1/challenge", "POST /v1/unchallenge":
 		s.challenge(ctx, w, r, u)
+		return
+	case "GET /v1/domains", "POST /v1/register", "POST /v1/delegation":
+		s.domains(ctx, w, r, u)
 		return
 	case "POST /v1/cancel":
 		s.cancel(ctx, w, r, u)
@@ -337,11 +342,16 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use plan to read, or plan with a revision file to save")
 		}
-	case "ready", "sites", "overview", "metrics", "windows", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "overview", "metrics", "windows", "domains", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
-	case "challenge", "unchallenge", "cancel", "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
+	case "delegation":
+		if len(args) != 1 {
+			return errors.New("unexpected command arguments")
+		}
+		method, body = "POST", strings.NewReader(`{"Check":"now"}`)
+	case "register", "challenge", "unchallenge", "cancel", "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
 		if len(args) != 2 {
 			return errors.New("provide an input file path")
 		}
@@ -370,7 +380,10 @@ func run(args []string) error {
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 	} else if args[0] != "ready" {
-		tok, err := os.ReadFile(os.Getenv("ZONECTL_TOKEN_FILE"))
+		tok, err := secret.Read(os.Getenv("ZONECTL_TOKEN_FILE"))
+		if exposed := (secret.Exposed{}); errors.As(err, &exposed) {
+			return err
+		}
 		if err != nil {
 			return errors.New("set ZONECTL_TOKEN_FILE to a private token file")
 		}
@@ -379,7 +392,7 @@ func run(args []string) error {
 	if site := os.Getenv("ZONECTL_SITE"); site != "" {
 		req.Header.Set("Zonectl-Site", site)
 	}
-	if args[0] == "preview" || args[0] == "refresh" {
+	if args[0] == "preview" || args[0] == "refresh" || args[0] == "register" {
 		req.Header.Set("Content-Type", "text/csv")
 	} else {
 		req.Header.Set("Content-Type", "application/json")

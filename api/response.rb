@@ -67,6 +67,8 @@ if __FILE__==$0
     response = DOC.fetch('components').fetch('responses').fetch('Inventory')
   when 'export'
     response = DOC.fetch('paths').fetch('/export').fetch('get').fetch('responses').fetch('200')
+  when 'domains'
+    response = DOC.fetch('components').fetch('responses').fetch('Domains')
   when 'overview', 'find', 'windows', 'device', 'challenges'
     response = DOC.fetch('paths').fetch('/'+ARGV[0]).fetch('get').fetch('responses').fetch('200')
   when 'sites'

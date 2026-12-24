@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"zonectl/internal/ddi"
 	"zonectl/internal/store"
 )
 
@@ -23,6 +24,7 @@ var metricHelp = [][3]string{
 	{"zonectl_findings", "gauge", "Findings in the saved observation."},
 	{"zonectl_changes", "gauge", "Device changes in each state."},
 	{"zonectl_waiting", "gauge", "Changes that wait for each role."},
+	{"zonectl_domain_problems", "gauge", "Open problems of registered domains at each level."},
 	{"zonectl_frozen", "gauge", "1 while new changes are frozen."},
 	{"zonectl_pool_addresses", "gauge", "Addresses in the dynamic pools of the saved observation."},
 	{"zonectl_pool_leases", "gauge", "Active leases in the dynamic pools at the time of the saved observation."},
@@ -58,7 +60,16 @@ func (s siteSummary) samples() []sample {
 	}
 	waiting := map[string]int{"requester": 0, "approver": 0, "operator": 0, "observer": 0}
 	for _, a := range s.Attention {
-		waiting[a.Role]++
+		if a.State != ddi.DomainState {
+			waiting[a.Role]++
+		}
+	}
+	levels := map[string]int{"urgent": 0, "warning": 0, "notice": 0}
+	for _, level := range s.alerts {
+		levels[level]++
+	}
+	for level, n := range levels {
+		add("zonectl_domain_problems", ",level="+quoteLabel(level), float64(n))
 	}
 	for role, n := range waiting {
 		add("zonectl_waiting", ",role="+quoteLabel(role), float64(n))

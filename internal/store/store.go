@@ -86,6 +86,7 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 type Head struct {
 	Saved, Work int64
 	Freezes     []ddi.Freeze
+	Alerts      []ddi.DomainAlert
 }
 
 const latestSeq = "SELECT coalesce((SELECT seq FROM zonectl.events WHERE kind=$1 ORDER BY seq DESC LIMIT 1),0)"
@@ -108,7 +109,7 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 		b.Queue(setScope, db.Scope.Tenant, db.key(), strconv.Itoa(db.Scope.SubnetID))
 		b.Queue(latestSeq, "refresh")
 		b.Queue(workSeq, WorkStates)
-		b.Queue(byKind, windowKinds)
+		b.Queue(byKind, append([]string{"domain-alert"}, windowKinds...))
 	}
 	tx, err := sites[0].Pool.Begin(ctx)
 	if err != nil {
@@ -139,7 +140,18 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 		if err != nil {
 			return nil, err
 		}
-		if out[i].Freezes, _, err = ddi.Windows(events); err != nil {
+		var windows, alerts []ddi.WindowEvent
+		for _, e := range events {
+			if e.Kind == "domain-alert" {
+				alerts = append(alerts, e)
+			} else {
+				windows = append(windows, e)
+			}
+		}
+		if out[i].Freezes, _, err = ddi.Windows(windows); err != nil {
+			return nil, err
+		}
+		if out[i].Alerts, err = ddi.DomainAlerts(alerts); err != nil {
 			return nil, err
 		}
 	}
@@ -200,6 +212,19 @@ func (t *Tx) EventBody(seq int64, v any) error {
 	return json.Unmarshal(b, v)
 }
 
+// DomainAlerts rebuilds the problems of registered domains.
+func (t *Tx) DomainAlerts() ([]ddi.DomainAlert, error) {
+	rows, err := t.Query(t.ctx, byKind, []string{"domain-alert"})
+	if err != nil {
+		return nil, err
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.WindowEvent])
+	if err != nil {
+		return nil, err
+	}
+	return ddi.DomainAlerts(events)
+}
+
 // Windows rebuilds change freezes and schedules from the stored events.
 func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 	rows, err := t.Query(t.ctx, byKind, windowKinds)
@@ -216,7 +241,7 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 // noticeKinds are the events worth telling another system about. Reads, saved
 // observations and the delivery records themselves stay local.
 const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
- 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result')`
+ 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert')`
 
 // After returns notable events beyond a position, in order.
 func (t *Tx) After(seq int64, limit int) ([]Event, error) {

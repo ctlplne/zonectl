@@ -13,13 +13,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
+	"zonectl/internal/secret"
 )
 
 type Config struct {
@@ -138,6 +138,24 @@ func (c Config) Validate() error {
 	return c.validateViews()
 }
 
+// Secrets lists every configured credential file.
+func (c Config) Secrets() []string {
+	out := []string{c.KeyFile}
+	if c.BIND != nil {
+		out = append(out, c.BIND.KeyFile)
+	}
+	if c.NetBox != nil {
+		out = append(out, c.NetBox.TokenFile)
+	}
+	if c.External != nil {
+		out = append(out, c.External.CredentialFile)
+	}
+	if c.Cloud != nil {
+		out = append(out, c.Cloud.CredentialFile)
+	}
+	return out
+}
+
 func endpoints(observers ...string) error {
 	seen := map[netip.AddrPort]bool{}
 	for _, addr := range observers {
@@ -154,9 +172,9 @@ func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]
 	if zone != c.Scope.Zone && zone != c.Scope.Reverse {
 		return nil, errors.New("outside zone")
 	}
-	key, err := os.ReadFile(c.KeyFile)
+	key, err := secret.Read(c.KeyFile)
 	if err != nil || len(bytes.TrimSpace(key)) == 0 {
-		return nil, errors.New("missing API key")
+		return nil, secret.Reason(err, "missing API key")
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.API+"/api/v1/servers/localhost/zones/"+zone, bytes.NewReader(body))
 	if err != nil {

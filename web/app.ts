@@ -193,7 +193,8 @@ async function drawEstate(){
  openButtons('estate-sites',list)
  const work=list.flatMap(s=>s.Attention.map(a=>({s,a})))
  const missing=list.filter(s=>s.Problem).length
- el('estate-status').textContent=(work.length?work.length+' changes are waiting.':missing?'No waiting changes were found at the sites that could be read.':'No changes are waiting.')+(missing?' '+missing+' of '+list.length+' sites could not be read.':'')
+ const names=work.filter(x=>x.a.State==='domain').length,waiting=work.length-names
+ el('estate-status').textContent=(names?names+' domain problems are open. ':'')+(waiting?waiting+' changes are waiting.':missing?'No waiting changes were found at the sites that could be read.':'No changes are waiting.')+(missing?' '+missing+' of '+list.length+' sites could not be read.':'')
  if(work.length){
   table('estate-work',['Site','Device','Waiting for','Action','Open'],work.map(({s,a})=>[s.Site,a.Name+'\n'+a.Address,a.Role+(a.Role===s.Role?' (you)':''),a.Action+(a.Due?'\nRetire on '+a.Due:''),'']))
   openButtons('estate-work',work.map(x=>x.s))
@@ -338,6 +339,47 @@ el('request').onsubmit=async e=>{
   message('Claim held. A second operator must approve the displayed revision.')
  }catch(err){message(String(err))}
 }
+type Registered={Name:string,Registrar:string,Owner:string,Expires:string,Renewal:string,Nameservers:string[]}
+type ParentSide={Server:string,Problem:string,Delegated:boolean,Nameservers:string[],DS:string[]}
+type ServerSide={Server:string,Problem:string,Serial:number,Nameservers:string[],Keys:number,Linked:string[]}
+type DomainCheck={Parents:ParentSide[],Servers:ServerSide[],Registry?:{Expires:string,Registrar:string,Source:Source}}
+type DomainAlert={ID:string,Domain:string,Owner:string,Level:string,Problem:string,Action:string,State:string,Since:string,Fixed?:string,Confirmed:boolean}
+type DomainReport={Checked:string|null,Stale:boolean,Domains:{Name:string,Registration:Registered|null,Check:DomainCheck|null}[],Alerts:DomainAlert[],Next:string}
+function drawDomains(d:DomainReport,role:string){
+ el('domains-next').textContent=d.Next+(d.Checked?' Last check '+d.Checked+'.':'')
+ el('domains-tools').hidden=role!=='operator'
+ const signed=(c:DomainCheck)=>{
+  const parent=c.Parents.find(p=>!p.Problem),own=c.Servers.find(s=>!s.Problem)
+  if(!parent||!own)return 'Unknown'
+  if(!parent.DS.length)return own.Keys?'Signed, not linked':'Not signed'
+  return own.Linked.length?'Signed and linked':'Broken'
+ }
+ const answered=(list:{Problem:string}[])=>list.filter(x=>!x.Problem).length+' of '+list.length+' answered'
+ if(d.Domains.length)table('domains-list',['Domain','Responsible','Registration ends','Parent servers','Domain servers','DNSSEC'],d.Domains.map(({Name,Registration:r,Check:c})=>[
+  Name,r?r.Owner+'\n'+r.Registrar:'Nobody recorded',
+  (c?.Registry?.Expires?c.Registry.Expires+' (registry)':r?r.Expires+' (register)':'Unknown')+(r?'\n'+({automatic:'Renews automatically',manual:'Renewed by hand',ending:'Will not be renewed'}[r.Renewal]??r.Renewal):''),
+  c?answered(c.Parents):'Not watched',c?answered(c.Servers):'Not watched',c?signed(c):'Not watched']))
+ else el('domains-list').replaceChildren()
+ el('domains-open-title').hidden=!d.Alerts.length
+ if(d.Alerts.length)table('domains-alerts',['Domain and owner','Level','Problem','What to do','Status'],d.Alerts.map(a=>[a.Domain+'\n'+a.Owner,a.Level,a.Problem,a.State==='open'?a.Action:'',
+  a.State==='fixed'?'Fixed '+a.Fixed:'Open since '+a.Since+(a.Confirmed?'':'\nThe last check could not confirm it')]))
+ else el('domains-alerts').replaceChildren()
+}
+el('domains-check').onclick=async()=>{
+ const button=el('domains-check') as HTMLButtonElement
+ button.disabled=true
+ message('Asking the configured parent and domain servers.')
+ try{drawDomains(await api('delegation','{"Check":"now"}') as DomainReport,'operator');message('Delegation checked.')}
+ catch(e){message((e as Error).message)}
+ finally{button.disabled=false}
+}
+el('domains-form').onsubmit=async e=>{
+ e.preventDefault()
+ const file=input('domains-csv').files?.[0]
+ if(!file)return
+ try{drawDomains(await api('register',await file.text()) as DomainReport,'operator');(el('domains-form') as HTMLFormElement).reset();message('Domain register saved.')}
+ catch(e){message((e as Error).message)}
+}
 type FreezeEntry={ID:string,Reason:string,By:string,From:string,Until:string,LiftedBy?:string,LiftedCause?:string}
 type ScheduleEntry={ID:string,Revision:string,By:string,Start:string,Until:string,State:string,Attempts:number,Last?:string}
 type WindowReport={Now:string,Active:FreezeEntry|null,Freezes:FreezeEntry[],Schedules:ScheduleEntry[]}
@@ -425,6 +467,7 @@ async function changes(){
  el('ipv6').hidden=!user.IPv6
  resetV6()
  if(user.IPv6)await loadV6()
+ drawDomains(await api('domains') as DomainReport,user.Role)
  const windows=await drawWindows(user.Role)
  const list:Work[]=await api('changes')
  const dest=el('proposals')

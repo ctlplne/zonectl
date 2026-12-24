@@ -25,6 +25,11 @@ func tokenFile(t *testing.T) string {
 
 func TestClientStaysOnLoopback(t *testing.T) {
 	file := tokenFile(t)
+	os.Chmod(file, 0644)
+	if _, err := newClient("http://127.0.0.1:8771", file, ""); err == nil || !strings.Contains(err.Error(), "open to other users") {
+		t.Fatal("accepted an exposed token", err)
+	}
+	os.Chmod(file, 0600)
 	for _, bad := range []string{"https://127.0.0.1:8771", "http://zonectl.example:8771", "http://localhost:8771", "http://192.0.2.1:8771", "http://u:p@127.0.0.1:8771", "http://127.0.0.1:8771/v1", ""} {
 		if _, err := newClient(bad, file, ""); err == nil {
 			t.Fatal("accepted", bad)

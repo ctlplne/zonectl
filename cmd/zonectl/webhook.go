@@ -12,12 +12,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"zonectl/internal/provider"
+	"zonectl/internal/secret"
 	"zonectl/internal/store"
 )
 
@@ -53,10 +53,10 @@ func (h Webhook) validate() error {
 }
 
 func (h Webhook) secret() ([]byte, error) {
-	raw, err := os.ReadFile(h.SecretFile)
+	raw, err := secret.Read(h.SecretFile)
 	raw = bytes.TrimSpace(raw)
 	if err != nil || len(raw) < 32 {
-		return nil, errors.New("missing webhook secret of at least 32 bytes")
+		return nil, secret.Reason(err, "missing webhook secret of at least 32 bytes")
 	}
 	return raw, nil
 }

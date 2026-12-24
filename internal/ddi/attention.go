@@ -9,7 +9,10 @@ import (
 // ExpiryNotice is how long before its retirement date a device needs review.
 const ExpiryNotice = 30 * 24 * time.Hour
 
-// Attention is one device change that someone should act on.
+// DomainState marks a problem of a registered domain in the attention list.
+const DomainState = "domain"
+
+// Attention is one device change or domain problem that someone should act on.
 type Attention struct {
 	ID, Name, Address, Owner, State string
 	Role, Action                    string

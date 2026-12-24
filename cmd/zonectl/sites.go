@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
+	"zonectl/internal/secret"
 	"zonectl/internal/store"
 	"zonectl/web"
 )
@@ -55,7 +56,7 @@ type siteEntry struct {
 func siteID(s ddi.Scope) string { return ddi.Fingerprint(s)[:12] }
 
 func loadServer(path string) (*Server, error) {
-	data, err := os.ReadFile(path)
+	data, err := secret.ReadSettings(path)
 	if err != nil {
 		return nil, err
 	}
@@ -76,6 +77,13 @@ func loadServer(path string) (*Server, error) {
 		if err = s.Provider.Manage(s.Execution); err != nil {
 			return nil, err
 		}
+	}
+	files := append(s.Provider.Secrets(), s.Execution.UpdateKeyFile)
+	for _, h := range s.Webhooks {
+		files = append(files, h.SecretFile)
+	}
+	if err = secret.Check(files...); err != nil {
+		return nil, err
 	}
 	if len(s.Users) == 0 {
 		return nil, errors.New("no operators configured")
@@ -101,6 +109,9 @@ func loadServer(path string) (*Server, error) {
 		if s.Execution == (provider.Grant{}) || !slices.ContainsFunc(s.Users, func(u User) bool { return u.ID == g.User && u.Role == validatorRole }) {
 			return nil, errors.New("a challenge grant needs an update grant and a user with the validator role")
 		}
+	}
+	if err = provider.ValidateDomains(s.Domains); err != nil {
+		return nil, err
 	}
 	hooks := map[string]bool{}
 	for _, h := range s.Webhooks {
@@ -355,6 +366,7 @@ func serve(paths []string) error {
 		for _, h := range site.Webhooks {
 			go site.deliver(ctx, h)
 		}
+		go site.domainWatch(ctx, site.slots, domainTick)
 		if site.Execution.Exclusive {
 			go site.scheduler(ctx, site.slots, scheduleEvery)
 		}

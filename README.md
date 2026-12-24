@@ -254,7 +254,7 @@ Add receivers to a site's server configuration.
 "Webhooks": [{"Name": "tickets-01", "URL": "https://hooks.example/zonectl", "SecretFile": "/run/zonectl/hook-secret"}]
 ```
 
-zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, and when a freeze or schedule changes. The notice has the site, event number, kind, user ID, change ID, state and time. A receiver that needs names or addresses reads the change with its own token.
+zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, when a freeze or schedule changes, and when a problem with a registered domain opens or is fixed. The notice has the site, event number, kind, user ID, change ID, state and time. A receiver that needs names or addresses reads the change with its own token.
 
 - Check `Zonectl-Signature: t=TIME,v1=HEX`. The value is the HMAC-SHA256 of `TIME.BODY` with the secret. Refuse old times.
 - Answer with any 2xx status. zonectl tries again after other answers, with pauses of up to five minutes. A slow or failing receiver never delays a change.
@@ -310,6 +310,44 @@ In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixtur
 The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. These operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
 
 Each proposal holds its chosen address. Approval and retries recheck that exact address and the original prerequisites. A free lower address is available to future requests. If the claim is missing or disagrees with the plan, reconcile it before attempting the change.
+
+## Protect credentials
+
+zonectl never stores a credential in its database, history or exports. The configuration names files, and zonectl reads them at each use. To rotate a credential, replace the file. No restart is needed.
+
+- A credential file must belong to the service account and must not be open to other users. Use `chmod 600`, or 440 with a private group. zonectl refuses to start with an exposed file, and it stops using a file that becomes exposed later. The command line applies the same rule to `ZONECTL_TOKEN_FILE`.
+- Other users must not be able to change the server configuration, because it decides who may do what. It holds only digests of tokens.
+- systemd credentials and mounted Kubernetes or container secrets are ordinary files here and work without extra settings. A vault or trstctl can write the files.
+- Keep the database password out of the environment where you can. PostgreSQL accepts `passfile=/run/zonectl/pgpass` in `ZONECTL_DB`, or local peer authentication without a password.
+
+## Track domains and delegation
+
+zonectl can watch the registered domains that your names depend on. It compares three things: your register, the parent zone and the domain's own servers. It never renews, pays for or transfers a domain, and it changes nothing at a registrar or parent.
+
+Save a register with `zonectl register domains.csv`, or in **Domains and delegation** in the console. The file replaces the whole register.
+
+```csv
+domain,registrar,owner,expires,renewal,nameservers
+example.com,Example Registrar,Web team,2027-11-30,manual,ns1.example.com ns2.example.net
+```
+
+`renewal` is `automatic`, `manual` or `ending`. To check delegation as well, name the servers to ask in the site configuration and restart:
+
+```json
+"Domains": [{"Name": "example.com.", "Parents": ["192.0.2.1:53"], "Servers": ["198.51.100.1:53", "198.51.100.2:53"], "RDAP": "https://rdap.example/"}]
+```
+
+zonectl contacts only these addresses. A nameserver found in an answer is compared but never asked. `RDAP` is optional and reads the expiry date and status from the registry.
+
+The check runs every six hours. Run it at once with `zonectl delegation`, and read the result with `zonectl domains`. It reports:
+
+- registrations that end soon, have ended, or differ from the registry
+- a parent that lists other nameservers than the register or the zone
+- missing or wrong glue addresses
+- nameservers that do not answer, are not authoritative or serve different versions
+- a DS record that matches no key, and key signatures that are invalid or end soon
+
+Each problem names the responsible owner. It opens once, appears in **All sites** and in [webhooks](#webhooks), and is repeated only when it becomes more or less serious. It counts as fixed only after a check in which every configured server answered. Run `./lab/domains` after a fresh `./lab/run managed` to rehearse this with a signed parent and child.
 
 ## Freeze and schedule changes
 

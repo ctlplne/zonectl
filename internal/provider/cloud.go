@@ -9,13 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
+	"zonectl/internal/secret"
 )
 
 // Cloud names the provider account and zone identifiers.
@@ -109,9 +109,9 @@ func (c Cloud) open(ctx context.Context, write bool) (cloudAPI, error) {
 		}
 		file = c.updateFile
 	}
-	raw, err := os.ReadFile(file)
+	raw, err := secret.Read(file)
 	if err != nil || len(raw) == 0 || len(raw) > 64<<10 {
-		return nil, errors.New("missing " + c.system() + " credential")
+		return nil, secret.Reason(err, "missing "+c.system()+" credential")
 	}
 	client, err := RestrictedClient(c.CAFile)
 	if err != nil {

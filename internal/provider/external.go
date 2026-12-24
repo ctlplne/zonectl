@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -22,6 +21,7 @@ import (
 	"time"
 
 	"zonectl/internal/ddi"
+	"zonectl/internal/secret"
 )
 
 // External names one product, its API address and the address space to read.
@@ -72,10 +72,10 @@ type foreignPlan struct {
 
 func (x External) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) (ddi.IPAM, error) {
 	out := ddi.IPAM{Rows: []ddi.IPAMRow{}, Occupied: []ddi.Occupied{}, Notes: []string{}}
-	raw, err := os.ReadFile(x.CredentialFile)
+	raw, err := secret.Read(x.CredentialFile)
 	var cred struct{ Username, Password string }
 	if err != nil || strictJSON(raw, &cred) != nil || cred.Username == "" || cred.Password == "" {
-		return out, errors.New("missing " + externalNames[x.Product] + " credential")
+		return out, secret.Reason(err, "missing "+externalNames[x.Product]+" credential")
 	}
 	client, err := RestrictedClient(x.CAFile)
 	if err != nil {

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"zonectl/internal/ddi"
+	"zonectl/internal/secret"
 )
 
 // NetBox names one server, a private token file and one routing table. VRF 0 is
@@ -57,10 +58,10 @@ type netboxReader struct {
 }
 
 func (n NetBox) open() (*netboxReader, error) {
-	raw, err := os.ReadFile(n.TokenFile)
+	raw, err := secret.Read(n.TokenFile)
 	token := strings.TrimSpace(string(raw))
 	if err != nil || len(token) < 20 || len(token) > 512 || strings.ContainsAny(token, " \t\r\n") {
-		return nil, errors.New("missing NetBox token")
+		return nil, secret.Reason(err, "missing NetBox token")
 	}
 	conf := &tls.Config{MinVersion: tls.VersionTLS12}
 	if n.CAFile != "" {

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -37,6 +38,9 @@ func newClient(endpoint, tokenFile, site string) (*client, error) {
 	}
 	if ip, err := netip.ParseAddr(u.Hostname()); err != nil || !ip.IsLoopback() {
 		return nil, errors.New("endpoint must be a literal loopback address")
+	}
+	if info, err := os.Stat(tokenFile); err == nil && runtime.GOOS != "windows" && info.Mode().Perm()&0o027 != 0 {
+		return nil, errors.New("token_file is open to other users of this machine. Restrict it, for example with chmod 600")
 	}
 	raw, err := os.ReadFile(tokenFile)
 	token := strings.TrimSpace(string(raw))

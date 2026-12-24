@@ -67,6 +67,19 @@
 <ul id="netbox-notes"></ul>
 </div>
 </section>
+<section id="domains" aria-labelledby="domains-title">
+<h2 id="domains-title">Domains and delegation</h2>
+<p id="domains-next"></p>
+<div id="domains-list"></div>
+<h3 id="domains-open-title">Problems</h3>
+<div id="domains-alerts"></div>
+<div id="domains-tools" hidden>
+<button id="domains-check" type="button">Check delegation now</button>
+<form id="domains-form"><label>Domain register <input id="domains-csv" type="file" accept=".csv" required></label>
+<button>Save this register</button></form>
+<p>The file has the columns domain, registrar, owner, expires, renewal and nameservers. It replaces the whole register. zonectl never renews, pays for or transfers a domain.</p>
+</div>
+</section>
 <section id="windows" aria-labelledby="windows-title">
 <h2 id="windows-title">Change windows</h2>
 <p id="freeze-now"></p>
