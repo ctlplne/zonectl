@@ -124,7 +124,9 @@ secret(){ # NAME
  k create secret generic "$1" --from-file=server.json="$work/site/server.json" --from-file=db-ca.crt="$work/ca.crt" --from-file=database="$work/database" >/dev/null
 }
 values(){ printf 'image: {repository: docker.io/library/zonectl, digest: "%s"}\nsiteSecret: %s\npostgresInstance: bench-db\n' "$1" "$2" >"$work/values.yaml"; }
-z(){ k exec -i deployment/bench-zonectl -- /usr/bin/zonectl "$@"; }
+# The probe "inside" carries the same labels, so name the pod that belongs to
+# the Deployment.
+z(){ k exec -i "$(k get pods -l app.kubernetes.io/name=zonectl,app.kubernetes.io/instance=bench,pod-template-hash --field-selector=status.phase=Running -o name | head -1)" -- /usr/bin/zonectl "$@"; }
 running(){ k get pods -l app.kubernetes.io/name=zonectl,app.kubernetes.io/instance=bench,pod-template-hash -o jsonpath='{.items[*].spec.containers[0].image}'; }
 secret site-v1
 values "$old" site-v1
@@ -156,7 +158,7 @@ echo 'PASS the policy let the pod reach only its database and blocked all incomi
 printf 'destinations: [{cidr: %s/32, port: 5432}]\nhosts: [{name: id.example.test, address: %s}]\n' "$decoy" "$decoy" >>"$work/values.yaml"
 helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
 sleep 5
-reach inside "$decoy" 5432
+reach inside "$decoy" 5432; reach outside "$decoy" 5433
 for x in "inside 10.96.0.1 443" "inside $decoy 5433" "outside $inside 8080"; do
  set -- $x
  if reach "$1" "$2" "$3"; then echo "the wider policy allowed $x"; exit 1; fi

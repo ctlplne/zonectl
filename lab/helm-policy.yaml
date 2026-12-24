@@ -4,7 +4,7 @@ apiVersion: v1
 kind: Pod
 metadata: {name: decoy, namespace: zonectl, labels: {role: decoy}}
 spec:
-  containers: [{name: x, image: "docker.io/library/zonectl-helm-postgres:lab", imagePullPolicy: Never, command: ["sh", "-c", "while true; do echo ok | nc -l -p 5432; done"]}]
+  containers: [{name: x, image: "docker.io/library/zonectl-helm-postgres:lab", imagePullPolicy: Never, command: ["sh", "-c", "while true; do echo ok | nc -l -p 5433; done & while true; do echo ok | nc -l -p 5432; done"]}]
 ---
 apiVersion: v1
 kind: Pod
