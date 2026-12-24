@@ -220,8 +220,12 @@ func (s *Server) runDue(ctx context.Context, now time.Time) error {
 			continue
 		}
 		// The person who scheduled it must still be an operator here.
-		if !slices.ContainsFunc(s.Users, func(u User) bool { return u.ID == x.By && u.Role == "operator" }) {
-			if err := note("stopped", "The operator who scheduled this change no longer has that role."); err != nil {
+		var allowed bool
+		if err := s.DB.Do(ctx, false, func(t *store.Tx) (e error) { allowed, e = s.mayStillOperate(t, x.By, now); return e }); err != nil {
+			return err
+		}
+		if !allowed {
+			if err := note("stopped", "The operator who scheduled this change no longer has that role, or did not sign in during the last 30 days."); err != nil {
 				return err
 			}
 			continue

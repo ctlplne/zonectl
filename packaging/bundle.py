@@ -23,9 +23,8 @@ def digest(data):
 def encode(obj):
     return (json.dumps(obj, indent=2, sort_keys=True) + '\n').encode()
 
-def load_module(path, version):
-    escaped = ''.join('!' + c.lower() if c.isupper() else c for c in path + '@' + version)
-    return (cache / escaped / 'LICENSE').read_bytes()
+def module_folder(path, version):
+    return cache / ''.join('!' + c.lower() if c.isupper() else c for c in path + '@' + version)
 
 revision = call('git', 'rev-parse', 'HEAD')
 epoch = int(call('git', 'show', '-s', '--format=%ct', revision))
@@ -62,7 +61,12 @@ for name in ('zonectl', 'zoneproof'):
         deps[mod['Path']] = mod
 
 for path,mod in sorted(deps.items()):
-    files[docs+'licenses/'+path+'/LICENSE'] = load_module(path, mod['Version'])
+    folder = module_folder(path, mod['Version'])
+    files[docs+'licenses/'+path+'/LICENSE'] = (folder/'LICENSE').read_bytes()
+    # Apache-2.0 requires the notices of a module to travel with it.
+    for notice in ('NOTICE', 'NOTICE.txt', 'NOTICE.md'):
+        if (folder/notice).exists():
+            files[docs+'licenses/'+path+'/'+notice] = (folder/notice).read_bytes()
     components.append({'type':'library','name':path,'version':mod['Version'],
                        'purl':'pkg:golang/'+path+'@'+mod['Version'],
                        'properties':[{'name':'go:module:sum','value':mod['Sum']}]})

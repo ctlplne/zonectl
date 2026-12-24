@@ -64,7 +64,7 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			now := time.Now()
 			switch action {
 			case "/v1/retire":
-				if job.State != "verified" || p.Requester != u.ID {
+				if job.State != "verified" || !same(p.Requester, u.ID) {
 					return ddi.ErrDrift
 				}
 				network, err := t.VerifiedNetwork(p.ID)
@@ -84,7 +84,7 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			}
 			switch action {
 			case "/v1/review":
-				if p.Requester == u.ID || job.State != "retire-proposed" || n != 0 {
+				if same(p.Requester, u.ID) || job.State != "retire-proposed" || n != 0 {
 					return ddi.ErrDrift
 				}
 				done = true

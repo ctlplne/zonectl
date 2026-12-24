@@ -132,6 +132,7 @@ function signedIn(text:string){
  el('signed-in').textContent=text
  el('signed-in').hidden=!text
  el('sign-in').hidden=!!text
+ el('logins').hidden=!!text
  el('disconnect').hidden=!text
 }
 function resetSite(){
@@ -251,6 +252,49 @@ el('site').onchange=()=>{
  site=(el('site') as HTMLSelectElement).value
  void loadInventoryReport()
 }
+// Organization sign-in. The secret stays in this tab, and the code in the
+// address only works together with it.
+const base64url=(b:Uint8Array)=>btoa(String.fromCharCode(...b)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
+async function startLogin(name:string){
+ const secret=base64url(crypto.getRandomValues(new Uint8Array(32)))
+ const sum=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(secret))
+ sessionStorage.setItem('login',secret)
+ location.assign('/login?name='+encodeURIComponent(name)+'&challenge='+base64url(new Uint8Array(sum)))
+}
+async function finishLogin(){
+ const mark=location.hash
+ const secret=sessionStorage.getItem('login')
+ if(mark.startsWith('#login')){history.replaceState(null,'','/');sessionStorage.removeItem('login')}
+ if(mark==='#login-failed'){message('The sign-in did not work. Try again, or ask your administrator.');return}
+ if(mark==='#login-unavailable'){message('The sign-in service cannot be reached.');return}
+ if(!mark.startsWith('#login='))return
+ const ID=mark.slice(7)
+ if(!secret){
+  // Someone started this sign-in in a terminal, or sent this address.
+  el('terminal-code').textContent='Code for the terminal: '+ID+'. Enter it only if you started zonectl login yourself, and never give it to anyone.'
+  el('terminal-code').hidden=false
+  return
+ }
+ signedIn('Signing in')
+ try{
+  const s=await api('session',JSON.stringify({ID,Verifier:secret}))
+  resetSite()
+  token=s.Token
+  void loadSites()
+ }catch(e){signedIn('');message((e as Error).message)}
+}
+async function offerLogins(){
+ const names=await api('logins').catch(()=>[]) as string[]
+ el('logins').replaceChildren(...names.map(name=>{
+  const b=document.createElement('button')
+  b.type='button'
+  b.textContent='Sign in with '+name
+  b.onclick=()=>void startLogin(name)
+  return b
+ }))
+}
+void offerLogins()
+void finishLogin()
 el('login').onsubmit=e=>{
  e.preventDefault()
  resetSite()
@@ -644,6 +688,7 @@ function updateSearchStatus(){
  el('lookup-status').textContent=counts+' Checked '+new Date(Checked).toLocaleTimeString()+'. '+warning+' A match or absence cannot prove availability.'
 }
 el('disconnect').onclick=()=>{
+ void fetch('/v1/logout',{method:'POST',headers:{Authorization:'Bearer '+token},body:'{}',keepalive:true}).catch(()=>{})
  session++
  token=''
  current=undefined

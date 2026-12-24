@@ -28,7 +28,7 @@ func (s *Server) cancel(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	err := s.DB.Do(ctx, true, func(t *store.Tx) error {
 		var e error
 		job, e = t.Work(in.ID)
-		if errors.Is(e, pgx.ErrNoRows) || e == nil && u.Role == "requester" && job.Plan.Requester != u.ID {
+		if errors.Is(e, pgx.ErrNoRows) || e == nil && u.Role == "requester" && !same(job.Plan.Requester, u.ID) {
 			problem = "No matching request."
 			return nil
 		}

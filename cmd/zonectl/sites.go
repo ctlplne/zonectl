@@ -43,6 +43,7 @@ type Estate struct {
 	reads   chan struct{}
 	compute chan struct{}
 	ready   func(context.Context) error
+	logins  *logins
 }
 type estateSite struct {
 	*Server
@@ -96,11 +97,24 @@ func loadServer(path string) (*Server, error) {
 			return nil, errors.New("invalid role")
 		}
 		_, digestErr := hex.DecodeString(u.Digest)
-		if u.ID == "" || seen["id:"+u.ID] || len(u.Digest) != 64 || digestErr != nil || u.Digest != strings.ToLower(u.Digest) || seen[u.Digest] {
+		if u.ID == "" || strings.Contains(u.ID, "#") || seen["id:"+u.ID] || len(u.Digest) != 64 || digestErr != nil || u.Digest != strings.ToLower(u.Digest) || seen[u.Digest] {
 			return nil, errors.New("invalid or duplicate identity")
 		}
 		seen["id:"+u.ID] = true
 		seen[u.Digest] = true
+	}
+	if s.Login != nil {
+		if err = s.Login.validate(); err != nil {
+			return nil, err
+		}
+		if err = secret.Check(s.Login.ClientSecretFile); err != nil {
+			return nil, err
+		}
+	}
+	for _, id := range s.Emergency {
+		if !seen["id:"+id] {
+			return nil, errors.New("an emergency user needs an entry in Users")
+		}
 	}
 	for _, g := range s.Challenges {
 		if err = g.Validate(s.Provider.Scope); err != nil {
@@ -131,9 +145,10 @@ func newEstate(servers []*Server) (*Estate, error) {
 	if len(servers) == 0 || len(servers) > maxSites {
 		return nil, fmt.Errorf("configure 1 to %d sites", maxSites)
 	}
-	e := &Estate{reads: make(chan struct{}, overviewReads), compute: make(chan struct{}, runtime.GOMAXPROCS(0))}
+	e := &Estate{reads: make(chan struct{}, overviewReads), compute: make(chan struct{}, runtime.GOMAXPROCS(0)), logins: newLogins()}
 	people := map[string][2]string{}
 	locks := map[string]string{}
+	owners := map[string]string{}
 	for _, s := range servers {
 		a := s.Provider.Scope
 		p := netip.MustParsePrefix(a.Prefix)
@@ -161,6 +176,16 @@ func newEstate(servers []*Server) (*Estate, error) {
 			}
 			locks[g.Socket] = g.Lock
 		}
+		if s.Login != nil {
+			if old, ok := owners[s.Login.Name]; ok && old != a.Tenant {
+				return nil, errors.New("one login cannot serve two tenants. Register a client for each")
+			}
+			owners[s.Login.Name] = a.Tenant
+			if err := e.logins.add(*s.Login); err != nil {
+				return nil, err
+			}
+		}
+		s.logins = e.logins
 		s.cache = new(siteCache)
 		e.sites = append(e.sites, &estateSite{Server: s, id: siteID(a), slots: make(chan struct{}, siteSlots)})
 	}
@@ -203,11 +228,19 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.Host != endpoint {
 		http.Error(w, "use the loopback address", 400)
 		return
 	}
-	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+	switch {
+	case r.URL.Path == "/login":
+		e.logins.start(w, r)
+		return
+	case r.URL.Path == "/callback":
+		e.logins.callback(w, r)
+		return
+	case !strings.HasPrefix(r.URL.Path, "/v1/"):
 		web.Serve(w, r)
 		return
 	}
@@ -223,10 +256,25 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 		}
 		return
 	}
+	switch r.Method + " " + r.URL.Path {
+	case "GET /v1/logins":
+		send(w, 200, e.loginNames())
+		return
+	case "POST /v1/session":
+		e.openSession(w, r)
+		return
+	case "POST /v1/logout":
+		e.closeSession(w, r)
+		return
+	}
 	var allowed []*estateSite
 	list := []siteEntry{}
 	for _, s := range e.sites {
 		if u, ok := s.user(r); ok {
+			if e.breakGlass(r.Context(), s, u) != nil {
+				send(w, 503, "Emergency access could not be recorded, so it was refused.")
+				return
+			}
 			allowed = append(allowed, s)
 			w.user = u.ID
 			list = append(list, entry(s, u))

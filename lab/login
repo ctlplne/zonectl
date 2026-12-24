@@ -1,0 +1,101 @@
+#!/bin/sh
+# Organization sign-in with a real Keycloak server. Run after ./lab/run managed,
+# then finish with ./lab/run clean. Accounts and passwords are synthetic and
+# exist only in this lab. Keycloak listens on the lab container's loopback.
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+./lab/run verify
+server=zonectl-ddi-service
+idp=zonectl-ddi-login
+image=quay.io/keycloak/keycloak@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+work=$(mktemp -d build/login-XXXXXX)
+browser=
+trap 'if [ -n "$browser" ]; then docker rm -f -v "$browser" >/dev/null 2>&1; fi; rm -r "${work:?}"' EXIT
+docker cp lab/. "$server:/lab/"
+python3 - "$work" <<'PY'
+import json,secrets,sys
+client=secrets.token_hex(24); password=secrets.token_hex(12)
+people={'ana':'net-dev','ben':'net-review','cleo':'net-ops','dana':'staff'}
+realm=dict(realm='example',enabled=True,sslRequired='none',groups=[dict(name=g) for g in sorted(set(people.values()))],
+ users=[dict(username=u,email=u+'@example.test',emailVerified=True,firstName=u.title(),lastName='Example',enabled=True,groups=[g],credentials=[dict(type='password',value=password)]) for u,g in people.items()],
+ clients=[dict(clientId='zonectl',secret=client,enabled=True,publicClient=False,standardFlowEnabled=True,directAccessGrantsEnabled=False,redirectUris=['http://127.0.0.1:8771/callback'],
+  attributes={'pkce.code.challenge.method':'S256'},defaultClientScopes=['profile','email','basic'],
+  protocolMappers=[dict(name='groups',protocol='openid-connect',protocolMapper='oidc-group-membership-mapper',config={'claim.name':'groups','full.path':'false','id.token.claim':'true'})])])
+json.dump(realm,open(sys.argv[1]+'/realm.json','w'))
+open(sys.argv[1]+'/client','w').write(client)
+open(sys.argv[1]+'/password','w').write(password)
+PY
+docker create --pull never --name "$idp" --label org.zonectl.lab=isolated-v1 --network "container:$server" --cap-drop ALL "$image" \
+ start-dev --import-realm --http-host=127.0.0.1 --http-port=8180 --http-management-port=8181 --hostname=http://127.0.0.1:8180 >/dev/null
+# Keycloak's own account must own the data folder, which does not exist yet.
+python3 - "$work/realm.json" <<'PY' | docker cp - "$idp:/opt/keycloak"
+import io,sys,tarfile
+data=open(sys.argv[1],'rb').read()
+out=tarfile.open(fileobj=sys.stdout.buffer,mode='w|')
+for name in ('data','data/import','data/import/example.json'):
+    item=tarfile.TarInfo(name); item.uid=1000; item.gid=0
+    if name.endswith('.json'): item.mode,item.size=0o600,len(data)
+    else: item.type,item.mode=tarfile.DIRTYPE,0o700
+    out.addfile(item,io.BytesIO(data) if item.isfile() else None)
+out.close()
+PY
+docker start "$idp" >/dev/null
+docker exec -i "$server" sh -c 'umask 077; cat >/run/zc/login-client; chown zonectl_runtime /run/zc/login-client' <"$work/client"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+for i in $(seq 1 120); do if curl -sf -o /run/discovery http://127.0.0.1:8180/realms/example/.well-known/openid-configuration; then break; fi; sleep 2; done
+jq -e '.issuer=="http://127.0.0.1:8180/realms/example"' /run/discovery >/dev/null
+python3 - <<'PY'
+import json
+c=json.load(open('/run/zc/config'))
+c['Login']=dict(Name='Example',Issuer='http://127.0.0.1:8180/realms/example',ClientID='zonectl',ClientSecretFile='/run/zc/login-client',Roles={'net-dev':'requester','net-review':'approver','net-ops':'operator'})
+c['Emergency']=['netops']
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/config
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+INNER
+browser=$(docker run -d --pull never --rm --name zonectl-login-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 600)
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/login.cjs "$browser:/tmp/login.cjs"
+docker exec -i "$browser" sh -c 'umask 077; cat >/tmp/password' <"$work/password"
+docker exec "$browser" node /tmp/login.cjs journey
+# The terminal starts a sign-in, and the browser finishes it.
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+mkfifo /run/login-in
+sh -c 'exec 3<>/run/login-in; zonectl login Example /run/cleo-token <&3 2>/run/login-out; echo $? >/run/login-code' &
+for i in $(seq 1 20); do if grep -q 'Code from the page' /run/login-out 2>/dev/null; then break; fi; sleep 1; done
+grep -o 'http://127.0.0.1:8771/login?.*' /run/login-out >/run/login-url
+INNER
+docker exec "$server" cat /run/login-url | docker exec -i "$browser" sh -c 'cat >/tmp/url'
+docker exec "$browser" node /tmp/login.cjs terminal
+docker exec "$browser" cat /tmp/code | docker exec -i "$server" sh -c 'cat >/run/login-in'
+docker exec -i "$server" sh -es <<'INNER'
+for i in $(seq 1 20); do if [ -e /run/login-code ]; then break; fi; sleep 1; done
+test "$(cat /run/login-code)" = 0
+test "$(stat -c %a /run/cleo-token)" = 600
+export ZONECTL_TOKEN_FILE=/run/cleo-token
+zonectl identity | jq -e '.Role=="operator" and (.ID|startswith("cleo#"))' >/dev/null
+zonectl changes | jq '.[0]|{ID:.Plan.ID,Revision}' >/run/approve
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+zonectl logout >/dev/null
+if zonectl identity >/dev/null 2>&1; then echo 'a session survived sign-out'; exit 1; fi
+echo 'PASS a terminal session came from the same sign-in, published the change and ended at sign-out'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+zonectl history >/run/history
+jq -e '[.[]|select(.Kind=="sign-in")|.Body.Role]|sort|unique==["approver","operator","requester"]' /run/history >/dev/null
+jq -e '([.[]|select(.Kind=="emergency-access")]|length)==1 and any(.[];.Kind=="proposed" and (.Actor|startswith("ana#"))) and any(.[];.Kind=="approved" and (.Actor|startswith("ben#"))) and any(.[];.Kind=="dispatch" and (.Actor|startswith("cleo#")))' /run/history >/dev/null
+if grep -f /run/zc/login-client -f /run/cleo-token /run/history /run/api.log; then echo 'secret in history or log'; exit 1; fi
+if grep -q 'code=\|state=' /run/api.log; then echo 'sign-in code in the log'; exit 1; fi
+echo 'PASS every sign-in, role and actor is in the history, and no secret is. One emergency entry covers the local token'
+INNER
+docker stop -t 5 "$idp" >/dev/null
+docker exec "$server" sh -c 'kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then exit; fi; sleep 1; done; exit 1'
+docker exec "$browser" node /tmp/login.cjs outage
+docker exec "$server" sh -c 'ZONECTL_TOKEN_FILE=/run/zc/netops zonectl identity' | grep -q '"Role":"operator"'
+echo 'PASS with Keycloak down, the page says so and the emergency token still works'
+./lab/run verify

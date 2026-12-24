@@ -254,7 +254,7 @@ Add receivers to a site's server configuration.
 "Webhooks": [{"Name": "tickets-01", "URL": "https://hooks.example/zonectl", "SecretFile": "/run/zonectl/hook-secret"}]
 ```
 
-zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, when a freeze or schedule changes, and when a problem with a registered domain opens or is fixed. The notice has the site, event number, kind, user ID, change ID, state and time. A receiver that needs names or addresses reads the change with its own token.
+zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, when a freeze or schedule changes, when a problem with a registered domain opens or is fixed, and when an emergency token is used. The notice has the site, event number, kind, user ID, change ID, state and time. A receiver that needs names or addresses reads the change with its own token.
 
 - Check `Zonectl-Signature: t=TIME,v1=HEX`. The value is the HMAC-SHA256 of `TIME.BODY` with the secret. Refuse old times.
 - Answer with any 2xx status. zonectl tries again after other answers, with pauses of up to five minutes. A slow or failing receiver never delays a change.
@@ -310,6 +310,32 @@ In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixtur
 The CLI uses `zonectl request lab/request.json`, `zonectl changes` and `zonectl approve approval.json` with the appropriate local token. An approval contains the exact ID and Revision strings from the response (ID is under Plan). Reuse the request ID for retries. Changing the payload requires a new ID. These operations use the matching /v1/ route with a bearer token. Read inventory, changes, history and identity with GET. POST preview and refresh as CSV. POST request and approve as JSON. Read [trust boundaries](lab/BOUNDARIES.md) before enabling managed operations.
 
 Each proposal holds its chosen address. Approval and retries recheck that exact address and the original prerequisites. A free lower address is available to future requests. If the claim is missing or disagrees with the plan, reconcile it before attempting the change.
+
+## Sign in with your organization
+
+People can sign in through any OpenID Connect provider, such as Keycloak, Microsoft Entra ID, Okta or Google Workspace. Add a `Login` to each site and restart:
+
+```json
+"Login": {
+  "Name": "Example",
+  "Issuer": "https://id.example.com/realms/staff",
+  "ClientID": "zonectl",
+  "ClientSecretFile": "/run/zonectl/login-secret",
+  "Roles": {"net-dev": "requester", "net-review": "approver", "net-ops": "operator", "noc": "observer"}
+},
+"Emergency": ["break-glass"]
+```
+
+At the provider, register the redirect address `http://127.0.0.1:8771/callback`, require PKCE with S256, and add the person's groups to the ID token as a claim named `groups`. Use `GroupsClaim` for another name and `Scopes` if the provider needs a scope for it. If the provider uses more than one host, such as Google, list the others in `Hosts`. zonectl connects to no other host.
+
+- `Roles` can differ at each site. If a person's groups give two different roles at one site, they get none there, because one person must not both request and approve.
+- The user ID is the account name and a fixed number, such as `ana@example.com#3f9c01b27a5d6e80`. The number stays the same if the account is renamed, and zonectl compares only the number when it separates duties.
+- A session lasts 8 hours, or `Hours` up to 12. It also ends at sign-out and at a restart. Removing someone from a group takes effect at their next sign-in, so restart zonectl to remove access at once.
+- Every sign-in is recorded in the history with its role. A scheduled change starts only if its operator signed in as an operator during the last 30 days.
+- In a terminal, use `zonectl login Example ~/.zonectl-token` and enter the code that the browser shows. Never enter a code that someone sends you.
+- Keep configured tokens for programs, and one for each emergency user. Each use of an emergency token is recorded once an hour and sent to [webhooks](#webhooks). If it cannot be recorded, it does not work. Someone with both an account and an emergency token counts as two people, so give emergency tokens out with care.
+
+Run `./lab/login` after a fresh `./lab/run managed` to rehearse this with Keycloak.
 
 ## Protect credentials
 

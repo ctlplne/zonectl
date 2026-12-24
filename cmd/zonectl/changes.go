@@ -93,12 +93,12 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			req := body.Request
 			req.Name, _ = ddi.Host(req.Name)
 			req.Device, _ = ddi.MAC(req.Device)
-			if current.Plan.Requester != u.ID || req != original(current.Plan) {
+			if !same(current.Plan.Requester, u.ID) || req != original(current.Plan) {
 				problem = "Request ID was used for another proposal."
 			}
 			return nil
 		}
-		if current.Plan.Requester == u.ID || revision != current.Revision || ddi.Fingerprint(current.Plan) != revision {
+		if same(current.Plan.Requester, u.ID) || revision != current.Revision || ddi.Fingerprint(current.Plan) != revision {
 			problem = "Requires a second user and the exact plan revision."
 			return nil
 		}

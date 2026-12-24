@@ -225,6 +225,16 @@ func (t *Tx) DomainAlerts() ([]ddi.DomainAlert, error) {
 	return ddi.DomainAlerts(events)
 }
 
+// LastSignIn returns the role and time of a person's last sign-in here. The
+// fixed part of the user ID identifies the person.
+func (t *Tx) LastSignIn(fixed string) (role string, at time.Time, err error) {
+	err = t.QueryRow(t.ctx, "SELECT body->>'Role',occurred FROM zonectl.events WHERE kind='sign-in' AND split_part(actor,'#',2)=$1 ORDER BY seq DESC LIMIT 1", fixed).Scan(&role, &at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", at, nil
+	}
+	return role, at, err
+}
+
 // Windows rebuilds change freezes and schedules from the stored events.
 func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 	rows, err := t.Query(t.ctx, byKind, windowKinds)
@@ -241,7 +251,7 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 // noticeKinds are the events worth telling another system about. Reads, saved
 // observations and the delivery records themselves stay local.
 const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
- 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert')`
+ 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access')`
 
 // After returns notable events beyond a position, in order.
 func (t *Tx) After(seq int64, limit int) ([]Event, error) {

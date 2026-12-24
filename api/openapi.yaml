@@ -329,6 +329,59 @@ paths:
                   Freezes: {type: array, items: {$ref: '#/components/schemas/Freeze'}}
                   Schedules: {type: array, items: {$ref: '#/components/schemas/Schedule'}}
         default: {$ref: '#/components/responses/Error'}
+  /logins:
+    get:
+      operationId: logins
+      summary: Names of the organization sign-ins. Needs no token
+      security: []
+      responses:
+        '200':
+          description: Open /login with a name and a challenge in a browser to start
+          content: {application/json: {schema: {type: array, items: {type: string}}}}
+        default: {$ref: '#/components/responses/Error'}
+  /session:
+    post:
+      operationId: session
+      summary: Exchange a finished organization sign-in for a session token
+      description: ID comes from the browser that finished the sign-in. Verifier is the secret whose SHA-256, as unpadded base64url, was the challenge. Each ID works once and for two minutes. The sign-in is recorded at every site where it gives a role.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ID, Verifier]
+              properties:
+                ID: {type: string}
+                Verifier: {type: string}
+      responses:
+        '200':
+          description: Use the token as a bearer token until it expires, zonectl restarts or it is signed out
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Token, User, Expires]
+                properties:
+                  Token: {type: string}
+                  User: {type: string}
+                  Expires: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /logout:
+    post:
+      operationId: logout
+      summary: End the session of this token. A configured token stays valid
+      requestBody:
+        required: false
+        content: {application/json: {schema: {type: object}}}
+      responses:
+        '200':
+          description: The session is over
+          content: {application/json: {schema: {type: string}}}
+        default: {$ref: '#/components/responses/Error'}
   /domains:
     get:
       operationId: domains

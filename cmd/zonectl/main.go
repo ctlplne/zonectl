@@ -41,8 +41,12 @@ type Server struct {
 	Webhooks    []Webhook              `json:",omitempty"`
 	Challenges  []ddi.ChallengeGrant   `json:",omitempty"`
 	Domains     []provider.DomainWatch `json:",omitempty"`
-	DB          store.DB               `json:"-"`
-	cache       *siteCache
+	Login       *Login                 `json:",omitempty"`
+	// Emergency names users whose tokens are for use when the login is down.
+	Emergency []string `json:",omitempty"`
+	DB        store.DB `json:"-"`
+	cache     *siteCache
+	logins    *logins
 }
 type Report struct {
 	Snapshot ddi.Snapshot
@@ -64,6 +68,13 @@ func (s *Server) user(r *http.Request) (User, bool) {
 	for _, u := range s.Users {
 		if subtle.ConstantTimeCompare([]byte(u.Digest), []byte(hex.EncodeToString(h[:]))) == 1 {
 			return u, true
+		}
+	}
+	if s.Login != nil && s.logins != nil {
+		if p, ok := s.logins.session(tok); ok && p.login == s.Login.Name {
+			if role, ok := s.Login.role(p.groups); ok {
+				return User{ID: p.id, Role: role}, true
+			}
 		}
 	}
 	return User{}, false
@@ -290,6 +301,12 @@ func run(args []string) error {
 	case "init", "schema", "upgrade-sql", "index-sql", "help", "--help", "-h":
 		return setup(args)
 	}
+	if args[0] == "login" {
+		if len(args) != 3 {
+			return errors.New("use zonectl login NAME TOKEN_FILE")
+		}
+		return signIn(args[1], args[2], os.Stdin, os.Stderr)
+	}
 	if args[0] == "serve" {
 		if len(args) < 2 {
 			return errors.New("provide one server configuration for each site")
@@ -346,7 +363,7 @@ func run(args []string) error {
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
-	case "delegation":
+	case "delegation", "logout":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
