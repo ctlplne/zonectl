@@ -32,9 +32,20 @@ async function run(){
   assert.equal(await page.getByRole('button',{name:'Lift this freeze'}).count(),0)
   const panel=page.locator('#change-printer-08-001')
   await panel.locator('summary').first().click()
+  // Type while the list is still loading after the refused action. The redraw
+  // must keep the text and the cursor.
+  let slow=0
+  await page.route('**/v1/changes',async route=>{slow++;await new Promise(r=>setTimeout(r,2500));await route.continue()})
   await panel.getByRole('button',{name:'Apply approved change'}).click()
   await message(/frozen until/)
-  await panel.getByLabel('Start (UTC)').fill(at(120))
+  const typed=at(120)
+  await panel.getByLabel('Start (UTC)').fill(typed)
+  await page.waitForResponse(r=>r.url().endsWith('/v1/changes'))
+  await page.waitForTimeout(500)
+  assert.equal(slow,1)
+  assert.equal(await panel.getByLabel('Start (UTC)').inputValue(),typed)
+  assert.equal(await panel.getByLabel('Start (UTC)').evaluate(x=>x===document.activeElement),true)
+  await page.unroute('**/v1/changes')
   await panel.getByLabel('Latest finish (UTC)').fill(at(180))
   await panel.getByRole('button',{name:'Schedule this change'}).click()
   await message(/Scheduled/)

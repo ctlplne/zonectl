@@ -137,6 +137,7 @@ function signedIn(text:string){
 }
 function resetSite(){
  session++
+ drafts.clear()
  resetCapacity()
  resetSearch()
  resetPlan()
@@ -433,8 +434,16 @@ function utc(value:string){
  if(!match||Number.isNaN(Date.parse(value.trim())))throw Error('Enter UTC times such as 2026-12-24T22:00Z.')
  return match[1]+(match[2]??':00')+'Z'
 }
-function textField(label:string){
+// The part after # identifies a person even if the account was renamed.
+const samePerson=(a:string,b:string)=>a.includes('#')&&b.includes('#')?a.split('#')[1]===b.split('#')[1]:a===b
+// Lists are redrawn after each action. Text that someone is typing at that
+// moment, and the cursor, must survive it.
+const drafts=new Map<string,string>()
+function textField(label:string,key:string){
  const field=document.createElement('input')
+ field.dataset.draft=key
+ field.value=drafts.get(key)??''
+ field.oninput=()=>drafts.set(key,field.value)
  field.required=true
  field.autocomplete='off'
  const wrap=document.createElement('label')
@@ -442,29 +451,40 @@ function textField(label:string){
  wrap.append(field)
  return {field,wrap}
 }
+function keepFocus(){
+ const old=document.activeElement
+ if(!(old instanceof HTMLInputElement)||!old.dataset.draft)return ()=>{}
+ const at=old.selectionStart
+ return ()=>{
+  const now=document.querySelector<HTMLInputElement>('input[data-draft="'+CSS.escape(old.dataset.draft!)+'"]')
+  if(now&&now!==old){now.focus();now.setSelectionRange(at,at)}
+ }
+}
 async function drawWindows(role:string){
  const w=await api('windows') as WindowReport
  const next=w.Freezes.find(f=>!f.LiftedBy&&Date.parse(f.From)>Date.parse(w.Now))
  el('freeze-now').textContent=w.Active?'New changes are frozen until '+w.Active.Until+'. '+w.Active.Reason:next?'No freeze is in force now. The next one starts at '+next.From+'. '+next.Reason:'No freeze is in force.'
  el('freeze-panel').hidden=!['operator','approver'].includes(role)
  const freezes=w.Freezes.filter(f=>f.LiftedBy||Date.parse(f.Until)>Date.parse(w.Now)).slice(-20)
+ const refocus=keepFocus()
  el('freeze-list').replaceChildren()
  if(freezes.length){
   table('freeze-list',['Freeze','Reason','Set by','Status'],freezes.map(f=>[f.From+'\n'+f.Until,f.Reason,f.By,f.LiftedBy?'Lifted by '+f.LiftedBy+'\n'+f.LiftedCause:Date.parse(f.From)>Date.parse(w.Now)?'Planned':'In force']))
   const rows=el('freeze-list').querySelectorAll<HTMLTableRowElement>('tbody tr')
   freezes.forEach((f,i)=>{
    if(f.LiftedBy||role!=='approver')return
-   const {field,wrap}=textField('Reason to lift')
+   const {field,wrap}=textField('Reason to lift','lift/'+f.ID)
    const button=document.createElement('button')
    button.textContent='Lift this freeze'
    button.onclick=async()=>{
     if(!field.reportValidity())return
-    try{await api('unfreeze',JSON.stringify({ID:f.ID,Reason:field.value}));await changes();message('Freeze lifted.')}
+    try{await api('unfreeze',JSON.stringify({ID:f.ID,Reason:field.value}));drafts.delete('lift/'+f.ID);await changes();message('Freeze lifted.')}
     catch(err){message(String(err))}
    }
    rows[i].cells[3].append(document.createElement('br'),wrap,button)
   })
  }
+ refocus()
  el('schedule-list').replaceChildren()
  const plans=w.Schedules.slice(-20)
  if(plans.length)table('schedule-list',['Scheduled change','Window','Set by','Status'],plans.map(s=>[s.ID,s.Start+'\n'+s.Until,s.By,s.State+(s.Attempts?', attempt '+s.Attempts:'')+(s.Last?'\n'+s.Last:'')]))
@@ -516,6 +536,7 @@ async function changes(){
  const list:Work[]=await api('changes')
  const dest=el('proposals')
  // Keep the reader's place when the list refreshes after an action.
+ const refocus=keepFocus()
  const opened=new Set([...dest.querySelectorAll<HTMLDetailsElement>(':scope > details[open]')].map(d=>d.id))
  dest.replaceChildren()
  for(const {Plan:p,State:state,Revision} of list){
@@ -553,19 +574,16 @@ async function changes(){
     button.disabled=true
     try{
      const result=await api(path,JSON.stringify({ID:p.ID,Revision,Reason:reason?.value}))
+     if(reason)drafts.delete(reason.dataset.draft!)
      await changes()
      message(p.Claim.Name+' · '+result.State)
     }catch(err){message(String(err));button.disabled=false}
    }
    panel.append(button)
   }
-  if(actionRole==='requester'&&user.ID===p.Requester&&state==='verified'){
-   const reason=document.createElement('input')
-   reason.required=true
-   const label=document.createElement('label')
-   label.textContent='Retirement reason '
-   label.append(reason)
-   panel.append(label)
+  if(actionRole==='requester'&&samePerson(user.ID,p.Requester)&&state==='verified'){
+   const {field:reason,wrap}=textField('Retirement reason','retire/'+p.ID)
+   panel.append(wrap)
    action('Request retirement','retire',reason)
   }
   if(actionRole==='approver'&&state==='retire-proposed')action('Approve retirement','review')
@@ -590,24 +608,24 @@ async function changes(){
   }
   const planned=windows.Schedules.find(s=>s.ID===p.ID&&s.Revision===Revision&&['waiting','running'].includes(s.State))
   if(planned&&['operator','approver'].includes(actionRole??'')){
-   const {field,wrap}=textField('Reason to cancel the schedule')
+   const {field,wrap}=textField('Reason to cancel the schedule','unschedule/'+p.ID)
    const button=document.createElement('button')
    button.textContent='Cancel schedule'
    button.onclick=async()=>{
     if(!field.reportValidity())return
-    try{await api('unschedule',JSON.stringify({ID:p.ID,Revision,Reason:field.value}));await changes();message('Schedule cancelled.')}
+    try{await api('unschedule',JSON.stringify({ID:p.ID,Revision,Reason:field.value}));drafts.delete('unschedule/'+p.ID);await changes();message('Schedule cancelled.')}
     catch(err){message(String(err))}
    }
    panel.append(wrap,button)
   }
   const role=user.Role
-  if(['proposed','approved'].includes(state)&&(role==='approver'||role==='requester'&&user.ID===p.Requester)){
-   const {field,wrap}=textField(role==='approver'?'Reason to reject':'Reason to cancel the request')
+  if(['proposed','approved'].includes(state)&&(role==='approver'||role==='requester'&&samePerson(user.ID,p.Requester))){
+   const {field,wrap}=textField(role==='approver'?'Reason to reject':'Reason to cancel the request','cancel/'+p.ID)
    const button=document.createElement('button')
    button.textContent=role==='approver'?'Reject this request':'Cancel this request'
    button.onclick=async()=>{
     if(!field.reportValidity())return
-    try{await api('cancel',JSON.stringify({ID:p.ID,Revision,Reason:field.value}));await changes();message(p.Claim.Name+' · cancelled. The address is free again.')}
+    try{await api('cancel',JSON.stringify({ID:p.ID,Revision,Reason:field.value}));drafts.delete('cancel/'+p.ID);await changes();message(p.Claim.Name+' · cancelled. The address is free again.')}
     catch(err){message(String(err))}
    }
    panel.append(wrap,button)
@@ -628,13 +646,15 @@ async function changes(){
    panel.append(button,result)
   }
   if(actionRole==='operator'&&state==='approved'&&!planned){
-   const start=textField('Start (UTC)'),until=textField('Latest finish (UTC)')
+   const start=textField('Start (UTC)','start/'+p.ID),until=textField('Latest finish (UTC)','until/'+p.ID)
    const button=document.createElement('button')
    button.textContent='Schedule this change'
    button.onclick=async()=>{
     if(!start.field.reportValidity()||!until.field.reportValidity())return
     try{
      await api('schedule',JSON.stringify({ID:p.ID,Revision,Start:utc(start.field.value),Until:utc(until.field.value)}))
+     drafts.delete('start/'+p.ID)
+     drafts.delete('until/'+p.ID)
      await changes()
      message('Scheduled. It runs inside this window or not at all.')
     }catch(err){message(err instanceof Error?err.message:String(err))}
@@ -666,6 +686,7 @@ async function changes(){
    panel.append(button)
   }
  }
+ refocus()
 }
 
 type InventoryEntry=Assignment & {Kind:string,Detail:string,Matched:boolean,ChangeID?:string}
