@@ -1,0 +1,89 @@
+#!/bin/sh
+# A real Prometheus reads the metrics with the monitor token and raises the
+# shipped alerts. Run after ./lab/run managed, then finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+prometheus=zonectl-ddi-prometheus
+image=prom/prometheus@sha256:6559acbd5d770b15bb3c954629ce190ac3cbbdb2b7f1c30f0385c4e05104e218
+if docker inspect --type container "$prometheus" >/dev/null 2>&1; then echo "$prometheus exists. Run ./lab/run clean." >&2; exit 1; fi
+label='--pull never --label org.zonectl.lab=isolated-v1'
+# The shipped rules with their real times, checked by Prometheus' own tool.
+docker create $label --name "$prometheus" --network none --entrypoint promtool "$image" test rules /tmp/check/prometheus-test.yml >/dev/null
+work=$(mktemp -d build/prometheus-XXXXXX)
+trap 'docker rm -f -v "$prometheus" >/dev/null 2>&1; rm -r "${work:?}"' EXIT
+mkdir "$work/check"
+cp examples/prometheus.yml examples/prometheus-alerts.yml lab/prometheus-test.yml "$work/check/"
+chmod -R a+rX "$work"
+docker cp "$work/check" "$prometheus:/tmp/check"
+docker start -a "$prometheus"
+docker rm -f -v "$prometheus" >/dev/null
+echo 'PASS the shipped alert rules wait for their time and clear in promtool'
+docker cp lab/. "$server:/lab/"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+python3 - <<'PY'
+import hashlib,json,secrets
+token=secrets.token_hex(32)
+open('/run/zc/monitor','w').write(token)
+c=json.load(open('/run/zc/config'))
+c['Users'].append(dict(ID='prometheus',Role='monitor',Digest=hashlib.sha256(token.encode()).hexdigest()))
+c['Watch']=dict(EveryMinutes=5)
+json.dump(c,open('/run/zc/config','w'))
+PY
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+for i in $(seq 1 60);do if ZONECTL_TOKEN_FILE=/run/zc/monitor zonectl metrics 2>/dev/null | grep -q '^zonectl_watch_timestamp_seconds';then exit 0;fi;sleep 1;done
+cat /run/api.log; exit 1
+INNER
+# The same configuration file. Only the waiting times are shorter here.
+sed -e 's/^\( *for:\).*/\1 0s/' examples/prometheus-alerts.yml >"$work/zonectl-alerts.yml"
+{ printf 'global: {scrape_interval: 2s, evaluation_interval: 2s}\n'; cat examples/prometheus.yml; } >"$work/prometheus.yml"
+chmod -R a+rX "$work"
+docker create $label --name "$prometheus" --network "container:$server" --cap-drop ALL --entrypoint /bin/prometheus "$image" \
+ --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/prometheus --web.listen-address=127.0.0.1:9090 >/dev/null
+docker cp "$work/prometheus.yml" "$prometheus:/etc/prometheus/prometheus.yml"
+docker cp "$work/zonectl-alerts.yml" "$prometheus:/etc/prometheus/zonectl-alerts.yml"
+docker exec "$server" cat /run/zc/monitor >"$work/zonectl.token"
+chmod 644 "$work/zonectl.token"
+docker cp "$work/zonectl.token" "$prometheus:/etc/prometheus/zonectl.token"
+docker start "$prometheus" >/dev/null
+docker exec -i "$server" sh -es <<'INNER'
+prom(){ curl -s --max-time 5 --data-urlencode "query=$1" http://127.0.0.1:9090/api/v1/query; }
+firing(){ curl -s --max-time 5 http://127.0.0.1:9090/api/v1/alerts | jq -c '[.data.alerts[]|select(.state=="firing")|.labels.alertname]|unique'; }
+await(){
+ for i in $(seq 1 45);do now=$(firing); if [ "$now" = "$1" ];then return;fi;sleep 1;done
+ echo "expected $1, got $now"; curl -s http://127.0.0.1:9090/api/v1/targets | jq -c '.data.activeTargets[]|[.health,.lastError]'; exit 1
+}
+test "$(ss -Hltn | awk '{print $4}' | grep ':9090$')" = 127.0.0.1:9090
+for i in $(seq 1 30);do if [ "$(prom 'up{job="zonectl"}' | jq -r '.data.result[0].value[1]' 2>/dev/null)" = 1 ];then break;fi;sleep 1;done
+test "$(prom 'zonectl_devices{site="bench"}' | jq -r '.data.result[0].value[1]')" = 1
+await '[]'
+# Every value and label that Prometheus stored, not only the page it read.
+curl -s --data-urlencode 'match[]={job="zonectl"}' http://127.0.0.1:9090/api/v1/series >/run/series
+test "$(jq '.data|length' /run/series)" -gt 20
+if grep -q 'plotter\|192\.0\.2\|02:00\|Facilities\|lab\.test' /run/series;then echo 'inventory value in Prometheus';exit 1;fi
+echo "PASS Prometheus reads zonectl with the shipped configuration. $(jq '.data|length' /run/series) series, no name or address, no false alert"
+restart(){
+ for p in /proc/[0-9]*;do if [ "$(cat "$p/comm" 2>/dev/null)" = zonectl ] && ! grep -qs '^State:.Z' "$p/status";then kill "${p#/proc/}";fi;done
+ sleep 1
+ if [ "${1:-}" != down ];then sh /lab/api;fi
+}
+pid=$(cat /run/kea.pid); kill -STOP "$pid"
+restart
+await '["ZonectlUrgentProblem"]'
+kill -CONT "$pid"
+restart
+await '[]'
+echo 'PASS a silent DHCP server raised the urgent alert, and its return cleared it'
+restart down
+await '["ZonectlDown"]'
+test "$(dig +short @192.0.2.10 -p 5300 plotter.lab.test A)" = 192.0.2.46
+sh /lab/api
+await '[]'
+echo 'PASS a stopped zonectl raised its own alert while DNS kept answering, and the alert cleared after the start'
+echo done >/run/prometheus-phase
+INNER
+test "$(docker exec "$server" cat /run/prometheus-phase)" = done
+docker rm -f -v "$prometheus" >/dev/null
+./lab/run verify

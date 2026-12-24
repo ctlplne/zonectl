@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strings"
@@ -166,7 +167,7 @@ func inventoryEntries(s ddi.Snapshot, jobs []store.Work, now time.Time) []invent
 		add("Device change", w.State+" · retire on "+w.Plan.RetireOn, w.Plan.ID, w.Plan.Claim)
 	}
 	for _, a := range s.Network.Reservations {
-		add("Kea reservation", "Configured reservation", "", a)
+		add(s.DHCPSource()+" reservation", "Configured reservation", "", a)
 	}
 	for _, l := range s.Network.Leases {
 		detail := fmt.Sprintf("State %d", l.State)
@@ -179,7 +180,7 @@ func inventoryEntries(s ddi.Snapshot, jobs []store.Work, now time.Time) []invent
 				detail = "Active at last observation"
 			}
 		}
-		add("Kea lease", detail+" · ends "+time.Unix(l.End, 0).UTC().Format(time.RFC3339), "", ddi.Assignment{Address: l.Address, Device: l.Device})
+		add(s.DHCPSource()+" lease", detail+ends(l), "", ddi.Assignment{Address: l.Address, Device: l.Device})
 	}
 	for _, r := range s.Records {
 		detail := fmt.Sprintf("%s · TTL %d", r.Type, r.TTL)
@@ -251,4 +252,12 @@ func (s *Server) searchIn(last *savedEntry, work *workEntry, q string) inventory
 		s.cache.entries.Store(e)
 	}
 	return matchEntries(snap, e.all, q, now)
+}
+
+// ends names the end of a lease, or says that the server gave none.
+func ends(l ddi.Lease) string {
+	if l.End >= math.MaxUint32 {
+		return " · no end given"
+	}
+	return " · ends " + time.Unix(l.End, 0).UTC().Format(time.RFC3339)
 }

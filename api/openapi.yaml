@@ -1336,7 +1336,8 @@ components:
       required: [Scope, Plan, Sources, Records, Network, Answers]
       properties:
         IPAM: {$ref: '#/components/schemas/IPAM'}
-        DNS: {type: string, enum: ['BIND 9', 'Route 53', 'Azure DNS', 'Google Cloud DNS', 'Cloudflare'], description: System that supplied the zones. Absent means PowerDNS.}
+        DNS: {type: string, enum: ['BIND 9', 'Route 53', 'Azure DNS', 'Google Cloud DNS', 'Cloudflare', 'Windows DNS'], description: System that supplied the zones. Absent means PowerDNS.}
+        DHCPServer: {type: string, enum: ['Windows DHCP'], description: Server that supplied the subnet and leases. Absent means Kea. Any value makes the site read-only.}
         RecordTTL: {type: integer, minimum: 10, maximum: 86400, description: Lifetime for new records at this site in seconds. Absent means 20.}
         ZoneUpdates: {type: boolean, description: True only when a site that is not PowerDNS has a validated update grant}
         Scope: {$ref: '#/components/schemas/Site'}

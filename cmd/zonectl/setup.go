@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"zonectl/internal/provider"
 	"zonectl/internal/store"
@@ -27,6 +28,8 @@ Installation
   zonectl serve CONFIG...         Run one or more sites on 127.0.0.1 port 8771
   zonectl worker CONFIG...        Work beside the servers of remote sites, without a port
   zonectl worker-sql CONFIG LOGIN Print SQL for a database login tied to one site
+
+  zonectl windows-script          Print the read-only script for a Windows DNS or DHCP server
 
 Leaving
   zonectl unpack EXPORT.json DIRECTORY
@@ -72,6 +75,13 @@ func setup(args []string) error {
 			return err
 		}
 		_, err = io.WriteString(os.Stdout, sql)
+		return err
+	case "windows-script":
+		if len(args) != 1 {
+			return errors.New("windows-script takes no arguments")
+		}
+		// Windows PowerShell and Notepad expect the line ends of Windows.
+		_, err := io.WriteString(os.Stdout, strings.ReplaceAll(provider.WindowsScript, "\n", "\r\n"))
 		return err
 	case "schema", "upgrade-sql", "index-sql", "update-sql":
 		if len(args) != 1 {

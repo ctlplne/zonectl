@@ -120,9 +120,32 @@ func stopManagement() {
 	}
 }
 
+// servePlan imitates the address plan of a commercial DDI product over TLS. The
+// plan is read again for each request, so the lab can edit it as its owner.
+func servePlan(product, dir string) {
+	serve := func(w http.ResponseWriter, r *http.Request) {
+		var p standin.Plan
+		raw, err := os.ReadFile(filepath.Join(dir, "ddi-plan.json"))
+		if err != nil || json.Unmarshal(raw, &p) != nil {
+			http.Error(w, "no plan", 500)
+			return
+		}
+		p.Product = product
+		trace("ddi " + r.Method + " " + r.URL.Path)
+		p.ServeHTTP(w, r)
+	}
+	log.Fatal(http.ListenAndServeTLS("127.0.0.1:8443", filepath.Join(dir, "ddi.pem"), filepath.Join(dir, "ddi.key"), http.HandlerFunc(serve)))
+}
+
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == "plan" {
+		servePlan(os.Args[2], os.Args[3])
+	}
+	if len(os.Args) == 3 && os.Args[1] == "windows" {
+		serveWindows(os.Args[2])
+	}
 	if len(os.Args) != 3 {
-		log.Fatal("usage: standin PROVIDER DIRECTORY")
+		log.Fatal("usage: standin PROVIDER DIRECTORY standin plan PRODUCT DIRECTORY or standin windows DIRECTORY")
 	}
 	provider, dir := os.Args[1], os.Args[2]
 	read := func(name string) map[string]string {

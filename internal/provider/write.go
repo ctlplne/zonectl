@@ -21,11 +21,16 @@ type Grant struct {
 	// UpdateKeyFile is the TSIG key for BIND 9 updates, when API is the update
 	// address, or the write credential of a cloud DNS site, when API is empty.
 	UpdateKeyFile string `json:",omitempty"`
+	// zonesOnly marks the grant of a zone move, which never touches DHCP.
+	zonesOnly bool
 }
 
 func (c Config) Writer(g Grant) (Config, error) {
 	if c.PeerSocket != "" {
 		return Config{}, errors.New("redundant DHCP is read-only")
+	}
+	if c.Windows != nil && (c.Windows.DNS || !g.zonesOnly) {
+		return Config{}, errors.New("zonectl only reads Windows servers, so this site takes no write grant")
 	}
 	if !g.Exclusive || c.Scope != g.Scope || !strings.HasPrefix(g.Lock, "/") {
 		return Config{}, errors.New("exclusive execution grant required for this scope")

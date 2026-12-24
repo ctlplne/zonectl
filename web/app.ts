@@ -9,7 +9,7 @@ type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
 type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean}
 type KeaNetwork={DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[],Restricts?:string[]}
-type InventoryReport = {Snapshot:{DNS?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
+type InventoryReport = {Snapshot:{DNS?:string,DHCPServer?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -48,7 +48,7 @@ function render(){
  if(!current)return
  if(views.length)drawViews()
  const {Snapshot:s,Findings:issues}=current
- const site=s.Scope
+ const site=s.Scope,dhcp=s.DHCPServer??'Kea'
  el('scope').textContent=[site.Tenant,site.Site,site.View,site.Prefix].join(' / ')
  el('raw').textContent=JSON.stringify(s,null,2)
  el('sources').replaceChildren(...(s.Sources??[]).map(x=>{
@@ -59,8 +59,8 @@ function render(){
  }))
  el('dynamic').hidden=!s.Network.DDNS
  if(s.Network.DDNS){
-  const active=s.Sources.some(x=>x.System==='Kea subnet'&&fresh(x))
-  el('dynamic-status').textContent=active?'Kea has dynamic DNS enabled. Static device changes are blocked.':'The last check found dynamic DNS enabled. Refresh the subnet before acting.'
+  const active=s.Sources.some(x=>x.System===dhcp+' subnet'&&fresh(x))
+  el('dynamic-status').textContent=active?dhcp+' has dynamic DNS enabled. Static device changes are blocked.':'The last check found dynamic DNS enabled. Refresh the subnet before acting.'
  }
  const pair=s.Peer
  el('kea-pair').hidden=!pair&&!s.Network.HA
@@ -79,7 +79,7 @@ function render(){
  const hasPolicy=Relays.length>0||Classes.length>0
  el('dhcp-path').hidden=!hasPolicy
  if(hasPolicy){
-  const src=s.Sources.find(x=>x.System==='Kea subnet')
+  const src=s.Sources.find(x=>x.System===dhcp+' subnet')
   const relays=Relays.length?'Relay addresses '+Relays.join(', '):'No explicit relay addresses in this subnet'
   el('relay-coverage').textContent=relays+' · '+(src&&fresh(src)?'Observed '+src.Observed:'Expired. Save fresh observations.')
   const describe=(set:OptionSet)=>Object.entries(set).map(([name,value])=>name+' = '+value).join('\n')||'No supported values'
@@ -98,7 +98,7 @@ function render(){
  updateV6Status()
  const query=input('search').value.toLowerCase()
  const plan=(s.Plan??[]).filter(a=>Object.values(a).join(' ').toLowerCase().includes(query))
- table('assignments',['CSV assignment','Owner and device','Kea lease','Forward lookup','Reverse lookup'],plan.map(a=>{
+ table('assignments',['CSV assignment','Owner and device',dhcp+' lease','Forward lookup','Reverse lookup'],plan.map(a=>{
   const leases=(s.Network.Leases??[]).filter(l=>l.Device===a.Device||l.Address===a.Address)
   const answers=(typ:string)=>{
    const name=typ==='PTR'?reverseName(a.Address):a.Name
@@ -111,7 +111,7 @@ function render(){
      return r.Server+'\n'+value+' · '+ttl+'s at lookup'
     }).join('\n')
   }
-  const leaseState=(l:Lease)=>l.State===1?'Declined':l.State===2?'Reclaimed':l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired'
+  const leaseState=(l:Lease)=>l.State===1?'Declined':l.State===2?(s.DHCPServer?'Expired':'Reclaimed'):l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired'
   return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+leaseState(l)).join('\n')||'No lease observed',answers(a.Address.includes(':')?'AAAA':'A'),answers('PTR')]
  }))
  table('repairs',['Device','To keep','Service and target','Now','Proposed'],current.Repairs.flatMap(r=>{
@@ -732,7 +732,7 @@ async function changes(){
  el('export').hidden=user.Role!=='operator'
  const network=current?.Snapshot.Network
  const snapshot=current?.Snapshot
- const readOnly=(snapshot?.DNS&&!snapshot.ZoneUpdates)||network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Restricts?.length
+ const readOnly=(snapshot?.DNS&&!snapshot.ZoneUpdates)||snapshot?.DHCPServer||network?.DDNS||network?.HA||current?.Snapshot.Peer||network?.Restricts?.length
  const actionRole=readOnly?undefined:user.Role
  el('observer').hidden=actionRole!=='observer'
  el('request-panel').hidden=actionRole!=='requester'

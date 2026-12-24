@@ -193,7 +193,7 @@ func TestNetBoxFiles(t *testing.T) {
 		{Assignment: second, Node: "plotter", Interface: "eth1", Unmapped: []string{"comments"}},
 	}, Occupied: []ddi.Occupied{
 		{First: "192.0.2.51", Last: "192.0.2.51", Object: "ip-address/3", Name: "spare.lab.test.", Device: "02:00:00:00:00:51", Reason: "Its status is reserved.", Kept: map[string]string{"description": "spare"}},
-		{First: "192.0.2.52", Last: "192.0.2.53", Object: "ip-range/1"},
+		{First: "192.0.2.52", Last: "192.0.2.53", Object: "ip-range/1", Reason: "=HYPERLINK(1)"},
 		{First: "192.0.2.64", Last: "192.0.2.127", Object: "prefix/9"},
 	}}
 	out = files(t, b)
@@ -214,7 +214,12 @@ func TestNetBoxFiles(t *testing.T) {
 	if got := rows(t, out["netbox/12-ip-ranges.csv"]); len(got) != 2 || got[1][0] != "192.0.2.52/24" {
 		t.Error("range", got)
 	}
-	for _, want := range []string{"values that zonectl did not read: comments", "02:00:00:00:00:51", "Create the custom fields"} {
+	got = rows(t, out["source-records.csv"])
+	if len(got) != 6 || !slices.Equal(got[2], []string{"ip-address/0", "192.0.2.47", "192.0.2.47", "b.lab.test.", "02:00:00:00:00:47", "Facilities west", "", "comments"}) ||
+		!slices.Equal(got[3], []string{"ip-address/3", "192.0.2.51", "192.0.2.51", "spare.lab.test.", "02:00:00:00:00:51", "", "Its status is reserved.", ""}) || got[4][2] != "192.0.2.53" || got[4][6] != "'=HYPERLINK(1)" {
+		t.Error("source records", got)
+	}
+	for _, want := range []string{"held 3 addresses or ranges that are not devices. plan.csv cannot hold them", "values that zonectl did not read: comments", "02:00:00:00:00:51", "Create the custom fields"} {
 		if !strings.Contains(string(out["REVIEW.txt"]), want) {
 			t.Error("review lacks", want)
 		}

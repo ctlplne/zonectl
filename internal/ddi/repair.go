@@ -115,7 +115,7 @@ func (s Snapshot) repair(a Assignment, address string, used []string) Repair {
 	for _, x := range s.Network.Reservations {
 		switch {
 		case x.Device == a.Device && x.Address != address:
-			step("Kea", a.Device, x.Address+" "+x.Name, address+" "+short)
+			step(s.DHCPSource(), a.Device, x.Address+" "+x.Name, address+" "+short)
 		case x.Device != a.Device && x.Address == address:
 			block(address + " is reserved for " + x.Device)
 		}

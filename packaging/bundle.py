@@ -85,7 +85,8 @@ sbom = {'bomFormat':'CycloneDX', 'specVersion':'1.6', 'version':1, 'components':
 files[docs+'sbom.cdx.json'] = encode(sbom)
 files[docs+'build.json'] = encode(meta)
 for dest,src in {'README.md':'README.md', 'zoneproof.md':'cmd/zoneproof/README.md',
-                 'openapi.yaml':'api/openapi.yaml', 'site.json':'examples/site.json',
+                 'openapi.yaml':'api/openapi.yaml', 'site.json':'examples/site.json', 'site-windows.json':'examples/site-windows.json',
+                 'prometheus.yml':'examples/prometheus.yml', 'prometheus-alerts.yml':'examples/prometheus-alerts.yml',
                  'install.md':'packaging/README.md', 'helm/README.md':'packaging/helm/README.md', 'boundaries.md':'lab/BOUNDARIES.md'}.items():
     files[docs+dest] = (root/src).read_bytes()
 files[docs+'SHA256SUMS'] = ''.join(digest(data)+'  '+name+'\n' for name,data in sorted(files.items())).encode()

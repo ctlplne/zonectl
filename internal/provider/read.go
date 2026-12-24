@@ -25,6 +25,7 @@ import (
 
 type Config struct {
 	BIND                                      *BIND     `json:",omitempty"`
+	Windows                                   *Windows  `json:",omitempty"`
 	NetBox                                    *NetBox   `json:",omitempty"`
 	External                                  *External `json:",omitempty"`
 	Cloud                                     *Cloud    `json:",omitempty"`
@@ -173,24 +174,42 @@ func (c Config) Validate() error {
 	if c.RecordTTL != 0 && (c.RecordTTL < 10 || c.RecordTTL > 86400) {
 		return errors.New("RecordTTL must be between 10 and 86400 seconds")
 	}
+	// A Windows server can own either role or both. Each other role needs its own
+	// source.
+	socket := strings.HasPrefix(c.Socket, "/")
+	if c.Windows != nil {
+		if e := c.Windows.validate(c.Scope); e != nil {
+			return e
+		}
+		if c.Windows.DHCP {
+			if c.Socket != "" || c.PeerSocket != "" {
+				return errors.New("a site with Windows DHCP has no Kea socket")
+			}
+			socket = true
+		}
+	}
 	if c.PeerSocket != "" && (!strings.HasPrefix(c.PeerSocket, "/") || c.PeerSocket == c.Socket) {
 		return errors.New("use a separate absolute peer socket")
 	}
-	if c.Cloud != nil {
-		if c.BIND != nil || c.API != "" || c.KeyFile != "" || c.Secondary != "" || !strings.HasPrefix(c.Socket, "/") {
+	if c.Windows != nil && c.Windows.DNS {
+		if c.Cloud != nil || c.BIND != nil || c.API != "" || c.KeyFile != "" || c.Secondary != "" || !socket {
+			return errors.New("a site with Windows DNS has no PowerDNS, BIND, cloud or secondary settings. Without Windows DHCP it needs an absolute Kea socket")
+		}
+	} else if c.Cloud != nil {
+		if c.BIND != nil || c.API != "" || c.KeyFile != "" || c.Secondary != "" || !socket {
 			return errors.New("a cloud DNS site uses only its cloud account, an absolute Kea socket and no PowerDNS, BIND or secondary settings")
 		}
 		if e := c.Cloud.validate(); e != nil {
 			return e
 		}
 	} else if c.BIND != nil {
-		if c.API != "" || c.KeyFile != "" || c.Secondary != "" || !strings.HasPrefix(c.Socket, "/") {
+		if c.API != "" || c.KeyFile != "" || c.Secondary != "" || !socket {
 			return errors.New("a BIND 9 site uses only the transfer key, an absolute Kea socket and no PowerDNS or secondary settings")
 		}
 		if e := c.BIND.validate(); e != nil {
 			return e
 		}
-	} else if api, e := netip.ParseAddrPort(c.API); e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !strings.HasPrefix(c.Socket, "/") || !strings.HasPrefix(c.KeyFile, "/") {
+	} else if api, e := netip.ParseAddrPort(c.API); e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !socket || !strings.HasPrefix(c.KeyFile, "/") {
 		return errors.New("expected loopback API, absolute Kea socket and secret file")
 	}
 	if c.Scope.V6() && (c.External != nil || c.NetBox != nil || len(c.Views) > 0) {
@@ -224,6 +243,9 @@ func (c Config) Secrets() []string {
 	out := []string{c.KeyFile}
 	if c.BIND != nil {
 		out = append(out, c.BIND.KeyFile)
+	}
+	if c.Windows != nil {
+		out = append(out, c.Windows.KeyFile)
 	}
 	if c.NetBox != nil {
 		out = append(out, c.NetBox.TokenFile)
@@ -284,6 +306,9 @@ func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]
 
 // DNSSystem names the authoritative zone source shown with each observation.
 func (c Config) DNSSystem() string {
+	if c.Windows != nil && c.Windows.DNS {
+		return ddi.WindowsDNS
+	}
 	if c.BIND != nil {
 		return ddi.BIND9
 	}
@@ -293,6 +318,16 @@ func (c Config) DNSSystem() string {
 	return ddi.PowerDNS
 }
 func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error) {
+	if c.Windows != nil && c.Windows.DNS {
+		if zone != c.Scope.Zone && zone != c.Scope.Reverse {
+			return nil, errors.New("outside zone")
+		}
+		r, err := c.Windows.read(ctx, c.Scope, []string{zone}, false)
+		if err != nil {
+			return nil, err
+		}
+		return r.Zones[0].records(zone)
+	}
 	if c.BIND != nil {
 		if zone != c.Scope.Zone && zone != c.Scope.Reverse {
 			return nil, errors.New("outside zone")
@@ -863,18 +898,40 @@ func (c Config) collect(ctx context.Context, plan, asked []ddi.Assignment) ddi.S
 	if c.Cloud != nil {
 		s.DNS, s.ZoneUpdates = c.Cloud.system(), c.Cloud.managed
 	}
+	var win windowsView
+	if c.Windows != nil {
+		win = c.windows(ctx)
+		if c.Windows.DNS {
+			s.DNS = ddi.WindowsDNS
+		}
+		if c.Windows.DHCP {
+			s.DHCPServer = ddi.WindowsDHCP
+		}
+	}
 	read := func(system string, f func() error) {
 		src := c.source(system)
+		if s.DNS == ddi.WindowsDNS && strings.HasPrefix(system, s.DNS+" ") || s.DHCPServer != "" && strings.HasPrefix(system, s.DHCPServer+" ") {
+			src.Observed, src.Expires = win.src.Observed, win.src.Expires
+		}
 		if err := f(); err != nil {
 			src.Problem = err.Error()
 		}
 		s.Sources = append(s.Sources, src)
 	}
 	for _, z := range []string{c.Scope.Zone, c.Scope.Reverse} {
+		if s.DNS == ddi.WindowsDNS {
+			read(s.DNS+" "+z, func() error { r, e := win.zone(z); s.Records = append(s.Records, r...); return e })
+			continue
+		}
 		read(c.DNSSystem()+" "+z, func() error { r, e := c.ReadZone(ctx, z); s.Records = append(s.Records, r...); return e })
 	}
-	read("Kea subnet", func() error { n, e := c.Network(ctx); s.Network = n; return e })
-	read("Kea leases", func() error { leases, e := c.Leases(ctx); s.Network.Leases = leases; return e })
+	if s.DHCPServer != "" {
+		read(s.DHCPServer+" subnet", func() error { n, e := win.network(c.Scope); s.Network = n; return e })
+		read(s.DHCPServer+" leases", func() error { leases, e := win.leases(c.Scope); s.Network.Leases = leases; return e })
+	} else {
+		read("Kea subnet", func() error { n, e := c.Network(ctx); s.Network = n; return e })
+		read("Kea leases", func() error { leases, e := c.Leases(ctx); s.Network.Leases = leases; return e })
+	}
 	if c.PeerSocket != "" {
 		s.Peer = c.peer(ctx)
 	}

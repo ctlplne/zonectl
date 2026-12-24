@@ -83,7 +83,10 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 			}
 		}
 		if snap.Network.DDNS {
-			bundle.Exceptions = append(bundle.Exceptions, "Kea dynamic DNS is enabled. Rebuild update policy and key references separately. Reconcile live leases and DNS before importing any lease-driven records.")
+			bundle.Exceptions = append(bundle.Exceptions, snap.DHCPSource()+" dynamic DNS is enabled. Rebuild update policy and key references separately. Reconcile live leases and DNS before importing any lease-driven records.")
+		}
+		if snap.DHCPServer != "" {
+			bundle.Exceptions = append(bundle.Exceptions, "The subnet was read from "+snap.DHCPServer+". Policies, filters, failover, user and vendor classes, and options other than routers, DNS servers, domain name and time servers are not exported.")
 		}
 		if snap.Network.HA != nil || snap.Peer != nil {
 			bundle.Exceptions = append(bundle.Exceptions, "Rebuild the Kea pair separately. Peer observations are historical and cannot restore replication or lease authority.")
@@ -92,7 +95,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 			bundle.Exceptions = append(bundle.Exceptions, "This is an IPv6 site. Prefix delegation, temporary addresses and router advertisements are not part of the export, and the lab restore covers IPv4 only.")
 		}
 		if snap.Network.Shared != "" {
-			bundle.Exceptions = append(bundle.Exceptions, "This subnet belongs to the Kea shared network "+snap.Network.Shared+". The network and its other subnets are not reconstructed.")
+			bundle.Exceptions = append(bundle.Exceptions, "This subnet belongs to the shared network "+snap.Network.Shared+". The network and its other subnets are not reconstructed.")
 		}
 		if len(snap.Network.Relays) > 0 || len(snap.Network.Classes) > 0 {
 			bundle.Exceptions = append(bundle.Exceptions, "Relays and client classes require manual migration. Class tests, relay process configuration and option inheritance are not reconstructed.")

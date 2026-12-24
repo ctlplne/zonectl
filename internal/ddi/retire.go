@@ -99,7 +99,7 @@ func (s Snapshot) Complete(now time.Time) bool {
 		return false
 	}
 	zones := s.ZoneSource()
-	expected := []string{zones + " " + s.Scope.Zone, zones + " " + s.Scope.Reverse, "Kea subnet", "Kea leases"}
+	expected := []string{zones + " " + s.Scope.Zone, zones + " " + s.Scope.Reverse, s.DHCPSource() + " subnet", s.DHCPSource() + " leases"}
 	for i, src := range s.Sources {
 		if !src.Fresh(now) || src.System != expected[i] || src.Location != s.Scope.Site+"/"+s.Scope.View {
 			return false
@@ -108,9 +108,10 @@ func (s Snapshot) Complete(now time.Time) bool {
 	return true
 }
 
-// Managed reports whether zonectl can write this snapshot's zones.
-// Other providers are observed only until the site has a validated update grant.
-func (s Snapshot) Managed() bool { return s.DNS == "" || s.ZoneUpdates }
+// Managed reports whether zonectl can write this snapshot's zones and
+// reservations. Other DNS providers are observed only until the site has a
+// validated update grant. Other DHCP servers are always observed only.
+func (s Snapshot) Managed() bool { return s.DHCPServer == "" && (s.DNS == "" || s.ZoneUpdates) }
 
 func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
 	a := p.Claim

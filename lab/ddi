@@ -1,0 +1,132 @@
+#!/bin/sh
+# An imitation of a commercial DDI product owns the address plan through a
+# complete device change with a real client. Then the site leaves the product.
+# usage: lab/ddi infoblox|bluecat|efficientip, after ./lab/run managed.
+# Finish with ./lab/run clean. The imitation uses the field names the adapter
+# expects, so this proves the workflow and never the product's own names.
+set -eu
+cd "$(dirname "$0")/.."
+product=${1:-}
+case "$product" in infoblox|bluecat|efficientip) ;; *) echo 'use infoblox, bluecat or efficientip'; exit 1 ;; esac
+./lab/run verify
+server=zonectl-ddi-service
+GOCACHE="$PWD/build/cache" GOPROXY=off CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/standin-linux ./lab/standin
+docker cp build/standin-linux "$server:/usr/local/bin/standin"
+guest(){
+ phase=$1
+ { cat; echo "echo $phase >/run/ddi-phase"; } | docker exec -i -e PRODUCT="$product" -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es
+ # A guest shell that never received its script must not look like a pass.
+ test "$(docker exec "$server" cat /run/ddi-phase)" = "$phase"
+}
+guest configure <<'INNER'
+umask 077
+jq -e '.Execution.Exclusive==true and .Provider.External==null' /run/zc/config >/dev/null
+cd /run/zc
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=ddi -addext 'subjectAltName=IP:127.0.0.1' -keyout ddi.key -out ddi.pem 2>/dev/null
+python3 - "$PRODUCT" <<'PY'
+import json,secrets,sys
+p=sys.argv[1]
+word=secrets.token_hex(16)
+held={'infoblox':'RESERVED','bluecat':'RESERVED','efficientip':'reserved'}[p]
+device=lambda ip,name,mac,owner,**k: dict(IP=ip,Name=name,MAC=mac,Owner=owner,**k)
+json.dump(dict(User='reader',Password=word,Space='Lab Space',Network='192.0.2.0/24',Pools=[['192.0.2.100','192.0.2.149'],['192.0.2.50','192.0.2.59']],Addresses=[
+ device('192.0.2.45','plotter.lab.test','02:00:00:00:00:45','Facilities',Extra='R1'),
+ device('192.0.2.50','spare.lab.test','','Facilities',State=held)]),open('ddi-plan.json','w'))
+json.dump(dict(Username='reader',Password=word),open('ddi.cred','w'))
+c=json.load(open('config'))
+json.dump(c,open('config.csv','w'))
+c['Provider']['External']=dict(Product=p,URL='https://127.0.0.1:8443'+('/wapi/v2.12' if p=='infoblox' else ''),CredentialFile='/run/zc/ddi.cred',Space='Lab Space',OwnerField='Owner',CAFile='/run/zc/ddi.pem')
+json.dump(c,open('config.ddi','w'))
+PY
+chown zonectl_runtime ddi.cred ddi.pem config.csv config.ddi
+cat >/run/ddi-lib.sh <<'LIB'
+product(){
+ if [ "$1" = down ]; then kill "$(cat /run/ddi.pid)"; rm /run/ddi.pid; sleep 1; return; fi
+ standin plan "$PRODUCT" /run/zc >/run/ddi.log 2>&1 &
+ echo $! >/run/ddi.pid
+ for i in 1 2 3 4 5; do if ss -Hltn 'sport = :8443' | grep -q .; then return; fi; sleep 1; done
+ cat /run/ddi.log; exit 1
+}
+site(){
+ cp -p "/run/zc/config.$1" /run/zc/config.next
+ mv /run/zc/config.next /run/zc/config
+ kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+ for i in $(seq 1 15); do if zonectl identity >/dev/null 2>&1; then return; fi; sleep 1; done
+ cat /run/api.log; exit 1
+}
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+refused(){
+ want=$1; shift
+ if "$@" >/run/ddi-refused 2>&1; then echo "accepted: $*"; exit 1; fi
+ if ! grep -q "$want" /run/ddi-refused; then echo "expected: $want"; cat /run/ddi-refused; exit 1; fi
+}
+save(){ zonectl plan >/run/ddi-read; jq '{Revision:.Plan.Revision}' /run/ddi-read >/run/ddi-revision; zonectl plan /run/ddi-revision >/run/ddi-saved; }
+edit(){ jq "$1" /run/zc/ddi-plan.json >/run/zc/ddi-plan.next; mv /run/zc/ddi-plan.next /run/zc/ddi-plan.json; }
+LIB
+. /run/ddi-lib.sh
+product up
+site ddi
+refused 'owns this site' zonectl refresh /lab/plan.csv
+save
+jq -e '.Snapshot.IPAM as $p | $p.Source.Problem=="" and $p.Routing=="Lab Space" and ([$p.Rows[]|[.Address,.Name,.Device,.Owner]]==[["192.0.2.45","plotter.lab.test.","02:00:00:00:00:45","Facilities"]]) and
+ ([$p.Occupied[]|[.First,.Last]]|sort)==[["192.0.2.100","192.0.2.149"],["192.0.2.50","192.0.2.50"]] and all(.Snapshot.Sources[]; .Problem=="") and any(.Findings[]; .Problem|contains("PTR differs"))' /run/ddi-saved >/dev/null
+echo "PASS the $PRODUCT plan was read over TLS and compared with live DNS and DHCP"
+as developer request /lab/request.json >/run/proposed
+jq -e '.Plan.Claim.Address=="192.0.2.51"' /run/proposed >/dev/null
+jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
+edit '.Addresses+=[{"IP":"192.0.2.51","Name":"walkup.lab.test","MAC":"","Owner":"Facilities"}]'
+refused 'Prerequisites changed' as reviewer approve /run/approve
+edit 'del(.Addresses[]|select(.IP=="192.0.2.51"))'
+save
+as reviewer approve /run/approve >/dev/null
+echo 'PASS an address that the product holds was skipped, and an edit there stopped the approval'
+product down
+refused 'provider state' zonectl apply /run/approve
+zonectl evidence printer-07-001 | jq -e 'all(.[]; .Kind!="dispatch")' >/dev/null
+product up
+touch /run/fail-ptr
+if zonectl apply /run/approve >/dev/null 2>&1; then exit 1; fi
+product down
+rm /run/fail-ptr
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+test "$(grep -cx 'accepted A' /run/read-trace)" = 1
+test "$(grep -cx 'accepted PTR' /run/read-trace)" = 1
+echo 'PASS without the product nothing new started, and a started change finished with one write for each record'
+product up
+INNER
+./lab/client ddi serving
+./lab/attest
+guest leave <<'INNER'
+. /run/ddi-lib.sh
+umask 077
+zonectl plan | jq -e 'any(.Changes[]; .Address=="192.0.2.51" and .Kind=="claim missing")' >/dev/null
+# Only reads, apart from the BlueCat sign-in.
+if grep '^ddi ' /run/read-trace | grep -v '^ddi GET ' | grep -v '^ddi POST /api/v2/sessions$'; then exit 1; fi
+product down
+zonectl export >/run/ddi-export
+rm -rf /run/leaving
+env -u ZONECTL_TOKEN_FILE zonectl unpack /run/ddi-export /run/leaving >/dev/null
+grep -q 'held 2 addresses or ranges that are not devices. plan.csv cannot hold them' /run/leaving/REVIEW.txt
+python3 - <<'PY'
+import csv
+rows=list(csv.DictReader(open('/run/leaving/source-records.csv')))
+assert sorted((r['first'],r['last']) for r in rows if r['held_because'])==[('192.0.2.100','192.0.2.149'),('192.0.2.50','192.0.2.50')], rows
+one=[r for r in rows if r['first']=='192.0.2.45'][0]
+assert one['record'] and 'Rack' in one['fields_not_read'], one
+assert [r['address'] for r in csv.DictReader(open('/run/leaving/plan.csv'))]==['192.0.2.45','192.0.2.51']
+PY
+for z in lab.test 2.0.192.in-addr.arpa; do test -s "/run/leaving/zones/$z.zone"; done
+kea-dhcp4 -t /run/leaving/kea-dhcp4.json >/run/kea-test.log 2>&1 || { cat /run/kea-test.log; exit 1; }
+# The site goes on without the product. The held address stays out of its range.
+jq '.Delegated.First="192.0.2.51"' /run/zc/config.csv >/run/zc/config.left
+chown zonectl_runtime /run/zc/config.left
+site left
+zonectl refresh /run/leaving/plan.csv >/run/ddi-left
+jq -e '.Snapshot.IPAM==null and (.Snapshot.Plan|length)==2 and all(.Snapshot.Sources[]; .Problem=="") and all(.Findings[]; .Address!="192.0.2.51")' /run/ddi-left >/dev/null || { jq -c '[.Snapshot.Sources[].Problem],.Findings' /run/ddi-left; exit 1; }
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+as developer request /run/next | jq -e '.Plan.Claim.Address=="192.0.2.52"' >/dev/null
+echo 'PASS the site left the product with its records, identifiers and held addresses listed, and went on from its own plan'
+INNER
+docker exec "$server" cat /run/ddi-saved | ruby api/response.rb inventory
+docker exec "$server" cat /run/ddi-export | ruby api/response.rb export
+./lab/run verify

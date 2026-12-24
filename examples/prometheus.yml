@@ -1,0 +1,11 @@
+# Prometheus on the same host as zonectl. The API listens on loopback only.
+# Create the token with the role monitor. It can read these counts and nothing else.
+scrape_configs:
+  - job_name: zonectl
+    metrics_path: /v1/metrics
+    authorization:
+      credentials_file: /etc/prometheus/zonectl.token
+    static_configs:
+      - targets: ["127.0.0.1:8771"]
+rule_files:
+  - /etc/prometheus/zonectl-alerts.yml

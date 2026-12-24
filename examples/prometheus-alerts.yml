@@ -1,0 +1,70 @@
+# Alert rules for zonectl. Adjust the times to your own on-call duty.
+# DNS and DHCP keep serving when zonectl is down, so nothing here says that they stopped.
+groups:
+  - name: zonectl
+    rules:
+      - alert: ZonectlDown
+        expr: up{job="zonectl"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: zonectl does not answer
+          action: Check the zonectl service and its database. DNS and DHCP do not depend on it.
+      - alert: ZonectlSiteUnreadable
+        expr: zonectl_site_readable == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The saved data of {{ $labels.site }} cannot be read"
+          action: Check the database and the zonectl log.
+      - alert: ZonectlUrgentProblem
+        expr: zonectl_alerts{level="urgent"} > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.site }} has {{ $value }} urgent problems"
+          action: Run zonectl overview, or open All sites in the console.
+      - alert: ZonectlProblem
+        expr: zonectl_alerts{level="warning"} > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.site }} has {{ $value }} open problems"
+          action: Run zonectl overview, or open All sites in the console.
+      - alert: ZonectlWatchStopped
+        # Set this above twice the EveryMinutes value of your sites.
+        expr: time() - zonectl_watch_timestamp_seconds > 7200
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.site }} was not checked for two hours"
+          action: Check the zonectl log. Until then the alerts of this site are old.
+      - alert: ZonectlDomainUrgent
+        expr: zonectl_domain_problems{level="urgent"} > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "A registered domain of {{ $labels.site }} needs its owner now"
+          action: Run zonectl domains.
+      - alert: ZonectlWorkerLost
+        expr: zonectl_worker_connected == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "The worker of {{ $labels.site }} is not connected"
+          action: Check the worker service and the line to the site. DNS and DHCP at the site do not depend on it.
+      - alert: ZonectlChangeUnfinished
+        expr: sum by (tenant, site, view) (zonectl_changes{state=~"reserving|persisting|publishing-.*|withdrawing-.*|unreserving|persisting-retirement|removed"}) > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.site }} has {{ $value }} changes that stopped partway"
+          action: Run zonectl changes, correct the cause and apply the same change again.
+      - alert: ZonectlPoolNearlyFull
+        # From the last saved observation, not from the DHCP server directly.
+        expr: zonectl_pool_leases / zonectl_pool_addresses > 0.9
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The dynamic pools of {{ $labels.site }} are {{ $value | humanizePercentage }} used"
+          action: Shorten the lease time or enlarge the pool.

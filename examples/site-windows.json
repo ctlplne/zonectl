@@ -1,0 +1,22 @@
+{
+  "Scope": {
+    "Tenant": "example",
+    "Site": "windows-bench",
+    "Domain": "default",
+    "View": "internal",
+    "Prefix": "192.0.2.0/24",
+    "Zone": "lab.test.",
+    "Reverse": "2.0.192.in-addr.arpa.",
+    "SubnetID": 7
+  },
+  "Windows": {
+    "Server": "192.0.2.10:22",
+    "User": "EXAMPLE\\zonectl-read",
+    "KeyFile": "/run/zonectl/windows.key",
+    "HostKey": "ssh-ed25519 AAAA...the public host key of the server",
+    "DNS": true,
+    "DHCP": true
+  },
+  "Authority": "192.0.2.10:53",
+  "Resolver": "192.0.2.11:53"
+}

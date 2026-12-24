@@ -1,0 +1,94 @@
+#!/bin/sh
+# An imitation of a Windows server supplies the zones and the scope of a fresh
+# ./lab/run managed site. The records and leases come from the live lab servers.
+# This proves how zonectl uses the answers. It does not run the PowerShell script
+# and cannot confirm how a real Windows server behaves. Finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+./lab/execute normal
+./lab/client printer
+./lab/attest
+GOCACHE="$PWD/build/cache" GOPROXY=off CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/standin-linux ./lab/standin
+docker cp build/standin-linux "$server:/usr/local/bin/standin"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+restart(){
+ for p in /proc/[0-9]*;do if [ "$(cat "$p/comm" 2>/dev/null)" = zonectl ] && ! grep -qs '^State:.Z' "$p/status";then kill "${p#/proc/}";fi;done
+ sleep 1; sh /lab/api
+ for i in $(seq 1 15);do if zonectl identity >/dev/null 2>&1;then return 0;fi;sleep 1;done
+ return 1
+}
+zonectl refresh /lab/plan.csv >/run/kea-view
+cd /run/zc
+for k in host user;do openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "windows-$k.key" 2>/dev/null;done
+python3 - <<'PY'
+import base64,json,re,subprocess
+def public(path):
+    out=subprocess.run(['openssl','rsa','-in',path,'-noout','-text'],check=True,capture_output=True,text=True).stdout
+    n=int(re.search(r'modulus:\s*([0-9a-f:\s]+?)\n[a-z]',out).group(1).replace(':','').replace(' ','').replace('\n',''),16)
+    e=int(re.search(r'publicExponent: (\d+)',out).group(1))
+    word=lambda b: len(b).to_bytes(4,'big')+b
+    number=lambda x: word(x.to_bytes(x.bit_length()//8+1,'big'))
+    return 'ssh-rsa '+base64.b64encode(word(b'ssh-rsa')+number(e)+number(n)).decode()
+open('/run/zc/windows-user.pub','w').write(public('/run/zc/windows-user.key')+'\n')
+c=json.load(open('/run/zc/config'))
+json.dump(c,open('/run/zc/config.kea','w'))
+c['Execution']={}
+c['Provider'].update(API='',KeyFile='',Socket='',Windows=dict(Server='127.0.0.1:2222',User='zonectl-read',KeyFile='/run/zc/windows-user.key',HostKey=public('/run/zc/windows-host.key'),DNS=True,DHCP=True))
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime windows-user.key config
+socat TCP-LISTEN:2222,bind=127.0.0.1,reuseaddr,fork EXEC:"standin windows /run/zc" >/run/windows.log 2>&1 &
+sleep 1
+wrote=$(grep -cE '^(accepted|config-set|config-write)' /run/read-trace)
+restart || { cat /run/api.log; exit 1; }
+zonectl refresh /lab/plan.csv >/run/windows-view
+# Both readings of the same live services must agree.
+jq -es '
+ def set: [.[]|{Name,Type,TTL,Values:(.Values|sort)}]|sort_by(.Name,.Type);
+ def held: [.Reservations[]|[.Address,.Device]]|sort;
+ def used: [.Leases[]|select(.State==0)|[.Address,.Device]]|sort;
+ .[0].Snapshot as $kea | .[1].Snapshot as $win |
+ $win.DNS=="Windows DNS" and $win.DHCPServer=="Windows DHCP" and all($win.Sources[]; .Problem=="") and
+ ($kea.Records|set)==($win.Records|set) and $kea.Network.Pools==$win.Network.Pools and $kea.Network.Options==$win.Network.Options and
+ ($kea.Network|held)==($win.Network|held) and ($kea.Network|used)==($win.Network|used) and ($win.Network|used|length)>0 and
+ ([.[0].Findings[]|.Problem]|sort)==([.[1].Findings[]|.Problem]|sort)' /run/kea-view /run/windows-view >/dev/null || {
+ for f in kea windows;do jq -c '.Snapshot|[.Sources[].Problem],(.Network|del(.Reservations,.Leases)),(.Records|length)' /run/$f-view; jq -c '[.Findings[].Problem]|sort' /run/$f-view; done; exit 1; }
+test "$(grep '^windows ' /run/read-trace | sort -u)" = 'windows powershell.exe -NoProfile -NonInteractive -File "C:\Program Files\zonectl\zonectl-read.ps1" -Zones lab.test,2.0.192.in-addr.arpa -Scope 192.0.2.0'
+echo 'PASS one fixed command over SSH gave the same zones, scope, leases and findings as the direct readers'
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+if as developer request /run/next >/run/x 2>&1;then exit 1;fi
+grep -q 'only reads Windows DHCP' /run/x
+zonectl search printer-07 | jq -e 'any(.Entries[]; .Kind=="Windows DHCP lease" and (.Detail|contains("no end given")))' >/dev/null
+zonectl export >/run/windows-export
+jq -e 'any(.Exceptions[]; contains("Windows DHCP")) and any(.Exceptions[]; contains("Windows DNS"))' /run/windows-export >/dev/null
+rm -rf /run/leaving
+env -u ZONECTL_TOKEN_FILE zonectl unpack /run/windows-export /run/leaving >/dev/null
+kea-dhcp4 -t /run/leaving/kea-dhcp4.json >/run/kea-test.log 2>&1 || { cat /run/kea-test.log; exit 1; }
+test -s /run/leaving/zones/lab.test.zone
+echo 'PASS changes are refused, and the export becomes standard zone files and a Kea subnet'
+pid=$(cat /run/kea.pid); kill -STOP "$pid"
+zonectl refresh /lab/plan.csv >/run/windows-down
+kill -CONT "$pid"
+jq -e 'all(.Snapshot.Sources[]; .Problem|contains("DHCP Server service"))' /run/windows-down >/dev/null
+jq '.Provider.Windows.HostKey=$k' --arg k "$(cat windows-user.pub)" config >config.wrong
+chown zonectl_runtime config.wrong
+cp -p config config.right; mv config.wrong config
+restart
+zonectl refresh /lab/plan.csv | jq -e 'all(.Snapshot.Sources[]; .Problem|contains("another host key"))' >/dev/null
+echo 'PASS a silent service and an unknown host key made every source unavailable'
+test "$(grep -cE '^(accepted|config-set|config-write)' /run/read-trace)" = "$wrote"
+mv config.kea config; chown zonectl_runtime config
+restart
+zonectl device printer-07-001 | jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
+echo 'PASS nothing was written, and the site went on with its earlier configuration'
+echo done >/run/windows-phase
+INNER
+test "$(docker exec "$server" cat /run/windows-phase)" = done
+docker exec "$server" cat /run/windows-view | ruby api/response.rb inventory
+docker exec "$server" cat /run/windows-export | ruby api/response.rb export
+./lab/run verify

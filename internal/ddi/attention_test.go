@@ -1,6 +1,9 @@
 package ddi
 
 import (
+	"os"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,5 +42,23 @@ func TestNextStep(t *testing.T) {
 	SortAttention(list)
 	if got := list[0].ID + list[1].ID + list[2].ID + list[3].ID; got != "abdc" {
 		t.Fatal(got)
+	}
+}
+
+// The shipped alert must cover every state in which a change can stop partway.
+func TestAlertCoversStoppedChanges(t *testing.T) {
+	raw, err := os.ReadFile("../../examples/prometheus-alerts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`zonectl_changes\{state=~"([^"]+)"`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("no rule for changes")
+	}
+	match := regexp.MustCompile("^(?:" + string(m[1]) + ")$")
+	for state, next := range nextSteps {
+		if stopped := strings.Contains(next[1], "stopped partway"); stopped != match.MatchString(state) {
+			t.Error(state, "stopped partway:", stopped)
+		}
 	}
 }

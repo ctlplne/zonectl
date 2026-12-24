@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"regexp"
@@ -96,10 +97,18 @@ const (
 	AzureDNS   = "Azure DNS"
 	GoogleDNS  = "Google Cloud DNS"
 	Cloudflare = "Cloudflare"
+	WindowsDNS = "Windows DNS"
+)
+
+// DHCP servers. A snapshot with an empty DHCPServer field came from Kea.
+const (
+	Kea         = "Kea"
+	WindowsDHCP = "Windows DHCP"
 )
 
 type Snapshot struct {
 	DNS         string       `json:",omitempty"`
+	DHCPServer  string       `json:",omitempty"`
 	ZoneUpdates bool         `json:",omitempty"`
 	RecordTTL   uint32       `json:",omitempty"`
 	IPAM        *IPAM        `json:",omitempty"`
@@ -125,6 +134,14 @@ func (s Snapshot) ZoneSource() string {
 		return s.DNS
 	}
 	return PowerDNS
+}
+
+// DHCPSource names the server that supplied the subnet, reservations and leases.
+func (s Snapshot) DHCPSource() string {
+	if s.DHCPServer != "" {
+		return s.DHCPServer
+	}
+	return Kea
 }
 
 var label = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -324,27 +341,31 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		}
 	}
 	if s.Network.DDNS {
-		add(Assignment{}, "Kea DDNS", "Kea has dynamic DNS enabled. Static device changes are blocked.", "Check the lease, forward record, reverse record and update service. Establish one writer before changing DNS.")
+		add(Assignment{}, s.DHCPSource()+" DDNS", s.DHCPSource()+" has dynamic DNS enabled. Static device changes are blocked.", "Check the lease, forward record, reverse record and update service. Establish one writer before changing DNS.")
 	}
 	if len(s.Network.Classes) > 0 {
-		add(Assignment{}, "Kea subnet", "Client classes can add options for some devices.", "Confirm the actual options on a client.")
+		add(Assignment{}, s.DHCPSource()+" subnet", "Client classes can add options for some devices.", "Confirm the actual options on a client.")
 	}
 	for _, r := range s.Network.Restricts {
-		add(Assignment{}, "Kea subnet", r+". Device changes are blocked.", "A reserved device might not get its address. Change this at Kea, or keep managing the subnet there.")
+		add(Assignment{}, s.DHCPSource()+" subnet", r+". Device changes are blocked.", "A reserved device might not get its address. Change this at "+s.DHCPSource()+", or keep managing the subnet there.")
 	}
 	if len(s.Network.Relays) > 0 {
-		add(Assignment{}, "Kea subnet", "Clients reach this subnet through a relay.", "Kea cannot show whether the relay works. Verify each change with a client on the far side of the relay.")
+		add(Assignment{}, s.DHCPSource()+" subnet", "Clients reach this subnet through a relay.", s.DHCPSource()+" cannot show whether the relay works. Verify each change with a client on the far side of the relay.")
 	}
 	declined := map[string]bool{}
 	decline := func(source string, leases []Lease, action string) {
 		for _, l := range leases {
 			if l.State == 1 && !declined[l.Address] {
 				declined[l.Address] = true
-				add(Assignment{Address: l.Address}, source, "Client declined this address. Kea probation ends "+time.Unix(l.End, 0).UTC().Format(time.RFC3339)+".", action)
+				until := "and gives no end"
+				if l.End < math.MaxUint32 {
+					until = "until " + time.Unix(l.End, 0).UTC().Format(time.RFC3339)
+				}
+				add(Assignment{Address: l.Address}, source, "Client declined this address. "+s.DHCPSource()+" keeps it back "+until+".", action)
 			}
 		}
 	}
-	decline("Kea leases", s.Network.Leases, "Keep the address on hold. Investigate the conflicting device and confirm reclamation on all peers before reuse.")
+	decline(s.DHCPSource()+" leases", s.Network.Leases, "Keep the address on hold. Investigate the conflicting device and confirm reclamation on all peers before reuse.")
 	if s.Peer != nil {
 		// While one peer is down, only the other one learns of a decline.
 		decline("Kea peer", s.Peer.Network.Leases, "Only the peer knows this. Keep the address on hold until both servers show it.")
@@ -392,7 +413,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 					continue // Declines are reported once per lease, even outside the plan.
 				}
 				if l.Address != a.Address || l.Device != a.Device || l.State != 0 {
-					add(a, "Kea", "Lease conflict at "+l.Address, "Confirm the client and wait for lease authority.")
+					add(a, s.DHCPSource(), "Lease conflict at "+l.Address, "Confirm the client and wait for lease authority.")
 					if l.Device == a.Device {
 						s.reverseOf(a, l.Address, now, add)
 					}
@@ -400,11 +421,11 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 			}
 		}
 		if !live {
-			add(a, "Kea", "No current lease observed", "Check client connectivity. Absence does not prove availability.")
+			add(a, s.DHCPSource(), "No current lease observed", "Check client connectivity. Absence does not prove availability.")
 		}
 		for _, r := range s.Network.Reservations {
 			if (r.Address == a.Address || r.Device == a.Device) && (r.Address != a.Address || r.Device != a.Device) {
-				add(a, "Kea", "Reservation differs at "+r.Address, "Review the identifier with the subnet owner.")
+				add(a, s.DHCPSource(), "Reservation differs at "+r.Address, "Review the identifier with the subnet owner.")
 			}
 		}
 	}

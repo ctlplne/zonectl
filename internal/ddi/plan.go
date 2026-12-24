@@ -114,6 +114,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if len(s.Plan) == 0 || !s.Complete(now) {
 		return plan, missing
 	}
+	if s.DHCPServer != "" {
+		return plan, errors.New("zonectl only reads " + s.DHCPServer + ". Make this change there")
+	}
 	if !s.Managed() {
 		return plan, ErrReadOnlyZones
 	}

@@ -170,6 +170,8 @@ These imports follow the same rules as NetBox. The product owns the plan, zonect
 
 zonectl reads the network twice and stops if the two reads differ. It holds any state it does not recognize.
 
+Run `./lab/ddi infoblox`, `bluecat` or `efficientip` after a fresh `./lab/run managed` to rehearse a device change and the exit from the product with an imitation.
+
 **Test status:** these three imports were tested only against imitations of the APIs. Some BlueCat and EfficientIP field names are not in public documentation and are unconfirmed. Compare the result with the product before you rely on it.
 
 ## Connect an existing BIND 9 server
@@ -228,6 +230,31 @@ For the full lifecycle, start from a clean site and make BIND its only authority
 
 On another clean site, `./lab/bind-managed race` adds a rival record between zonectl's read and its update. `./lab/browser journey` also works after `./lab/bind-managed start`. Finish each run with `./lab/run clean`. Build their image first with `docker build --pull=false -t zonectl-lab:bind-9.18 - < lab/Dockerfile.bind`. To use another BIND, name its image in `ZONECTL_BIND_IMAGE`. ISC's 9.20 image was tested as well. It is built for amd64 only. BIND shares the service guest's network namespace and listens only on the overlay address.
 
+## Read a Windows DNS or DHCP server
+
+zonectl can read the DNS Server and DHCP Server roles of a Windows server, compare them with the address plan and DNS answers, search them and export them. It never changes them. Device requests on such a site are refused.
+
+**Test status:** this reader was tested only against an imitation of a Windows server. The script follows Microsoft's published class documentation, and it has not run on a real server. Try it on a test server and compare the result with the DNS and DHCP consoles before you rely on it.
+
+It needs Windows Server 2019 or later with [the built-in OpenSSH server](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse).
+
+1. Run `zonectl windows-script > zonectl-read.ps1`, read the script, and copy it to `C:\Program Files\zonectl\zonectl-read.ps1` on the server. Only administrators may be able to change it there.
+2. Create an ordinary account for zonectl. Add it to the local group `DHCP Users`, and give it read permission on the DNS server. Do not make it an administrator.
+3. Create a key pair without a passphrase, for example with `ssh-keygen -t ed25519 -N "" -f windows.key`. Put the public key into `.ssh\authorized_keys` of that account. Protect the private key on the zonectl host like any other credential.
+4. Read the server's public host key on the server itself, from `C:\ProgramData\ssh\ssh_host_ed25519_key.pub`. It is the value of `HostKey`. zonectl refuses any other server.
+5. Start from [the example profile](examples/site-windows.json). `DNS` and `DHCP` choose the roles. If only one is on, configure the other source as usual, such as `Socket` for Kea or `BIND`.
+
+zonectl runs that one script with the names of the two zones and the scope, and nothing else. The account could still run other commands, so give it no rights beyond the ones above. `ForceCommand` in `sshd_config` alone does not work here. It would start the script without the zone names and the scope, and zonectl would report an incomplete answer.
+
+What to expect:
+
+- **Dynamic DNS** in the scope, an inactive scope, allow and deny lists, policies and failover are shown as findings. Of a failover pair, only the server you name is read.
+- **Query policies, extra zone scopes and WINS** can change answers for some clients. They are listed, and only the default zone scope is read.
+- **Record types** other than A, AAAA, PTR, CNAME, NS, MX, SRV, SOA and one-line TXT are listed without their values, and `zonectl unpack` leaves them out. Export those zones with the DNS console.
+- A reservation in use has no end time at Windows. zonectl says so instead of inventing one.
+
+To leave Windows DNS, describe the new provider under [Move](#move-to-another-dns-provider). zonectl can compare and copy the zones. DHCP stays where it is. Run `./lab/windows-server` after a fresh `./lab/run managed` to rehearse the reader with the imitation.
+
 ## Connect cloud DNS
 
 A cloud DNS site reads one forward and one reverse zone from Route 53, Azure DNS, Google Cloud DNS or Cloudflare and compares them with the Kea subnet. Put a `Cloud` object in the site profile and leave out `API` and `KeyFile`. `Authority` is still the literal address of a name server that answers for the zones.
@@ -259,7 +286,9 @@ Run `./lab/localstack` for the Route 53 check. For the full lifecycle, run `./la
 
 `GET /v1/metrics` returns Prometheus text for every site the token can use. Add a user with the role `monitor` for your scraper. That token can read metrics and nothing else. The API listens on loopback only, so run the scraper on the same host.
 
-Metrics hold counts and times: age and completeness of saved data, devices, held records, findings, changes in each state, changes waiting for each role, freezes, and use of the dynamic pools. Labels name the tenant, site and view. No device name, address or owner appears. The values come from saved data, so alert on `zonectl_saved_timestamp_seconds` as well.
+Metrics hold counts and times: age and completeness of saved data, devices, held records, findings, changes in each state, changes waiting for each role, freezes, and use of the dynamic pools. Labels name the tenant, site and view. No device name, address or owner appears. The values come from saved data, so they are as old as `zonectl_saved_timestamp_seconds`.
+
+Start from [the Prometheus configuration](examples/prometheus.yml) and [its alert rules](examples/prometheus-alerts.yml). The rules cover a stopped zonectl, urgent and lasting problems, a site that is no longer checked, a lost worker, a change that stopped partway, a domain near its end and a pool that is nearly full. Turn on `Watch` for each site, or most of them have nothing to report. Run `./lab/prometheus` after a fresh `./lab/run managed` to see a real Prometheus raise and clear them.
 
 ### Logs
 
@@ -647,6 +676,7 @@ zonectl unpack export.json leaving
 | `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. |
 | `kea-dhcp4.json` or `kea-dhcp6.json` | The subnet with its pools, options, timers and reservations. Add the interfaces, lease database, control socket and hooks. |
 | `plan.csv` | The address plan in the format that zonectl reads. |
+| `source-records.csv` | Only if another product owned the plan. Every record with its identifier, the addresses it held and the names of fields that were not read. Keep held addresses out of a new site's reservation range, because `plan.csv` cannot hold them. A text that a spreadsheet would run as a formula starts with an apostrophe here. The other files keep every value as it is, so import their columns as text if you open them in a spreadsheet. |
 | `netbox/NN-NAME.csv` | Files for the import pages of NetBox 4. Import them in the order of their numbers. IPv4 only. |
 
 Keys, signatures and records that a provider decides, such as aliases, are left out of the zone files. A signed zone must be signed again. NetBox needs a site, role and type for each device. The export has none, so the files use "Imported from zonectl" for them. Held single addresses become reserved addresses.

@@ -355,7 +355,7 @@ func run(args []string) error {
 		return errors.New("use zonectl help for available commands")
 	}
 	switch args[0] {
-	case "init", "schema", "upgrade-sql", "index-sql", "update-sql", "worker-sql", "help", "--help", "-h":
+	case "init", "schema", "upgrade-sql", "index-sql", "update-sql", "worker-sql", "windows-script", "help", "--help", "-h":
 		return setup(args)
 	}
 	if args[0] == "login" {

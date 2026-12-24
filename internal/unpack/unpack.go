@@ -73,6 +73,9 @@ func Files(b Bundle) (map[string][]byte, error) {
 		return nil, err
 	}
 	out["plan.csv"] = plan
+	if err := source(s, out, note); err != nil {
+		return nil, err
+	}
 	if err := zones(s, out, note); err != nil {
 		return nil, err
 	}
@@ -115,6 +118,38 @@ func planCSV(plan []ddi.Assignment) ([]byte, error) {
 		rows = append(rows, row)
 	}
 	return table(rows)
+}
+
+// source writes one line for each record of the product that owned the plan,
+// with its identifier. plan.csv has no place for addresses that are in use
+// without being a device.
+func source(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error {
+	if s.IPAM == nil {
+		return nil
+	}
+	const name = "source-records.csv"
+	rows := [][]string{{"record", "first", "last", "name", "device", "owner", "held_because", "fields_not_read"}}
+	for _, r := range s.IPAM.Rows {
+		rows = append(rows, []string{r.Record(), r.Address, r.Address, r.Name, r.Device, r.Owner, "", strings.Join(r.Unmapped, ", ")})
+	}
+	for _, o := range s.IPAM.Occupied {
+		rows = append(rows, []string{o.Object, o.First, o.Last, o.Name, o.Device, "", oneLine(o.Reason), ""})
+	}
+	if held := len(s.IPAM.Occupied); held > 0 {
+		note("%s held %d addresses or ranges that are not devices. plan.csv cannot hold them, so a site that starts from it can give them to a device. Keep them out of its reservation range. They are the lines with a reason in %s.", s.IPAM.Source.System, held, name)
+	}
+	// These texts come from another product and people open this file in a
+	// spreadsheet, which would run a cell that begins like a formula.
+	for _, row := range rows {
+		for i, cell := range row {
+			if cell != "" && strings.ContainsRune("=+-@\t\r", rune(cell[0])) {
+				row[i] = "'" + cell
+			}
+		}
+	}
+	raw, err := table(rows)
+	out[name] = raw
+	return err
 }
 
 func table(rows [][]string) ([]byte, error) {
@@ -291,7 +326,7 @@ func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error
 		note("Client class %s is not in %s, because the export does not contain its test.", c.Name, name)
 	}
 	if n.DDNS {
-		note("Kea updated DNS by itself. The zone files contain records of leases. Remove them, or rebuild the update service first.")
+		note(s.DHCPSource() + " updated DNS by itself. The zone files contain records of leases. Remove them, or rebuild the update service first.")
 	}
 	if n.HA != nil || s.Peer != nil {
 		note("Kea ran as a pair. %s describes one server without its partner.", name)

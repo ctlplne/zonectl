@@ -30,6 +30,15 @@ type Move struct {
 func (m Move) Target(site Config) (Config, error) {
 	c := site
 	c.BIND, c.Cloud, c.API, c.KeyFile, c.Authority = m.BIND, m.Cloud, m.API, m.KeyFile, m.Authority
+	if c.Windows != nil {
+		// The zones leave Windows. Its DHCP server may stay.
+		w := *c.Windows
+		if w.DNS = false; w.DHCP {
+			c.Windows = &w
+		} else {
+			c.Windows = nil
+		}
+	}
 	c.Secondary, c.Views, c.PeerSocket, c.NetBox, c.External = "", nil, "", nil, nil
 	if err := c.Validate(); err != nil {
 		return c, err
@@ -49,7 +58,7 @@ func (m Move) Writer(site Config) (Config, error) {
 	if m.Lock == "" {
 		return c, errors.New("no write grant for the new provider")
 	}
-	return c.Writer(Grant{Scope: c.Scope, API: m.Update, Socket: c.Socket, Lock: m.Lock, Exclusive: true, UpdateKeyFile: m.UpdateKeyFile})
+	return c.Writer(Grant{Scope: c.Scope, API: m.Update, Socket: c.Socket, Lock: m.Lock, Exclusive: true, UpdateKeyFile: m.UpdateKeyFile, zonesOnly: true})
 }
 
 func (m Move) Secrets() []string {
