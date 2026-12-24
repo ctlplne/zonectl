@@ -361,6 +361,12 @@ func run(args []string) error {
 		}
 		return signIn(args[1], args[2], os.Stdin, os.Stderr)
 	}
+	if args[0] == "unpack" {
+		if len(args) != 3 {
+			return errors.New("use zonectl unpack EXPORT.json DIRECTORY")
+		}
+		return unpackTo(args[1], args[2], os.Stdout)
+	}
 	if args[0] == "worker" {
 		if len(args) < 2 {
 			return errors.New("provide one server configuration for each site")

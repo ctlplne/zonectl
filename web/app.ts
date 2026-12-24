@@ -861,7 +861,7 @@ async function changes(){
     result.textContent='Checking.'
     try{
      const c=await api('device?id='+p.ID) as {Complete:boolean,Expected:boolean,Checked:string,Drift:string[],Elsewhere:{Location:string,Server:string,Type:string,Status:string,Values:string[],Observed:string,Recent:boolean,Agrees:boolean}[]}
-     result.textContent=c.Checked+'\n'+(!c.Complete?'A source did not answer. This check proves nothing.':!c.Expected?'This change is in progress, so it cannot be compared yet.':c.Drift.length?'Differences: '+c.Drift.join('. ')+'.':'The reservation, both records and all answers match.')+c.Elsewhere.map(x=>'\n'+x.Location+' saw '+(x.Values.join(', ')||x.Status)+' for '+x.Type+' at '+x.Server+', '+x.Observed+(x.Recent?'':' (old)')+(x.Agrees?'':'. This differs.')).join('')
+     result.textContent=c.Checked+'\n'+(!c.Complete?'A source did not answer. This check proves nothing.':!c.Expected?'This change is in progress, so there is no finished state to compare. Use Check live state and retry to continue it.':c.Drift.length?'Differences: '+c.Drift.join('. ')+'.':'The reservation, both records and all answers match.')+c.Elsewhere.map(x=>'\n'+x.Location+' saw '+(x.Values.join(', ')||x.Status)+' for '+x.Type+' at '+x.Server+', '+x.Observed+(x.Recent?'':' (old)')+(x.Agrees?'':'. This differs.')).join('')
     }catch(err){result.textContent=String(err)}
     button.disabled=false
    }

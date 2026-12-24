@@ -324,10 +324,19 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	if len(s.Network.Relays) > 0 {
 		add(Assignment{}, "Kea subnet", "Clients reach this subnet through a relay.", "Kea cannot show whether the relay works. Verify each change with a client on the far side of the relay.")
 	}
-	for _, l := range s.Network.Leases {
-		if l.State == 1 {
-			add(Assignment{Address: l.Address}, "Kea leases", "Client declined this address. Kea probation ends "+time.Unix(l.End, 0).UTC().Format(time.RFC3339)+".", "Keep the address on hold. Investigate the conflicting device and confirm reclamation on all peers before reuse.")
+	declined := map[string]bool{}
+	decline := func(source string, leases []Lease, action string) {
+		for _, l := range leases {
+			if l.State == 1 && !declined[l.Address] {
+				declined[l.Address] = true
+				add(Assignment{Address: l.Address}, source, "Client declined this address. Kea probation ends "+time.Unix(l.End, 0).UTC().Format(time.RFC3339)+".", action)
+			}
 		}
+	}
+	decline("Kea leases", s.Network.Leases, "Keep the address on hold. Investigate the conflicting device and confirm reclamation on all peers before reuse.")
+	if s.Peer != nil {
+		// While one peer is down, only the other one learns of a decline.
+		decline("Kea peer", s.Peer.Network.Leases, "Only the peer knows this. Keep the address on hold until both servers show it.")
 	}
 	seen := map[string]bool{}
 	for _, a := range s.Plan {

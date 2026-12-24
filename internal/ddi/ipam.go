@@ -13,6 +13,8 @@ import (
 type Occupied struct {
 	First, Last, Object  string
 	Name, Device, Reason string
+	// Kept holds the values of the fields that the site profile asks to keep.
+	Kept map[string]string `json:",omitempty"`
 }
 
 // IPAMRow keeps the external identifiers beside the assignment they produced.
@@ -22,6 +24,8 @@ type IPAMRow struct {
 	Ref             string `json:",omitempty"`
 	Node, Interface string
 	Unmapped        []string
+	// Kept is keyed by the import column of the field, such as description.
+	Kept map[string]string `json:",omitempty"`
 }
 
 // IPAM is one complete read of an external address plan. Revision covers its

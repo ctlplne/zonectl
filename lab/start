@@ -9,7 +9,7 @@ chown zonectl_runtime /run/zc
 echo "listen_addresses = ''" >>/etc/postgresql/15/main/postgresql.conf
 pg_ctlcluster 15 main start
 runuser -u postgres -- createdb zonectl
-zonectl schema | runuser -u postgres -- psql -qX -v ON_ERROR_STOP=1 -d zonectl
+zonectl schema | runuser -u postgres -- env PGOPTIONS="-c client_min_messages=warning" psql -qX -v ON_ERROR_STOP=1 -d zonectl
 runuser -u postgres -- psql -qX -v ON_ERROR_STOP=1 -d zonectl </lab/isolation.sql
 python3 - <<'PY'
 import os,json,secrets,hashlib
@@ -33,7 +33,7 @@ views=[]
 if os.getenv('VIEWS')=='yes':
  for view,owner,ip,expected in [('internal','plotter',10,46),('guest','plotter',13,48),('guest','new',13,49)]:
   views.append(dict(Name=view,Owner=owner+'.lab.test.',Authority=f'192.0.2.{ip}:5300',Resolver=f'192.0.2.{ip}:53',Expected=f'192.0.2.{expected}'))
-json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '',Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
+json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '192.0.2.11:5300' if os.getenv('TRANSFERS')=='yes' else '',Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
 PY
 chown zonectl_runtime /run/zc/key /run/zc/config
 schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
@@ -63,12 +63,33 @@ only-notify=192.0.2.12/32
 security-poll-suffix=
 END
 fi
+if [ "${TRANSFERS:-no}" = yes ];then
+ # No address is trusted. Only a holder of the key may transfer a zone.
+ sed -i 's/disable-axfr=yes/disable-axfr=no/' /run/pdns/pdns.conf
+ cat >> /run/pdns/pdns.conf <<END
+allow-axfr-ips=
+primary=yes
+xfr-cycle-interval=2
+security-poll-suffix=
+END
+ pdnsutil --config-dir=/run/pdns generate-tsig-key transfer hmac-sha256 >/dev/null
+ sqlite3 /run/pdns/zone.db "select secret from tsigkeys where name='transfer'" >/run/transfer.key
+ test -s /run/transfer.key
+fi
 six=
 # PowerDNS caches its list of zones, so every zone must exist before it starts.
 if [ "$MANAGED" = yes ] && { [ "${DUAL:-no}" = yes ] || [ "${RELAY:-no}" = yes ]; };then six=0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa;fi
 for zone in lab.test 2.0.192.in-addr.arpa $six; do
  pdnsutil --config-dir=/run/pdns create-zone "$zone" ns.lab.test
  if [ "${REPLICAS:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-kind "$zone" primary;fi
+ # Zones made through the PowerDNS API raise their serial on every write. Do the
+ # same here, except when a restore must reproduce the exported serial.
+ if [ "${SERIALS:-yes}" = yes ] && [ ! -f /run/exit.json ];then pdnsutil --config-dir=/run/pdns set-meta "$zone" SOA-EDIT-API DEFAULT;fi
+ if [ "${TRANSFERS:-no}" = yes ];then
+  pdnsutil --config-dir=/run/pdns set-kind "$zone" primary
+  pdnsutil --config-dir=/run/pdns activate-tsig-key "$zone" transfer primary
+  pdnsutil --config-dir=/run/pdns set-meta "$zone" ALSO-NOTIFY 192.0.2.11:5300
+ fi
 done
 add(){ pdnsutil --config-dir=/run/pdns add-record "$@"; }
 if [ ! -f /run/exit.json ];then
@@ -95,6 +116,15 @@ pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&
 echo $! >/run/recursor.pid
 hook=$(find /usr/lib -name libdhcp_lease_cmds.so | head -1)
 test -n "$hook"
+resolvers=192.0.2.10
+if [ "${TRANSFERS:-no}" = yes ];then
+ resolvers='192.0.2.10, 192.0.2.11'
+ # Both resolvers know both name servers.
+ sed -i 's/=192.0.2.10:5300/=192.0.2.10:5300;192.0.2.11:5300/g' /run/pdns-recursor/recursor.conf
+ kill "$(cat /run/recursor.pid)"; sleep 1
+ pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 &
+ echo $! >/run/recursor.pid
+fi
 cat >/run/kea/kea.conf <<END
 {"Dhcp4":{
  "interfaces-config":{"interfaces":["ddi0"]},
@@ -104,7 +134,7 @@ cat >/run/kea/kea.conf <<END
  "expired-leases-processing":{"reclaim-timer-wait-time":2,"flush-reclaimed-timer-wait-time":2,"hold-reclaimed-time":1},
  "valid-lifetime":30,"renew-timer":8,"rebind-timer":20,
  "subnet4":[{"id":7,"subnet":"192.0.2.0/24","pools":[{"pool":"192.0.2.100 - 192.0.2.149"}],
- "option-data":[{"name":"domain-name-servers","data":"192.0.2.10"},{"name":"domain-name","data":"lab.test"}],
+ "option-data":[{"name":"domain-name-servers","data":"$resolvers"},{"name":"domain-name","data":"lab.test"}],
  "reservations":[{"hw-address":"02:00:00:00:00:45","ip-address":"192.0.2.46","hostname":"plotter"}]}]
 }}
 END

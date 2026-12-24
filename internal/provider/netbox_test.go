@@ -165,6 +165,44 @@ func TestNetBoxHoldsEverythingItCannotImport(t *testing.T) {
 	}
 }
 
+func TestNetBoxKeepsOnlyNamedFields(t *testing.T) {
+	stub := newStub()
+	long := strings.Repeat("x", maxKeptValue+1)
+	stub.objects["ipam/ip-addresses/"] = []map[string]any{
+		ipRecord(1, "192.0.2.45/24", "plotter.lab.test", 1, map[string]any{"description": "Second floor", "comments": long, "custom_fields": map[string]any{"rack": "R1", "ports": []any{1, 2}}}),
+		ipRecord(2, "192.0.2.50/24", "spare.lab.test", nil, map[string]any{"description": "held", "comments": "private"}),
+	}
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+	c := netboxSite(t, srv.URL)
+	c.NetBox.Keep = []string{"description", "comments", "cf_ports"}
+	if err := c.NetBox.validate(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.ReadPlan(context.Background(), ddi.Range{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := got.Rows[0]; len(r.Kept) != 2 || r.Kept["description"] != "Second floor" || r.Kept["cf_ports"] != "[1,2]" || strings.Join(r.Unmapped, ",") != "comments (too long to keep),custom field rack" {
+		t.Fatal(r)
+	}
+	if o := got.Occupied[0]; o.Kept["description"] != "held" || o.Kept["comments"] != "private" {
+		t.Fatal(o)
+	}
+	if !strings.Contains(strings.Join(got.Notes, " "), "Values are kept for description, comments, cf_ports.") {
+		t.Fatal(got.Notes)
+	}
+	stub.objects["ipam/ip-addresses/"][0]["description"] = "Third floor"
+	if again, err := c.ReadPlan(context.Background(), ddi.Range{}); err != nil || again.Revision == got.Revision {
+		t.Fatal("an edit to a kept value kept the revision", err)
+	}
+	for _, bad := range [][]string{{"tenant"}, {"cf_"}, {"Description"}, {"comments", "comments"}, {"cf_a b"}} {
+		c.NetBox.Keep = bad
+		if c.NetBox.validate() == nil {
+			t.Error("accepted", bad)
+		}
+	}
+}
 func TestNetBoxPagesAndPartialReads(t *testing.T) {
 	stub := newStub()
 	stub.objects["ipam/ip-addresses/"], stub.objects["dcim/interfaces/"] = nil, nil

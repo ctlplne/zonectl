@@ -17,11 +17,11 @@ case "${1:-}" in
  ddns) image=zonectl-lab:ddns-2.2.0-6 ;;
  dual|managed6) image=zonectl-lab:dual ;;
  routed) image=zonectl-lab:dual;topology=routed ;;
- ha|ha-decline) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
+ ha|ha-decline|transfers) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
  relay|relay-managed) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward="net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1" ;;
 esac
 if [ "${1:-}" = clean ]; then
- for c in zonectl-ddi-office zonectl-ddi-login zonectl-ddi-netbox zonectl-ddi-netbox-db zonectl-ddi-netbox-cache zonectl-ddi-bind zonectl-ddi-desk "$leaf" "$client" "$server"; do
+ for c in zonectl-ddi-api zonectl-ddi-db zonectl-ddi-office zonectl-ddi-login zonectl-ddi-netbox zonectl-ddi-netbox-db zonectl-ddi-netbox-cache zonectl-ddi-bind zonectl-ddi-desk "$leaf" "$client" "$server"; do
   id=$(docker inspect --type container --format '{{if eq (index .Config.Labels "org.zonectl.lab") "isolated-v1"}}{{.Id}}{{end}}' "$c" 2>/dev/null || true)
   if [ -n "$id" ]; then docker rm -f -v "$id"; fi
  done
@@ -29,6 +29,10 @@ if [ "${1:-}" = clean ]; then
  if [ -n "$id" ]; then docker network rm "$id"; fi
  id=$(docker volume inspect --format '{{if and (eq (index .Labels "org.zonectl.lab") "isolated-v1") (eq (index .Labels "org.zonectl.monitor") "ha-v1")}}{{.Name}}{{end}}' "$monitor" 2>/dev/null || true)
  if [ "$id" = "$monitor" ];then docker volume rm "$id";fi
+ for v in zonectl-ddi-v1-site zonectl-ddi-v1-data zonectl-ddi-v1-socket;do
+  id=$(docker volume inspect --format '{{if eq (index .Labels "org.zonectl.lab") "isolated-v1"}}{{.Name}}{{end}}' "$v" 2>/dev/null || true)
+  if [ "$id" = "$v" ];then docker volume rm "$id";fi
+ done
  exit
 fi
 assert_isolated(){
@@ -77,6 +81,10 @@ docker network create --driver bridge --internal --ipv6=false --subnet 198.51.10
  --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" --label "org.zonectl.topology=$topology" --label "org.zonectl.relay=$relay" "$net"
 if [ "$topology" = ha ];then
  docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 -v "$monitor:/run/ha-monitor:ro" "$image"
+elif [ "${1:-}" = packaged ];then
+ # Other guests can use the site's keys and sockets through this volume.
+ docker volume create --label "$project=$owner" zonectl-ddi-v1-site
+ docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 -v zonectl-ddi-v1-site:/run/zc "$image"
 else
  docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
 fi
@@ -142,14 +150,26 @@ if [ "${1:-}" = restore ];then
  docker cp build/exit.json "$server:/run/exit.json"
 fi
 managed=no
-case "${1:-}" in managed|managed6|exercise|relay-managed) managed=yes ;; esac
+case "${1:-}" in managed|managed6|exercise|relay-managed|transfers|packaged) managed=yes ;; esac
 dual=no
 if [ "$image" = zonectl-lab:dual ];then dual=yes;fi
 replicas=no
 if [ "${1:-}" = replicas ];then replicas=yes;fi
 views=no
 if [ "${1:-}" = views ];then views=yes;fi
-docker exec -e TOPOLOGY="$topology" -e RELAY="$relay" -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
+transfers=no
+if [ "${1:-}" = transfers ];then transfers=yes;topology=transfers;fi
+# Releases before plan format 2 cannot finish a change on zones that raise their
+# own serial, so the lab that starts from such a release leaves this off.
+serials=yes
+if [ "${1:-}" = packaged ];then serials=no;fi
+docker exec -e SERIALS="$serials" -e TRANSFERS="$transfers" -e TOPOLOGY="$topology" -e RELAY="$relay" -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
+if [ "$transfers" = yes ];then
+ # The second name server is another guest. Its key never touches the host.
+ docker cp lab "$leaf:/lab"
+ docker exec "$server" cat /run/transfer.key | docker exec -i "$leaf" sh -c 'umask 077; cat >/run/transfer.key'
+ docker exec "$leaf" sh /lab/start-transfer
+fi
 if [ "${1:-}" = exercise ];then
  # The participant chooses the first preview and refresh on this blank site.
  docker exec "$server" sh -ec 'umask 077; echo isolated-exercise-v1 >/run/desk-site'

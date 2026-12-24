@@ -32,6 +32,9 @@ type NetBox struct {
 	URL, TokenFile     string
 	CAFile, OwnerField string `json:",omitempty"`
 	VRF                int64  `json:",omitempty"`
+	// Keep lists fields whose values are saved and exported with the plan:
+	// description, comments or cf_NAME for a custom field.
+	Keep []string `json:",omitempty"`
 }
 
 const (
@@ -40,7 +43,10 @@ const (
 	// One budget covers the whole read, within the 45 seconds of an API request.
 	netboxBudget     = 30 * time.Second
 	maxNetBoxObjects = 2000
+	maxKeptValue     = 4096
 )
+
+var netboxKeep = regexp.MustCompile(`^(description|comments|cf_[a-z0-9_]{1,50})$`)
 
 var netboxTag = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
@@ -48,6 +54,11 @@ func (n NetBox) validate() error {
 	bad := errors.New("NetBox needs an https URL, or http on a literal loopback address, and an absolute token file")
 	if !RestrictedURL(n.URL) || !strings.HasPrefix(n.TokenFile, "/") || n.VRF < 0 || (n.CAFile != "" && !strings.HasPrefix(n.CAFile, "/")) {
 		return bad
+	}
+	for i, k := range n.Keep {
+		if !netboxKeep.MatchString(k) || slices.Contains(n.Keep[:i], k) || len(n.Keep) > 20 {
+			return errors.New("NetBox Keep takes up to 20 different fields: description, comments or cf_NAME for a custom field")
+		}
 	}
 	return nil
 }
@@ -280,8 +291,8 @@ func (n NetBox) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) 
 		return out, errors.New("NetBox needs exactly one record for this prefix in this VRF")
 	}
 	out.PrefixID = parents[0].ID
-	hold := func(lo, hi netip.Addr, object, name, device, reason string) {
-		out.Occupied = append(out.Occupied, ddi.Occupied{First: lo.String(), Last: hi.String(), Object: object, Name: name, Device: device, Reason: reason})
+	hold := func(lo, hi netip.Addr, object, name, device, reason string, kept map[string]string) {
+		out.Occupied = append(out.Occupied, ddi.Occupied{First: lo.String(), Last: hi.String(), Object: object, Name: name, Device: device, Reason: reason, Kept: kept})
 	}
 	own := func(lo, hi netip.Addr, object string) bool {
 		if lo.String() != delegated.First || hi.String() != delegated.Last {
@@ -302,7 +313,7 @@ func (n NetBox) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) 
 		}
 		object := fmt.Sprintf("prefix/%d", child.ID)
 		if !own(p.Addr(), lastAddress(p), object) {
-			hold(p.Addr(), lastAddress(p), object, "", "", "A child prefix covers these addresses.")
+			hold(p.Addr(), lastAddress(p), object, "", "", "A child prefix covers these addresses.", nil)
 		}
 	}
 	ranges, err := list(ctx, r, "ipam/ip-ranges/", url.Values{"parent": {scope.Prefix}, "vrf_id": {table}}, func(v netboxRange) int64 { return v.ID })
@@ -317,7 +328,7 @@ func (n NetBox) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) 
 		}
 		object := fmt.Sprintf("ip-range/%d", v.ID)
 		if !own(lo.Addr(), hi.Addr(), object) {
-			hold(lo.Addr(), hi.Addr(), object, "", "", "A NetBox range with status "+v.Status.Value+" covers these addresses.")
+			hold(lo.Addr(), hi.Addr(), object, "", "", "A NetBox range with status "+v.Status.Value+" covers these addresses.", nil)
 		}
 	}
 	ips, err := list(ctx, r, "ipam/ip-addresses/", url.Values{"parent": {scope.Prefix}, "vrf_id": {table}}, func(v netboxIP) int64 { return v.ID })
@@ -358,14 +369,18 @@ func (n NetBox) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) 
 			x.reason = "Another NetBox address repeats this address, name or device."
 		}
 		if x.reason != "" {
-			hold(x.ip, x.ip, fmt.Sprintf("ip-address/%d", x.row.ID), a.Name, a.Device, x.reason)
+			hold(x.ip, x.ip, fmt.Sprintf("ip-address/%d", x.row.ID), a.Name, a.Device, x.reason, x.row.Kept)
 			continue
 		}
 		out.Rows = append(out.Rows, x.row)
 	}
+	kept := "Unmapped field values stay in NetBox."
+	if len(n.Keep) > 0 {
+		kept = "Values are kept for " + strings.Join(n.Keep, ", ") + ". Other unmapped values stay in NetBox."
+	}
 	out.Notes = append(out.Notes,
 		"NetBox omits objects this token cannot view. Confirm that it can view every prefix, range, address and interface in this scope.",
-		"Unmapped field values stay in NetBox. zonectl never writes to NetBox.")
+		kept+" zonectl never writes to NetBox.")
 	out.Seal()
 	return out, nil
 }
@@ -474,11 +489,31 @@ func (n NetBox) assignment(scope ddi.Scope, site netip.Prefix, v netboxIP, devic
 	}
 	slices.Sort(tags)
 	row.Tags = strings.Join(slices.Compact(tags), " ")
+	// Values stay in NetBox unless the profile names the field.
+	extra := func(column, label string, value any) {
+		if !slices.Contains(n.Keep, column) {
+			row.Unmapped = append(row.Unmapped, label)
+			return
+		}
+		text, ok := value.(string)
+		if !ok {
+			raw, _ := json.Marshal(value)
+			text = string(raw)
+		}
+		if len(text) > maxKeptValue {
+			row.Unmapped = append(row.Unmapped, label+" (too long to keep)")
+			return
+		}
+		if row.Kept == nil {
+			row.Kept = map[string]string{}
+		}
+		row.Kept[column] = text
+	}
 	if v.Description != "" {
-		row.Unmapped = append(row.Unmapped, "description")
+		extra("description", "description", v.Description)
 	}
 	if v.Comments != "" {
-		row.Unmapped = append(row.Unmapped, "comments")
+		extra("comments", "comments", v.Comments)
 	}
 	if len(v.NATInside) > 0 && string(v.NATInside) != "null" {
 		row.Unmapped = append(row.Unmapped, "nat_inside")
@@ -488,7 +523,7 @@ func (n NetBox) assignment(scope ddi.Scope, site netip.Prefix, v netboxIP, devic
 	}
 	for k, value := range v.Custom {
 		if value != nil && k != n.OwnerField {
-			row.Unmapped = append(row.Unmapped, "custom field "+k)
+			extra("cf_"+k, "custom field "+k, value)
 		}
 	}
 	slices.Sort(row.Unmapped)

@@ -28,6 +28,11 @@ Installation
   zonectl worker CONFIG...        Work beside the servers of remote sites, without a port
   zonectl worker-sql CONFIG LOGIN Print SQL for a database login tied to one site
 
+Leaving
+  zonectl unpack EXPORT.json DIRECTORY
+                                  Write zone files, a Kea subnet, the plan and NetBox
+                                  imports from an export. Needs no server or token
+
 Operator commands use ZONECTL_TOKEN_FILE or --token-stdin before the command.
 Use - for an input file to read the body from stdin after any token line.
   metrics | overview | find TERM (every site your token can use)

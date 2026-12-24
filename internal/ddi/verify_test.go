@@ -57,6 +57,27 @@ func TestVerificationEvidence(t *testing.T) {
 			s = orig
 		})
 	}
+	// Most networks offer two DNS servers. Kea and the client write them differently.
+	for _, x := range []struct {
+		kea, client string
+		ok          bool
+	}{
+		{"192.0.2.10, 192.0.2.11", "192.0.2.10 192.0.2.11", true},
+		{"192.0.2.11,192.0.2.10", "192.0.2.11 192.0.2.10", true},
+		{"192.0.2.10, 192.0.2.11", "192.0.2.10", false},
+		{"192.0.2.10, 192.0.2.11", "192.0.2.11 192.0.2.10", false},
+		{"192.0.2.8, 192.0.2.9", "192.0.2.8 192.0.2.9", false},
+		{"192.0.2.10, x", "192.0.2.10 x", false},
+		{"", "", false},
+	} {
+		options, report := s.Network.Options, c
+		s.Network.Options = map[string]string{"domain-name": "lab.test", "domain-name-servers": x.kea}
+		c.DNS = x.client
+		if err := verify(); (err == nil) != x.ok {
+			t.Error(x, err)
+		}
+		s.Network.Options, c = options, report
+	}
 	// A device on a real network renews every few hours. An older renewal is
 	// fine while Kea still shows this device on this address.
 	good, lease := c, s.Network.Leases[0]
@@ -81,19 +102,19 @@ func TestVerificationEvidence(t *testing.T) {
 	}
 	s.Network.Leases = []Lease{lease}
 	for why, alter := range map[string]func(){
-		"121 seconds old":     func() { c.Bound, c.Renewed, c.Queried = 99800, 99870, 99879 },
-		"has not renewed":     func() { c.Renewed = 99990 },
-		"had run out":         func() { c.Bound, c.Renewed, c.Queried = 99900, 99960, 99990 },
-		"out of order":        func() { c.Queried = 100001 },
-		"received 192.0.2.77": func() { c.Address = "192.0.2.77" },
-		"another device":      func() { c.Device = "02:00:00:00:00:99" },
-		"another change":      func() { c.Revision = "old" },
-		"another site":        func() { c.Location = "annex/internal" },
-		"another DNS server":  func() { c.DNS = "192.0.2.9" },
-		"forward lookup":      func() { c.Forward = "192.0.2.77" },
-		"reverse lookup":      func() { c.Reverse = "other.lab.test." },
-		"another domain name": func() { c.Domain = "corp.test" },
-		"no lease times":      func() { c.Lifetime = 0 },
+		"121 seconds old":        func() { c.Bound, c.Renewed, c.Queried = 99800, 99870, 99879 },
+		"has not renewed":        func() { c.Renewed = 99990 },
+		"had run out":            func() { c.Bound, c.Renewed, c.Queried = 99900, 99960, 99990 },
+		"out of order":           func() { c.Queried = 100001 },
+		"received 192.0.2.77":    func() { c.Address = "192.0.2.77" },
+		"another device":         func() { c.Device = "02:00:00:00:00:99" },
+		"another change":         func() { c.Revision = "old" },
+		"another site":           func() { c.Location = "annex/internal" },
+		"this site's DNS server": func() { c.DNS = "192.0.2.9" },
+		"forward lookup":         func() { c.Forward = "192.0.2.77" },
+		"reverse lookup":         func() { c.Reverse = "other.lab.test." },
+		"another domain name":    func() { c.Domain = "corp.test" },
+		"no lease times":         func() { c.Lifetime = 0 },
 	} {
 		c = good
 		alter()

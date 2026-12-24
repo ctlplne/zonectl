@@ -30,12 +30,14 @@ guest(){
 common="--rm --pull never --label org.zonectl.lab=isolated-v1 --network container:$server"
 docker run -d $common --name "$db" --tmpfs /var/lib/postgresql/data -e PGPORT=5433 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=netbox -e POSTGRES_USER=netbox "$db_image" -c listen_addresses=127.0.0.1 >/dev/null
 docker run -d $common --name "$cache" "$cache_image" valkey-server --bind 127.0.0.1 --port 6380 --save '' --appendonly no >/dev/null
+# launch starts an application guest on the named database.
+launch(){
 docker run -d $common --name "$netbox" --entrypoint sleep "$netbox_image" 1800 >/dev/null
-docker exec -i "$netbox" sh -es <<'INNER'
+docker exec -i -e DATABASE="$1" "$netbox" sh -es <<'INNER'
 umask 077
 cat >/tmp/env <<END
 export SECRET_KEY=$(head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n')
-export DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=netbox DB_NAME=netbox DB_SSLMODE=disable
+export DB_HOST=127.0.0.1 DB_PORT=5433 DB_USER=netbox DB_NAME=$DATABASE DB_SSLMODE=disable
 export REDIS_HOST=127.0.0.1 REDIS_PORT=6380 SKIP_SUPERUSER=true ALLOWED_HOSTS=127.0.0.1 MAX_DB_WAIT_TIME=120
 export UNIT_CONFIG=/tmp/unit.json
 END
@@ -59,6 +61,10 @@ done
 if [ "$ready" != yes ]; then docker exec "$netbox" tail -20 /tmp/log; exit 1; fi
 # The first request loads the application. Do not time that as a product read.
 docker exec "$netbox" curl -s -o /dev/null --max-time 180 http://127.0.0.1:8080/api/status/
+}
+launch netbox
+# Keep an empty copy. The last phase rebuilds the plan in it.
+docker exec "$db" pg_dump -U netbox -Fc -f /tmp/empty.dump netbox
 nb(){ docker exec -i "$netbox" bash -c '. /tmp/env; cd /opt/netbox/netbox; . /opt/netbox/venv/bin/activate; ./manage.py shell -v 0 -c "$(cat)" >/tmp/shell.log 2>&1 || { tail -5 /tmp/shell.log; exit 1; }'; }
 state(){ docker exec "$db" pg_dump -U netbox --data-only -t 'ipam_*' -t 'dcim_*' -t core_objectchange netbox 2>/dev/null | grep -v -e '^\\\(un\)*restrict' -e pg_catalog.setval | shasum -a 256; }
 nb <lab/netbox-fixture.py
@@ -227,6 +233,68 @@ INNER
 test "$(docker exec "$netbox" awk '{gsub(/"/,"",$6); print $6}' /tmp/access.log | sort -u)" = GET
 test "$(state)" = "$before"
 echo 'PASS NetBox saw only GET. Its records match the fixture after our two test edits were undone'
+# Leave NetBox: keep chosen field values, export, and rebuild the plan in an
+# empty NetBox through its own import pages.
+nb <<'PY'
+from core.models import ObjectType
+from dcim.models import Device, Interface, MACAddress
+from extras.models import CustomField, Tag
+from ipam.models import IPAddress, Prefix
+from tenancy.models import Tenant
+from users.models import ObjectPermission
+kind = ObjectType.objects.get_for_model(IPAddress)
+ObjectPermission.objects.get(name='zonectl view').object_types.add(kind)
+field = CustomField.objects.create(name='room', type='text')
+field.object_types.set([kind])
+tag = Tag.objects.create(name='office', slug='office')
+one = IPAddress.objects.get(address='192.0.2.45/24', vrf=None)
+one.custom_field_data['room'] = '4, west'
+one.comments = 'Not selected'
+one.save()
+one.tags.add(tag)
+port = Interface.objects.create(device=Device.objects.get(name='plotter'), name='eth1', type='1000base-t')
+port.primary_mac_address = MACAddress.objects.create(mac_address='02:00:00:00:00:47', assigned_object=port)
+port.save()
+IPAddress.objects.create(address='192.0.2.47/24', tenant=Tenant.objects.create(name='Print & Scan', slug='print'), dns_name='plotter-b.lab.test', status='active', assigned_object=port)
+Prefix.objects.create(prefix='192.0.2.64/28', status='container')
+PY
+guest leave <<'INNER'
+. /run/nb-lib.sh
+umask 077
+jq '.Provider.NetBox.Keep=["description","cf_room"]' /run/zc/config >/run/zc/config.keep
+chown zonectl_runtime /run/zc/config.keep
+mv /run/zc/config.keep /run/zc/config
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+for i in $(seq 1 15); do if zonectl identity >/dev/null 2>&1; then break; fi; sleep 1; done
+save
+zonectl export >/run/leave.json
+jq -e '.Inventory.IPAM.Rows|length==2 and (.[0].Kept=={"description":"Kept in NetBox","cf_room":"4, west"}) and .[0].Unmapped==["comments"] and .[0].Tags=="office"' /run/leave.json >/dev/null
+if grep -q 'Not selected' /run/leave.json; then echo 'a value was kept without being named'; exit 1; fi
+rm -rf /run/leaving
+env -u ZONECTL_TOKEN_FILE zonectl unpack /run/leave.json /run/leaving >/dev/null
+grep -q 'values that zonectl did not read: comments' /run/leaving/REVIEW.txt
+echo 'PASS named field values were kept, the others were only listed'
+INNER
+docker rm -f -v "$netbox" >/dev/null
+docker exec "$db" sh -ec 'createdb -U netbox rebuilt; pg_restore -U netbox -d rebuilt --exit-on-error /tmp/empty.dump'
+launch rebuilt
+docker exec "$netbox" mkdir -m 700 /tmp/leaving
+docker exec "$server" tar -C /run/leaving -cf - netbox | docker exec -i "$netbox" tar --no-same-owner -C /tmp/leaving -xf -
+docker cp lab/netbox-import.py "$netbox:/tmp/import.py"
+nb <lab/netbox-import.py || { docker exec "$netbox" cat /tmp/import.log; exit 1; }
+docker exec "$netbox" cat /tmp/import.log
+docker exec "$netbox" cat /tmp/reader.token | docker exec -i "$server" sh -c 'umask 077; cat >/run/zc/netbox.token; chown zonectl_runtime /run/zc/netbox.token'
+guest rebuilt <<'INNER'
+. /run/nb-lib.sh
+zonectl plan >/run/nb-rebuilt
+jq -es '
+ def rows: [.Rows[]|[.Address,.Name,.Device,.Owner,.Tags,.Node,.Interface,.Kept]]|sort;
+ def held: [.Occupied[]|[.First,.Last,.Name,(.Kept//{})]]|sort;
+ .[0].Inventory.IPAM as $old | .[1].Plan as $new |
+ $new.Source.Problem=="" and (($old|rows)-($new|rows))==[] and (($new|rows)-($old|rows)|map(.[0:4]))==[["192.0.2.54","printer-07.lab.test.","02:00:00:00:00:07","Facilities"]] and ($old|held)==($new|held) and ($new.Occupied|length)>=109' /run/leave.json /run/nb-rebuilt >/dev/null || {
+ jq -c '.Inventory.IPAM|[.Rows,(.Occupied|length)]' /run/leave.json; jq -c '.Plan|[.Source.Problem,.Rows,(.Occupied|length)]' /run/nb-rebuilt; exit 1; }
+echo "PASS an empty NetBox rebuilt from the export gives the same $(jq '.Plan.Rows|length' /run/nb-rebuilt) devices, the one that zonectl added, kept values and $(jq '.Plan.Occupied|length' /run/nb-rebuilt) held records"
+INNER
 cleanup
 trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
 ./lab/run verify

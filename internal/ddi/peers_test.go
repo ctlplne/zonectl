@@ -49,3 +49,24 @@ func TestPeerProtection(t *testing.T) {
 		})
 	}
 }
+
+func TestDeclineKnownOnlyToThePeer(t *testing.T) {
+	now := time.Unix(100, 0)
+	bad := Lease{Address: "192.0.2.46", Device: "a", Start: 90, End: 86490, State: 1}
+	count := func(s Snapshot) (out []string) {
+		for _, f := range s.Findings(now) {
+			if f.Address == bad.Address {
+				out = append(out, f.Source)
+			}
+		}
+		return
+	}
+	s := Snapshot{Scope: scope, Peer: &KeaPeer{Network: DHCP{Leases: []Lease{bad}}}}
+	if got := count(s); len(got) != 1 || got[0] != "Kea peer" {
+		t.Fatal("a decline during the primary's outage is not shown", got)
+	}
+	s.Network.Leases = []Lease{bad}
+	if got := count(s); len(got) != 1 || got[0] != "Kea leases" {
+		t.Fatal("one decline must be reported once", got)
+	}
+}

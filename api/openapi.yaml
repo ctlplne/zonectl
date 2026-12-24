@@ -942,7 +942,7 @@ paths:
                   properties:
                     Device: {type: string}
                     Address: {type: string, description: IPv4 or IPv6 address}
-                    DNS: {type: string, description: IPv4 or IPv6 address}
+                    DNS: {type: string, description: 'The DNS servers the client received, in order, separated by spaces or commas'}
                     Domain: {type: string}
                     Forward: {type: string, description: IPv4 or IPv6 address}
                     Reverse: {type: string}
@@ -1300,6 +1300,7 @@ components:
               Node: {type: string, description: Device or virtual machine name if known}
               Interface: {type: string}
               Unmapped: {type: array, items: {type: string}, description: Field names whose values are not imported}
+              Kept: {type: object, additionalProperties: {type: string}, description: 'Values of the fields named in NetBox.Keep, by import column'}
         Occupied:
           type: array
           items:
@@ -1312,6 +1313,7 @@ components:
               Name: {type: string}
               Device: {type: string}
               Reason: {type: string}
+              Kept: {type: object, additionalProperties: {type: string}, description: 'Values of the fields named in NetBox.Keep, by import column'}
         Notes: {type: array, items: {type: string}}
     PlanReport:
       type: object

@@ -13,6 +13,11 @@ import (
 	"zonectl/internal/store"
 )
 
+// transferWait bounds the wait for a zone transfer before the next step.
+const transferWait = 8 * time.Second
+
+const behindText = "The secondary name server does not have the latest zone yet. Nothing more was written. Check its transfers, then try again."
+
 // Apply advances a single-site job. A retry always re-reads the live state.
 // Each dispatch intent commits before its provider call, including persistence.
 func (s *Server) apply(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
@@ -50,6 +55,9 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 	}
 	note := s.notesAt(s.Execution.Lock)
 	for range 10 {
+		if !s.Provider.CaughtUp(ctx, transferWait) {
+			return job, 409, behindText
+		}
 		var snap ddi.Snapshot
 		var dispatch string
 		var issue, hold string

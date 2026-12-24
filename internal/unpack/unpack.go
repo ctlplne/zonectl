@@ -1,0 +1,478 @@
+// Package unpack turns a configuration export into files that other software
+// reads: standard zone files, a Kea subnet, the plan as CSV and NetBox imports.
+// It needs no server, no token and no network.
+package unpack
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+	"zonectl/internal/ddi"
+)
+
+// Bundle holds the parts of an export that can become files. Approvals and
+// history stay in the export.
+type Bundle struct {
+	Format     string
+	Created    time.Time
+	Inventory  ddi.Snapshot
+	Ownership  []Change
+	Exceptions []string
+}
+
+// Change is a device that zonectl added or removed itself.
+type Change struct {
+	Plan  ddi.Plan
+	State string
+}
+
+// inService lists the states in which a device has its reservation and records.
+var inService = []string{"awaiting-observation", "verified", "retire-proposed", "retire-approved"}
+
+// added returns the devices in service that the saved address plan lacks. The
+// files would otherwise forget everything that zonectl published.
+func added(b Bundle, note func(string, ...any)) (out []ddi.Assignment) {
+	for _, c := range b.Ownership {
+		a := c.Plan.Claim
+		if c.Plan.Scope != b.Inventory.Scope || !slices.Contains(inService, c.State) {
+			continue
+		}
+		if !slices.ContainsFunc(b.Inventory.Plan, func(x ddi.Assignment) bool { return x.Address == a.Address && x.Device == a.Device }) {
+			note("%s at %s was added by change %s and is not in the saved plan. The files include it. Its retirement date is %s.", a.Name, a.Address, c.Plan.ID, c.Plan.RetireOn)
+			out = append(out, a)
+		}
+	}
+	return
+}
+
+// Files returns the content of each file by its relative path. Everything that
+// could not be written is named in REVIEW.txt.
+func Files(b Bundle) (map[string][]byte, error) {
+	s := b.Inventory
+	if b.Format != "zonectl.local/v1" {
+		return nil, errors.New("this is not a configuration export from zonectl")
+	}
+	if err := s.Scope.Validate(); err != nil {
+		return nil, errors.New("the export has no usable site: " + err.Error())
+	}
+	out := map[string][]byte{}
+	var notes []string
+	note := func(format string, args ...any) { notes = append(notes, fmt.Sprintf(format, args...)) }
+	extra := added(b, note)
+	plan, err := planCSV(slices.Concat(s.Plan, extra))
+	if err != nil {
+		return nil, err
+	}
+	out["plan.csv"] = plan
+	if err := zones(s, out, note); err != nil {
+		return nil, err
+	}
+	if err := kea(s, out, note); err != nil {
+		return nil, err
+	}
+	if err := netbox(s, extra, out, note); err != nil {
+		return nil, err
+	}
+	var text strings.Builder
+	fmt.Fprintf(&text, "Site %s of %s, exported %s.\nCheck every point below before you serve anything from these files.\n", s.Scope.Site, s.Scope.Tenant, b.Created.UTC().Format(time.RFC3339))
+	section := func(title string, lines []string) {
+		fmt.Fprintf(&text, "\n%s\n", title)
+		for _, l := range lines {
+			fmt.Fprintf(&text, "- %s\n", oneLine(l))
+		}
+		if len(lines) == 0 {
+			fmt.Fprintln(&text, "- Nothing.")
+		}
+	}
+	section("Left out or changed in these files", notes)
+	section("Exceptions recorded with the export", b.Exceptions)
+	out["REVIEW.txt"] = []byte(text.String())
+	return out, nil
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func planCSV(plan []ddi.Assignment) ([]byte, error) {
+	rows := [][]string{{"address", "name", "device", "owner"}}
+	tagged := slices.ContainsFunc(plan, func(a ddi.Assignment) bool { return a.Tags != "" })
+	if tagged {
+		rows[0] = append(rows[0], "tags")
+	}
+	for _, a := range plan {
+		row := []string{a.Address, a.Name, a.Device, a.Owner}
+		if tagged {
+			row = append(row, a.Tags)
+		}
+		rows = append(rows, row)
+	}
+	return table(rows)
+}
+
+func table(rows [][]string) ([]byte, error) {
+	var b bytes.Buffer
+	w := csv.NewWriter(&b)
+	if err := w.WriteAll(rows); err != nil {
+		return nil, err
+	}
+	return b.Bytes(), nil
+}
+
+// signing lists records that a signer creates. Old signatures would make a
+// rebuilt zone fail validation, so they are never carried over.
+var signing = []uint16{dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeDNSKEY, dns.TypeCDS, dns.TypeCDNSKEY}
+
+func zones(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error {
+	type file struct {
+		soa  dns.RR
+		body []dns.RR
+	}
+	files := map[string]*file{}
+	signed := map[string]bool{}
+	for _, r := range s.Records {
+		zone, err := ddi.Host(r.Zone)
+		if err != nil || zone != r.Zone || !dns.IsSubDomain(zone, r.Name) {
+			return fmt.Errorf("the export has a record outside its zone: %q", r.Name)
+		}
+		f := files[zone]
+		if f == nil {
+			f = &file{}
+			files[zone] = f
+		}
+		if r.Policy != "" {
+			note("%s %s is decided by a provider feature (%s). It is not in the zone file.", r.Name, r.Type, r.Policy)
+			continue
+		}
+		if r.HasComments {
+			note("%s %s has comments at the provider. The export does not contain them.", r.Name, r.Type)
+		}
+		if len(r.Disabled) > 0 {
+			note("%s %s has disabled values. They are not in the zone file: %s", r.Name, r.Type, strings.Join(r.Disabled, ", "))
+		}
+		for _, v := range r.Values {
+			rr, err := parse(r, v)
+			if err != nil {
+				note("%s %s cannot be written as a standard record: %s", r.Name, r.Type, v)
+				continue
+			}
+			switch {
+			case slices.Contains(signing, rr.Header().Rrtype):
+				signed[zone] = true
+			case rr.Header().Rrtype == dns.TypeSOA:
+				if f.soa != nil || r.Name != zone {
+					return fmt.Errorf("the export has an unexpected SOA record at %q", r.Name)
+				}
+				f.soa = rr
+			default:
+				f.body = append(f.body, rr)
+			}
+		}
+	}
+	for _, zone := range []string{s.Scope.Zone, s.Scope.Reverse} {
+		if files[zone] == nil {
+			return errors.New("the export has no records for " + zone)
+		}
+	}
+	for zone, f := range files {
+		var b bytes.Buffer
+		if f.soa == nil {
+			note("%s has no SOA record in the export. Add one before you load its file.", zone)
+		} else {
+			fmt.Fprintln(&b, f.soa)
+		}
+		// A server needs the name servers before anything else can be judged.
+		slices.SortStableFunc(f.body, func(a, b dns.RR) int {
+			first := func(r dns.RR) int {
+				if r.Header().Rrtype == dns.TypeNS && r.Header().Name == zone {
+					return 0
+				}
+				return 1
+			}
+			return first(a) - first(b)
+		})
+		if !slices.ContainsFunc(f.body, func(r dns.RR) bool { return r.Header().Rrtype == dns.TypeNS && r.Header().Name == zone }) {
+			note("%s has no NS record in the export. Add one before you load its file.", zone)
+		}
+		for _, rr := range f.body {
+			fmt.Fprintln(&b, rr)
+		}
+		if signed[zone] {
+			note("%s was signed. Its keys and signatures are left out. Sign the zone again and replace the DS record at the parent.", zone)
+		}
+		out["zones/"+strings.TrimSuffix(zone, ".")+".zone"] = b.Bytes()
+	}
+	return nil
+}
+
+// parse accepts one value in the standard text format and nothing after it.
+func parse(r ddi.Record, value string) (dns.RR, error) {
+	if strings.ContainsAny(value, "\r\n") {
+		return nil, errors.New("line break")
+	}
+	p := dns.NewZoneParser(strings.NewReader(fmt.Sprintf("%s %d IN %s %s\n", r.Name, r.TTL, r.Type, value)), ".", "")
+	rr, ok := p.Next()
+	if !ok || p.Err() != nil {
+		return nil, errors.New("unreadable value")
+	}
+	if p.Comment() != "" || dns.TypeToString[rr.Header().Rrtype] != r.Type && fmt.Sprintf("TYPE%d", rr.Header().Rrtype) != r.Type {
+		return nil, errors.New("unreadable value")
+	}
+	return rr, nil
+}
+
+func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error {
+	n := s.Network
+	if n.Prefix != s.Scope.Prefix {
+		return errors.New("the export has no DHCP subnet for this site")
+	}
+	family, subnets, name := "Dhcp4", "subnet4", "kea-dhcp4.json"
+	if s.Scope.V6() {
+		family, subnets, name = "Dhcp6", "subnet6", "kea-dhcp6.json"
+	}
+	options := []map[string]string{}
+	for k, v := range n.Options {
+		options = append(options, map[string]string{"name": k, "data": v})
+	}
+	slices.SortFunc(options, func(a, b map[string]string) int { return strings.Compare(a["name"], b["name"]) })
+	pools := []map[string]string{}
+	for _, p := range n.Pools {
+		pools = append(pools, map[string]string{"pool": p})
+	}
+	reservations := []map[string]any{}
+	for _, a := range n.Reservations {
+		if a.Device == "" || a.Address == "" {
+			note("A reservation for %q has no plain device identifier and address. It is not in %s.", a.Name+a.Address+a.Device, name)
+			continue
+		}
+		entry := map[string]any{"hw-address": a.Device, "ip-address": a.Address}
+		if s.Scope.V6() {
+			entry = map[string]any{"duid": a.Device, "ip-addresses": []string{a.Address}}
+		}
+		if a.Name != "" {
+			entry["hostname"] = strings.TrimSuffix(a.Name, ".")
+		}
+		reservations = append(reservations, entry)
+	}
+	subnet := map[string]any{"id": s.Scope.SubnetID, "subnet": n.Prefix, "pools": pools, "option-data": options, "reservations": reservations}
+	if len(n.Relays) > 0 {
+		subnet["relay"] = map[string]any{"ip-addresses": n.Relays}
+	}
+	settings := map[string]any{subnets: []any{subnet}}
+	for k, v := range map[string]int{"valid-lifetime": n.Lifetime, "renew-timer": n.Renew, "rebind-timer": n.Rebind} {
+		if v > 0 {
+			settings[k] = v
+		}
+	}
+	raw, err := json.MarshalIndent(map[string]any{family: settings}, "", "  ")
+	if err != nil {
+		return err
+	}
+	out[name] = append(raw, '\n')
+	note("%s holds one subnet. Add the interfaces, lease database, control socket and hooks of your server.", name)
+	if len(n.Leases) > 0 {
+		note("%d leases were seen at the time of the export. They are not in %s. An address without a lease there can still be in use.", len(n.Leases), name)
+	}
+	for _, c := range n.Classes {
+		note("Client class %s is not in %s, because the export does not contain its test.", c.Name, name)
+	}
+	if n.DDNS {
+		note("Kea updated DNS by itself. The zone files contain records of leases. Remove them, or rebuild the update service first.")
+	}
+	if n.HA != nil || s.Peer != nil {
+		note("Kea ran as a pair. %s describes one server without its partner.", name)
+	}
+	if n.Shared != "" {
+		note("The subnet belonged to the shared network %s. The other subnets in it are not in %s.", n.Shared, name)
+	}
+	if s.Scope.V6() {
+		note("Prefix delegation and preferred lifetimes are not in %s.", name)
+	}
+	return nil
+}
+
+// netbox writes files for the import pages of NetBox 4, numbered in the order
+// in which they must be imported.
+func netbox(s ddi.Snapshot, extra []ddi.Assignment, out map[string][]byte, note func(string, ...any)) error {
+	if s.Scope.V6() {
+		note("No NetBox files. They cover IPv4 plans only.")
+		return nil
+	}
+	const unknown, grey = "Imported from zonectl", "9e9e9e"
+	site := netip.MustParsePrefix(s.Scope.Prefix)
+	vrf, held := "", []ddi.Occupied{}
+	rows := []ddi.IPAMRow{}
+	if s.IPAM != nil {
+		rows, held = slices.Clone(s.IPAM.Rows), s.IPAM.Occupied
+		if rest, ok := strings.CutPrefix(s.IPAM.Routing, "VRF "); ok {
+			_, vrf, _ = strings.Cut(rest, " ")
+		}
+	} else {
+		for _, a := range s.Plan {
+			rows = append(rows, ddi.IPAMRow{Assignment: a})
+		}
+	}
+	for _, a := range extra {
+		rows = append(rows, ddi.IPAMRow{Assignment: a})
+	}
+	slugs := map[string]string{}
+	taken := map[string]bool{}
+	slug := func(kind, name string) string {
+		if v := slugs[kind+name]; v != "" {
+			return v
+		}
+		base := strings.Trim(strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+				return r
+			}
+			return '-'
+		}, strings.ToLower(name)), "-")
+		if base == "" {
+			base = "name"
+		}
+		base = base[:min(len(base), 90)]
+		v := base
+		for i := 2; taken[kind+v]; i++ {
+			v = fmt.Sprintf("%s-%d", base, i)
+		}
+		taken[kind+v], slugs[kind+name] = true, v
+		return v
+	}
+	// Columns for kept fields appear only if a record has a value for them.
+	var kept []string
+	keep := func(m map[string]string) {
+		for k := range m {
+			if !slices.Contains(kept, k) {
+				kept = append(kept, k)
+			}
+		}
+	}
+	for _, r := range rows {
+		keep(r.Kept)
+	}
+	for _, o := range held {
+		keep(o.Kept)
+	}
+	slices.Sort(kept)
+	tags := [][]string{{"name", "slug", "color"}}
+	tenants := [][]string{{"name", "slug"}}
+	devices := [][]string{{"name", "role", "manufacturer", "device_type", "site", "status"}}
+	ports := [][]string{{"device", "name", "type"}}
+	macs := [][]string{{"mac_address", "device", "interface", "is_primary"}}
+	prefixes := [][]string{{"prefix", "vrf", "status"}, {site.String(), vrf, "active"}}
+	ranges := [][]string{{"start_address", "end_address", "vrf", "status", "description"}}
+	addresses := [][]string{append([]string{"address", "vrf", "tenant", "status", "dns_name", "device", "interface", "tags"}, kept...)}
+	seen := map[string]bool{}
+	once := func(list *[][]string, key string, row ...string) {
+		if !seen[key] {
+			seen[key] = true
+			*list = append(*list, row)
+		}
+	}
+	values := func(m map[string]string) (out []string) {
+		for _, k := range kept {
+			out = append(out, m[k])
+		}
+		return
+	}
+	mask := func(ip string) string { return fmt.Sprintf("%s/%d", ip, site.Bits()) }
+	for _, r := range rows {
+		node, port := r.Node, r.Interface
+		if node == "" {
+			node = strings.TrimSuffix(r.Name, ".")
+		}
+		if port == "" {
+			port = "port"
+		}
+		// A CSV plan can repeat a name or device. NetBox would refuse the second.
+		if r.Node == "" && (seen["device "+node] || seen["mac "+r.Device]) {
+			note("The plan repeats %s or %s. The NetBox files contain only its first row.", r.Name, r.Device)
+			continue
+		}
+		once(&tenants, "tenant "+r.Owner, r.Owner, slug("tenant", r.Owner))
+		once(&devices, "device "+node, node, unknown, unknown, unknown, unknown, "active")
+		once(&ports, "port "+node+"\x00"+port, node, port, "other")
+		once(&macs, "mac "+r.Device, r.Device, node, port, "true")
+		for _, t := range strings.Fields(r.Tags) {
+			once(&tags, "tag "+t, t, slug("tag", t), grey)
+		}
+		addresses = append(addresses, append([]string{mask(r.Address), vrf, r.Owner, "active", strings.TrimSuffix(r.Name, "."), node, port, strings.Join(strings.Fields(r.Tags), ",")}, values(r.Kept)...))
+		if len(r.Unmapped) > 0 {
+			note("%s %s had values that zonectl did not read: %s", s.IPAM.Source.System, r.Record(), strings.Join(r.Unmapped, ", "))
+		}
+	}
+	for _, o := range held {
+		lo, e1 := netip.ParseAddr(o.First)
+		hi, e2 := netip.ParseAddr(o.Last)
+		if e1 != nil || e2 != nil || !site.Contains(lo) || !site.Contains(hi) {
+			return fmt.Errorf("the export has an unreadable held range: %s", o.Object)
+		}
+		if p, ok := exact(lo, hi); ok && strings.HasPrefix(o.Object, "prefix/") {
+			prefixes = append(prefixes, []string{p.String(), vrf, "reserved"})
+			continue
+		}
+		if lo != hi {
+			ranges = append(ranges, []string{mask(o.First), mask(o.Last), vrf, "reserved", ""})
+			continue
+		}
+		addresses = append(addresses, append([]string{mask(o.First), vrf, "", "reserved", strings.TrimSuffix(o.Name, "."), "", "", ""}, values(o.Kept)...))
+		note("%s is held in the plan and becomes a reserved address in NetBox. %s Device: %s", o.First, o.Reason, cmp.Or(o.Device, "unknown"))
+	}
+	if slices.ContainsFunc(kept, func(k string) bool { return strings.HasPrefix(k, "cf_") }) {
+		note("Create the custom fields of the cf_ columns in NetBox before you import the addresses.")
+	}
+	note("NetBox needs a site, role and type for each device, and the export has none. The files use %q for them.", unknown)
+	plain := [][]string{{"name", "slug"}, {unknown, "zonectl-import"}}
+	files := []struct {
+		name string
+		rows [][]string
+	}{
+		{"tags", tags}, {"tenants", tenants},
+		{"vrfs", [][]string{{"name"}}},
+		{"sites", [][]string{{"name", "slug", "status"}, {unknown, "zonectl-import", "active"}}},
+		{"manufacturers", plain},
+		{"device-types", [][]string{{"manufacturer", "model", "slug", "u_height"}, {unknown, unknown, "zonectl-import", "1"}}},
+		{"device-roles", [][]string{{"name", "slug", "color"}, {unknown, "zonectl-import", grey}}},
+		{"devices", devices}, {"interfaces", ports}, {"mac-addresses", macs},
+		{"prefixes", prefixes}, {"ip-ranges", ranges}, {"ip-addresses", addresses},
+	}
+	if vrf != "" {
+		files[2].rows = append(files[2].rows, []string{vrf})
+	}
+	for i, f := range files {
+		if len(f.rows) == 1 {
+			continue
+		}
+		raw, err := table(f.rows)
+		if err != nil {
+			return err
+		}
+		out[fmt.Sprintf("netbox/%02d-%s.csv", i+1, f.name)] = raw
+	}
+	return nil
+}
+
+// exact returns the prefix that covers lo to hi and nothing else.
+func exact(lo, hi netip.Addr) (netip.Prefix, bool) {
+	for bits := lo.BitLen(); bits > 0; bits-- {
+		p := netip.PrefixFrom(lo, bits)
+		if p.Masked() != p {
+			return p, false
+		}
+		last := p.Addr().AsSlice()
+		for i := bits; i < lo.BitLen(); i++ {
+			last[i/8] |= 1 << (7 - i%8)
+		}
+		if end, _ := netip.AddrFromSlice(last); end == hi {
+			return p, true
+		}
+	}
+	return netip.Prefix{}, false
+}

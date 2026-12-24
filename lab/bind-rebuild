@@ -1,0 +1,148 @@
+#!/bin/sh
+# Rebuild an exported site on an empty BIND 9 server and an empty Kea.
+# Run after ./lab/run managed, ./lab/bind-managed start, ./lab/execute and
+# ./lab/client printer. Finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+bind=zonectl-ddi-bind
+image=$(docker inspect --format '{{.Config.Image}}' "$bind")
+old=$(docker inspect --format '{{.Id}}' "$bind")
+guest(){
+ { cat; echo "echo $1 >/run/rebuild-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es
+ # A guest shell that never received its script must not look like a pass.
+ test "$(docker exec "$server" cat /run/rebuild-phase)" = "$1"
+}
+guest export <<'INNER'
+umask 077
+# Records beyond the device workflow, added by the zone owner.
+nsupdate -k /run/bind-owner.key <<END
+server 192.0.2.10 5300
+zone lab.test
+update add shared.lab.test 40 A 192.0.2.60
+update add shared.lab.test 40 A 192.0.2.61
+update add six.lab.test 40 AAAA 2001:db8::7
+update add alias.lab.test 50 CNAME plotter.lab.test
+update add *.wild.lab.test 50 A 192.0.2.62
+update add lab.test 70 MX 10 ns.lab.test
+update add _sip._tcp.lab.test 70 SRV 1 2 5060 sip.lab.test
+update add lab.test 80 CAA 0 issue "ca.example"
+update add text.lab.test 80 TXT "semi; colon" "quote \" and \\\\ slash"
+update add opaque.lab.test 90 TYPE65280 \# 3 010203
+send
+END
+zonectl refresh /lab/plan.csv >/dev/null
+zonectl export >/run/rebuild.json
+jq -r '.Inventory.Records[] | .Name+" "+.Type' /run/rebuild.json | sort -u >/run/rebuild-names
+test "$(wc -l </run/rebuild-names)" -ge 18
+cat >/run/rebuild-lib.sh <<'LIB'
+answers(){
+ while read -r name type; do dig +noall +answer +norecurse +time=2 +tries=2 -p 5300 @192.0.2.10 "$name" "$type"; done </run/rebuild-names | tr -s ' \t' ' ' | sort
+}
+resolved(){
+ while read -r name type; do
+  if [ "$type" = SOA ]; then continue; fi
+  echo "$name $type $(dig +short +time=2 +tries=2 @192.0.2.10 "$name" "$type" | sort | tr '\n' ' ')"
+ done </run/rebuild-names
+}
+axfr(){ dig +noall +answer @192.0.2.10 -p 5300 "$1" AXFR -k /run/zc/internal-view.key | tr -s ' \t' ' ' | sort -u; }
+gone(){
+ for i in $(seq 1 20); do if [ ! -d "/proc/$1" ] || grep -q '^State:.Z' "/proc/$1/status"; then return 0; fi; sleep 1; done
+ return 1
+}
+LIB
+. /run/rebuild-lib.sh
+answers >/run/rebuild-answers.old
+resolved >/run/rebuild-resolved.old
+{ axfr lab.test; axfr 2.0.192.in-addr.arpa; } >/run/rebuild-axfr.old
+test "$(wc -l </run/rebuild-axfr.old)" -ge 18
+# Unpack without a server and without a token.
+pid=$(cat /run/api.pid); kill "$pid"; gone "$pid"
+rm -rf /run/leaving
+env -u ZONECTL_TOKEN_FILE zonectl unpack /run/rebuild.json /run/leaving
+if env -u ZONECTL_TOKEN_FILE zonectl unpack /run/rebuild.json /run/leaving 2>/dev/null; then echo 'overwrote a directory'; exit 1; fi
+test -z "$(find /run/leaving -perm /077)"
+grep -q 'It is not verified as finished' /run/leaving/REVIEW.txt
+cmp /run/leaving/plan.csv - <<END
+$(jq -r '["address","name","device","owner"],(.Inventory.Plan[],.Ownership[0].Plan.Claim|[.Address,.Name,.Device,.Owner])|join(",")' /run/rebuild.json)
+END
+echo 'PASS the export was unpacked with management stopped and no token'
+# The old DHCP service stops and its leases are lost.
+pid=$(cat /run/kea.pid); test "$(cat /proc/$pid/comm)" = kea-dhcp4; kill "$pid"; gone "$pid"
+rm -f /run/kea/dhcp4.sock /run/kea/dhcp4.sock.lock /run/kea/kea.kea-dhcp4.pid
+INNER
+./lab/poweroff
+# The old DNS server disappears with its zones, journals and keys.
+docker rm -f -v "$old" >/dev/null
+docker run -d --rm --pull never --name "$bind" --label org.zonectl.lab=isolated-v1 \
+ --network "container:$server" --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
+ --entrypoint sleep "$image" 7200 >/dev/null
+test "$(docker inspect --format '{{.Id}}' "$bind")" != "$old"
+docker exec "$bind" sh -c 'test -z "$(ls -A /var/cache/bind)"'
+docker exec "$server" tar -C /run/leaving -cf - zones | docker exec -i -u bind "$bind" tar --no-same-owner -C /var/cache/bind -xf -
+docker exec "$bind" sh -ec '
+umask 027
+cd /etc/bind
+for k in internal-view internal-update; do tsig-keygen -a hmac-sha256 $k >$k.key; done
+cat >named.conf <<END
+include "/etc/bind/internal-view.key";
+include "/etc/bind/internal-update.key";
+options {
+ directory "/var/cache/bind";
+ listen-on port 5300 { 192.0.2.10; };
+ listen-on-v6 { none; };
+ recursion no;
+ allow-transfer { key internal-view; };
+ notify no;
+ dnssec-validation no;
+};
+controls { };
+zone "lab.test" { type primary; file "zones/lab.test.zone"; update-policy { grant internal-update zonesub A TXT; }; };
+zone "2.0.192.in-addr.arpa" { type primary; file "zones/2.0.192.in-addr.arpa.zone"; update-policy { grant internal-update zonesub PTR; }; };
+END
+chgrp -R bind /etc/bind'
+# The files are private to the BIND user, so only that user can check them.
+docker exec -u bind "$bind" sh -ec '
+for z in lab.test 2.0.192.in-addr.arpa; do named-checkzone -i local $z /var/cache/bind/zones/$z.zone; done
+named-checkconf -z /etc/bind/named.conf'
+for k in internal-view internal-update; do
+ docker exec "$bind" cat "/etc/bind/$k.key" | docker exec -i "$server" sh -c 'umask 077; cat >"/run/zc/$1.key"; chown zonectl_runtime "/run/zc/$1.key"' sh "$k"
+done
+docker exec -d "$bind" named -u bind -g -c /etc/bind/named.conf
+guest compare <<'INNER'
+umask 077
+. /run/rebuild-lib.sh
+for i in $(seq 1 30); do if dig +short +tries=1 +time=1 -p 5300 @192.0.2.10 lab.test SOA | grep -q hostmaster; then break; fi; sleep 1; done
+{ axfr lab.test; axfr 2.0.192.in-addr.arpa; } | diff /run/rebuild-axfr.old -
+answers | diff /run/rebuild-answers.old -
+echo "PASS $(wc -l </run/rebuild-axfr.old) records in two zones and every authoritative answer are the same on an empty BIND 9 server"
+# Start the resolver again, so that nothing comes from its cache.
+pid=$(cat /run/recursor.pid); test "$(cat /proc/$pid/comm)" = pdns_recursor; kill "$pid"; gone "$pid"
+pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 &
+echo $! >/run/recursor.pid
+for i in $(seq 1 20); do if dig +short +tries=1 +time=1 @192.0.2.10 ns.lab.test A | grep -q .; then break; fi; sleep 1; done
+resolved | diff /run/rebuild-resolved.old -
+echo 'PASS the resolver gives the same answers from the rebuilt server'
+# The subnet comes only from the unpacked file. The rest belongs to the server.
+jq -s '.[0].Dhcp4 as $old | {Dhcp4: (.[1].Dhcp4 + {
+ "interfaces-config":$old["interfaces-config"],"control-socket":$old["control-socket"],"hooks-libraries":$old["hooks-libraries"],
+ "lease-database":{"type":"memfile","persist":true,"name":"/run/kea/leases-rebuilt.csv","lfc-interval":0}})}' /run/kea/kea.conf /run/leaving/kea-dhcp4.json >/run/kea/kea.next
+kea-dhcp4 -t /run/leaving/kea-dhcp4.json >/run/kea-test.log 2>&1 || { cat /run/kea-test.log; exit 1; }
+test ! -e /run/kea/leases-rebuilt.csv
+mv /run/kea/kea.next /run/kea/kea.conf
+kea-dhcp4 -c /run/kea/kea.conf >/run/kea.log 2>&1 &
+echo $! >/run/kea.pid
+for i in $(seq 1 20); do if [ -S /run/kea/dhcp4.sock ]; then break; fi; sleep 1; done
+chmod 600 /run/kea/dhcp4.sock
+sh /lab/api
+for i in $(seq 1 15); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+zonectl refresh /run/leaving/plan.csv >/run/rebuilt
+jq -es '.[0].Inventory as $old | .[1].Snapshot as $new | def set: sort_by(.Name,.Type);
+ all($new.Sources[]; .Problem=="") and ($old.Records|set)==($new.Records|set) and ($old.Plan|length)+1==($new.Plan|length) and
+ ([$old,$new]|map(.Network|[.Prefix,.Pools,.Options,.Lifetime,.Renew,.Rebind,(.Reservations|sort_by(.Address))])|.[0]==.[1]) and
+ ($old.Network.Leases|length)>0 and ($new.Network.Leases|length)==0' /run/rebuild.json /run/rebuilt >/dev/null
+echo 'PASS zonectl reads the same zones, plan and subnet from the rebuilt servers. The lease store is empty'
+INNER
+./lab/client printer
+echo 'PASS a stock client acquired, renewed and resolved its address from the rebuilt servers'

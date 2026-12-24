@@ -106,7 +106,7 @@ Kea replaces its whole configuration on every write and has no version check. Al
 
 ### What invalidates an approval
 
-Approval covers the address, name, device, delegated range, DHCP settings of the subnet and the zone's own SOA and NS records. Before each step, zonectl also checks for conflicts in the plan, leases, reservations and DNS. Changes to unrelated devices or records do not stop an approved change. Changes that were proposed with an earlier version keep the stricter rules they were approved with.
+Approval covers the address, name, device, delegated range, DHCP settings of the subnet and the zone's own SOA and NS records without the serial number. Before each step, zonectl also checks for conflicts in the plan, leases, reservations and DNS. Changes to unrelated devices or records do not stop an approved change. Changes that were proposed with an earlier version keep the stricter rules they were approved with.
 
 Run `./lab/estate` after a fresh `./lab/run managed`. It serves three sites on one process, makes two changes at once on a shared Kea server and leases the address 198.18.32.255 in a /22 to a real client. Run `./lab/run clean` afterward.
 
@@ -123,6 +123,7 @@ If your team keeps addresses in NetBox, let NetBox own this site's plan. zonectl
 - `CAFile` is optional. Without it, the system certificate authorities apply.
 - `VRF` is the numeric VRF ID. Leave it out for the global table. The prefix must have exactly one record in that table.
 - `OwnerField` names a text custom field to use as the owner. Without it, the owner is the tenant of the IP address.
+- `Keep` lists fields whose values zonectl saves and exports with the plan, for example `["description", "comments", "cf_room"]`. `cf_room` is the custom field `room`. Without it, the values stay in NetBox and only the field names are saved. Everyone who can read this site can read kept values, so leave out fields with private notes.
 
 One NetBox address becomes one device when it is active, has no role, has a DNS name in this zone, has an owner and is assigned to an interface with a primary MAC address. Everything else is **held**. This includes incomplete, reserved, deprecated and duplicate addresses, shared roles such as VIPs, IP ranges and child prefixes. A held address is never offered to a new device, and a held name or MAC cannot be requested. A NetBox range or child prefix that exactly matches this site's reservation range does not hold it.
 
@@ -138,7 +139,7 @@ Saving reads NetBox again and stops if anything changed after your review. While
 
 Requests, approvals and the first write of a change each read NetBox again. If NetBox is unreachable or differs from the saved plan, zonectl stops before changing anything. Read and save the plan again to continue. A pending change stays valid unless the edit takes its address, name or device. A change that has already started can finish without NetBox. After verification the new device appears as **claim missing** until someone records it in NetBox.
 
-Export works without NetBox. It contains the last saved read, the NetBox record IDs and every held record. Values of unmapped fields stay in NetBox.
+Export works without NetBox. It contains the last saved read, the NetBox record IDs and every held record. It has the values of the fields in `Keep`. Other values stay in NetBox.
 
 Run `./lab/netbox` after a fresh `./lab/run managed`. It starts NetBox 4.4.5 with its own PostgreSQL and Valkey on loopback inside the service guest and completes one device change with a real DHCP client. The three images must already be present locally. Run `./lab/run clean` afterward.
 
@@ -599,6 +600,29 @@ The lab uses the embedded TypeScript console on the service container's loopback
 
 The [OpenAPI description](api/openapi.yaml) covers all local routes. `ruby api/check.rb` checks paths and local references. The CLI uses the same operations. Use `zonectl evidence ID` for a single change and `zonectl export` for the full JSON bundle.
 
+## Turn an export into files for other software
+
+`zonectl unpack` needs no server, token or network, so it still works after zonectl is gone. The directory must not exist yet. It and its files are readable only by you.
+
+```sh
+zonectl export > export.json
+zonectl unpack export.json leaving
+```
+
+| File | Use |
+| --- | --- |
+| `REVIEW.txt` | Read this first. It lists what the files leave out or change. |
+| `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. |
+| `kea-dhcp4.json` or `kea-dhcp6.json` | The subnet with its pools, options, timers and reservations. Add the interfaces, lease database, control socket and hooks. |
+| `plan.csv` | The address plan in the format that zonectl reads. |
+| `netbox/NN-NAME.csv` | Files for the import pages of NetBox 4. Import them in the order of their numbers. IPv4 only. |
+
+Keys, signatures and records that a provider decides, such as aliases, are left out of the zone files. A signed zone must be signed again. NetBox needs a site, role and type for each device. The export has none, so the files use "Imported from zonectl" for them. Held single addresses become reserved addresses.
+
+Never load these files into a second server while the old one still answers for the zone or serves the subnet. The files contain no leases, so an address without a reservation can still be in use.
+
+`./lab/bind-rebuild` rebuilds an exported site on an empty BIND 9 server and an empty Kea, and a client gets its address and name from them. `./lab/netbox` ends by importing the files into an empty NetBox and reading the same plan back.
+
 ## Management interruption and independent exit
 
 Immediately after the second verified client is running, use `./lab/restart` to interrupt the local management process during renewal, then `./lab/export`. This creates private files `build/exit.json` and `build/exit.sha256`. The SHA-256 file checks accidental changes only. For signed bundles and history, use the [offline verification guide](cmd/zoneproof/README.md). After verifying the export, use `make clean-lab` and `./lab/restore` to reconstruct the synthetic serving configuration and recheck printer-08. The new control database starts blank. Prior events and ownership remain in the bundle. The new lease store starts empty only because the previous disposable network has been destroyed. Do not use the lab procedure for recovering a live network.
@@ -666,6 +690,8 @@ docker build --pull=false -t zonectl-lab:ha-client-2.2.0-6 - < lab/Dockerfile.ha
 ./lab/browser decline
 make clean-lab
 ```
+
+On another clean lab, `./lab/ha-decline outage` repeats this while the primary DHCP server is down. Only the standby then knows about the decline. zonectl shows it as a **Kea peer** finding, and both servers must hold the address after the primary returns.
 
 Review the address on both peers and in **Review findings**. A client can decline an address outside the imported plan. [Kea's probation period](https://kea.readthedocs.io/en/kea-2.2.0/arm/dhcp4-srv.html) gives you time to investigate the duplicate. Check the actual device and obtain fresh lease data from both servers before considering reuse. A past deadline alone cannot confirm reclamation.
 
@@ -747,7 +773,20 @@ The local observer follows the [PowerDNS Recursor trust-anchor interface](https:
 
 Set the optional `Secondary` field in the read-only profile to a distinct authorized IP and port. Preview and refresh query the SOA of both configured zones and compare the selected A and PTR answers, including TTLs, at the primary and secondary. Inspect `Snapshot.Replication` and `Findings` in the CLI or API, or **Authoritative DNS replication** in the console. A missing SOA appears as unavailable. Zero is a valid serial. If an answer, serial or view differs, check publication and transfer state before authorizing work. The check is limited to the selected names and observation time.
 
-On a fresh isolated lab run `./lab/run replicas`, `./lab/client discrepancy`, `./lab/browser replicas`, `./lab/replicas`, then `make clean-lab`. The fixture uses [PowerDNS primary and secondary operation](https://doc.powerdns.com/authoritative/modes-of-operation.html) and [transfer access controls](https://doc.powerdns.com/authoritative/settings.html#allow-axfr-ips). The primary permits transfers only from 192.0.2.12. The secondary uses its own SQLite database with notifications disabled for controlled retrieval. The disposable fixture changes the primary record and serial while the secondary is stale. The CLI must refuse a new claim and a configuration export until the secondary catches up. The client then queries the secondary directly with the primary stopped. This single-container test covers process loss. Independent servers, authenticated transfers and automatic resolver failover remain unqualified.
+On a fresh isolated lab run `./lab/run replicas`, `./lab/client discrepancy`, `./lab/browser replicas`, `./lab/replicas`, then `make clean-lab`. The fixture uses [PowerDNS primary and secondary operation](https://doc.powerdns.com/authoritative/modes-of-operation.html) and [transfer access controls](https://doc.powerdns.com/authoritative/settings.html#allow-axfr-ips). The primary permits transfers only from 192.0.2.12. The secondary uses its own SQLite database with notifications disabled for controlled retrieval. The disposable fixture changes the primary record and serial while the secondary is stale. The CLI must refuse a new claim and a configuration export until the secondary catches up. The client then queries the secondary directly with the primary stopped. This single-container test covers process loss.
+
+### Manage a site with a second name server
+
+Set `Secondary` in the site profile to the literal address and port of the second name server. zonectl writes only to the primary. After each DNS write it waits up to eight seconds for both zones to have the same serial on both servers, and it compares the answers of both before it continues. If the second server stays behind, the change stops with a message and can be repeated later.
+
+For PowerDNS this needs two settings. Without the first one, the second server never notices an edit made through the API.
+
+- Set `SOA-EDIT-API` on both zones, for example `pdnsutil set-meta example.org SOA-EDIT-API DEFAULT`. Zones created through the PowerDNS API already have it. Zones created with `pdnsutil` do not.
+- Notify the second server and protect the transfer with a key: `pdnsutil activate-tsig-key example.org KEYNAME primary` on the first server and `secondary` on the second one.
+
+If your DHCP server offers several DNS servers, the `Resolver` of the site must be one of them. A client report must then name the same servers in the same order.
+
+On a clean lab with the image from `lab/Dockerfile.ha`, run `./lab/run transfers`, then `./lab/transfers`. The second name server and resolver run in another guest. The exercise makes, verifies and withdraws one change, refuses unsigned and wrongly signed transfers, stops the primary name server and then freezes the whole first guest while a client keeps resolving names.
 
 ## Explain a name in two DNS views
 

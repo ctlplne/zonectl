@@ -58,6 +58,9 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 	}
 	note := s.notesAt(s.Execution.Lock)
 	for range 10 {
+		if !s.Provider.CaughtUp(ctx, transferWait) {
+			return job, hold, 409, behindText
+		}
 		var snap ddi.Snapshot
 		var dispatch, frozen string
 		var mark store.Mark

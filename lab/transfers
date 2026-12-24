@@ -1,0 +1,113 @@
+#!/bin/sh
+# A complete device change with a second name server on another guest.
+# Run after ./lab/run transfers. Finish with ./lab/run clean.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+./lab/run verify
+first=zonectl-ddi-service
+second=zonectl-ddi-downstream
+client=zonectl-ddi-device
+export LAB_RESOLVERS=192.0.2.10,192.0.2.11
+test "$(docker exec "$first" readlink /proc/self/ns/net)" != "$(docker exec "$second" readlink /proc/self/ns/net)"
+# Who may transfer a zone. The key name alone, or a wrong secret, is not enough.
+docker exec -i "$second" sh -es <<'INNER'
+umask 077
+printf 'key "transfer" { algorithm hmac-sha256; secret "%s"; };\n' "$(cat /run/transfer.key)" >/run/right.key
+printf 'key "transfer" { algorithm hmac-sha256; secret "%s"; };\n' "$(head -c 32 /dev/urandom | base64)" >/run/wrong.key
+for zone in lab.test 2.0.192.in-addr.arpa;do
+ dig +time=2 +tries=1 @192.0.2.10 -p 5300 "$zone" AXFR -k /run/right.key | grep -q 'IN[[:space:]]*SOA'
+ for how in '' '-k /run/wrong.key';do
+  dig +time=2 +tries=1 @192.0.2.10 -p 5300 "$zone" AXFR $how >/run/refused || true
+  if grep -q 'IN[[:space:]]*[A-Z]*[[:space:]]' /run/refused && grep -q 'IN[[:space:]]*SOA' /run/refused;then echo "transferred without the key"; exit 1;fi
+ done
+ dig +time=2 +tries=1 @192.0.2.11 -p 5300 "$zone" AXFR -k /run/right.key >/run/refused || true
+ if grep -q 'IN[[:space:]]*SOA' /run/refused;then echo 'the second server gives zones away'; exit 1;fi
+done
+grep -q 'AXFR' /run/pdns.log
+echo 'PASS only a holder of the key can transfer the zones, and only from the primary'
+INNER
+serials(){
+ docker exec "$first" sh -c 'for z in lab.test 2.0.192.in-addr.arpa;do for a in 192.0.2.10 192.0.2.11;do dig +short +time=2 +tries=1 @$a -p 5300 $z SOA | cut -d" " -f3;done;done | xargs'
+}
+before=$(serials)
+./lab/execute normal
+after=$(serials)
+echo "serials before: $before, after: $after"
+set -- $after
+test "$1" = "$2"; test "$3" = "$4"
+test "$before" != "$after"
+docker exec "$second" sh -ec '
+ test "$(dig +short @192.0.2.11 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+ test "$(dig +short @192.0.2.11 -p 5300 -x 192.0.2.50)" = printer-07.lab.test.'
+echo 'PASS one approved change raised both serials and reached both name servers'
+./lab/client printer
+./lab/attest
+echo 'PASS a device with two DNS servers was verified'
+# The primary name server stops. Its resolver has to find the other one.
+docker exec "$first" sh -ec 'pid=$(cat /run/authority.pid); test "$(cat /proc/$pid/comm)" = pdns_server; kill -TERM "$pid"'
+restore(){
+ docker unpause "$first" >/dev/null 2>&1 || true
+ docker exec "$first" sh -ec 'pid=$(cat /run/authority.pid); if [ -d /proc/$pid ] && ! grep -q "^State:.Z" /proc/$pid/status;then exit;fi
+  pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >>/run/pdns.log 2>&1 &
+  echo $! >/run/authority.pid; sleep 2'
+}
+trap restore EXIT
+sleep 32 # longer than every cached answer
+docker exec "$client" sh -ec '
+ if dig +time=1 +tries=1 +short @192.0.2.10 -p 5300 printer-07.lab.test A | grep -q "^192";then echo "the primary still answers";exit 1;fi
+ for r in 192.0.2.10 192.0.2.11;do
+  dig +noall +answer +time=3 +tries=1 @$r printer-07.lab.test A | grep -q 192.0.2.50
+  test "$(dig +short +time=3 +tries=1 @$r -x 192.0.2.50)" = printer-07.lab.test.
+ done'
+echo 'PASS both resolvers switched to the second name server without help'
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$first" sh -es <<'INNER'
+zonectl refresh /lab/plan.csv >/run/lost
+jq -e 'any(.Findings[]; .Source=="PowerDNS secondary")' /run/lost >/dev/null
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/next >/dev/null 2>&1;then echo 'accepted a request with one name server';exit 1;fi
+echo 'PASS a request is refused while a name server is missing'
+INNER
+restore
+# Now the whole first guest freezes: DNS, DHCP and zonectl. The client uses its
+# ordinary resolver with the two servers from DHCP.
+docker exec "$client" sh -ec '
+ servers=$(tail -1 /run/observations | cut -d" " -f3 | tr , " ")
+ for s in $servers;do echo "nameserver $s";done >/etc/resolv.conf
+ echo "options timeout:1 attempts:2" >>/etc/resolv.conf
+ test "$(grep -c nameserver /etc/resolv.conf)" = 2'
+docker exec "$client" sh -ec 'n=$(wc -l </run/observations); for i in $(seq 1 30);do if [ "$(wc -l </run/observations)" -gt "$n" ];then exit;fi;sleep 1;done;exit 1'
+docker pause "$first" >/dev/null
+docker exec "$client" sh -ec '
+ if dig +time=1 +tries=1 +short @192.0.2.10 printer-07.lab.test A | grep -q "^192";then echo "the first guest still answers";exit 1;fi
+ test "$(getent ahostsv4 printer-07.lab.test | head -1 | cut -d" " -f1)" = 192.0.2.50
+ getent hosts 192.0.2.50 | grep -q printer-07.lab.test
+ ip -4 addr show dev ddi0 | grep -q 192.0.2.50/24'
+docker unpause "$first" >/dev/null
+echo 'PASS with the first guest frozen, the client resolved names through the second one'
+trap - EXIT
+docker exec "$client" sh -ec 'n=$(grep -c "^RENEW" /run/observations); for i in $(seq 1 40);do if [ "$(grep -c "^RENEW" /run/observations)" -gt "$n" ];then exit;fi;sleep 1;done;exit 1'
+docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$first" sh -es <<'INNER'
+for i in $(seq 1 20);do
+ zonectl refresh /lab/plan.csv >/run/back
+ if jq -e 'all(.Findings[]; .Source!="PowerDNS secondary") and all(.Snapshot.Sources[]; .Problem=="")' /run/back >/dev/null;then break;fi
+ sleep 1
+done
+jq -e 'all(.Findings[]; .Source!="PowerDNS secondary") and all(.Snapshot.Sources[]; .Problem=="")' /run/back >/dev/null
+INNER
+# Take the device away again. Every withdrawal has to reach both servers.
+docker exec -i "$first" sh -es <<'INNER'
+jq '.Reason="Printer replaced"' /run/approve >/run/retire-request
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl retire /run/retire-request >/run/retirement || { cat /run/retirement;exit 1; }
+jq '{ID:.Plan.ID,Revision}' /run/retirement >/run/removal
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl review /run/removal >/dev/null
+ZONECTL_TOKEN_FILE=/run/zc/netops zonectl withdraw /run/removal >/run/hold || { cat /run/hold;exit 1; }
+jq -e '.State=="on-hold"' /run/hold >/dev/null
+INNER
+docker exec "$second" sh -ec '
+ test -z "$(dig +short @192.0.2.11 -p 5300 printer-07.lab.test A)"
+ test -z "$(dig +short @192.0.2.11 -p 5300 -x 192.0.2.50)"'
+set -- $(serials)
+test "$1" = "$2"; test "$3" = "$4"
+./lab/run verify
+echo 'PASS the withdrawal reached both name servers, and the lease was renewed after the freeze'

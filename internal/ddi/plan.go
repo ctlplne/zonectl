@@ -20,9 +20,11 @@ type Request struct{ Name, Device, Owner, Reason, RetireOn string }
 type Step struct{ Provider, Target, Before, After, Recovery string }
 
 // planRules is the prerequisite format of new plans. Format 0 fingerprints
-// every plan row, record and reservation. A plan keeps the format it was
-// approved with, so work in progress survives an upgrade.
-const planRules = 1
+// every plan row, record and reservation. Format 1 covers only what the change
+// needs. Format 2 also ignores the serial number of PowerDNS zones, which rises
+// with zonectl's own writes. A plan keeps the format it was approved with, so
+// work in progress survives an upgrade.
+const planRules = 2
 
 type Plan struct {
 	Rules                           int    `json:",omitempty"`
@@ -239,10 +241,10 @@ func (r Record) governs(name string) bool {
 // against live data on every rebuild, so unrelated edits do not belong here.
 func (s Snapshot) prerequisites(delegated Range, name, reverse string, rules int) string {
 	if rules == 0 {
-		return Fingerprint([]any{s.Scope, delegated, s.Plan, s.stableRecords(), s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests})
+		return Fingerprint([]any{s.Scope, delegated, s.Plan, s.stableRecords(rules), s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests})
 	}
 	policy := []Record{}
-	for _, r := range s.stableRecords() {
+	for _, r := range s.stableRecords(rules) {
 		if r.Name == r.Zone && (r.Type == "SOA" || r.Type == "NS") {
 			policy = append(policy, r)
 		}
@@ -250,11 +252,11 @@ func (s Snapshot) prerequisites(delegated Range, name, reverse string, rules int
 	return Fingerprint([]any{rules, s.Scope, delegated, name, reverse, policy, s.Network.Prefix, s.Network.Pools, s.Network.SettingsDigest})
 }
 
-// stableRecords drops the SOA serial except for PowerDNS. Other providers raise
-// the serial on each update, so an approved change would otherwise invalidate itself. Every other
-// zone difference still changes the prerequisites.
-func (s Snapshot) stableRecords() []Record {
-	if s.DNS == "" {
+// stableRecords drops the SOA serial. Providers raise it on each update, so an
+// approved change would otherwise invalidate itself. Every other zone difference
+// still changes the prerequisites. Formats 0 and 1 kept the serial of PowerDNS.
+func (s Snapshot) stableRecords(rules int) []Record {
+	if s.DNS == "" && rules < 2 {
 		return s.Records
 	}
 	out := slices.Clone(s.Records)

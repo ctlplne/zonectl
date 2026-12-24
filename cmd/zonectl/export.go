@@ -64,7 +64,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 			bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%d findings were open when this was exported. Compare the plan with the providers to list them.", n))
 		}
 		if snap.DNS == ddi.BIND9 {
-			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from one BIND 9 view by signed transfer. named.conf, other views, ACLs, TSIG keys, DNSSEC and zone options are not exported. Reconstruction produces PowerDNS zones only.")
+			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from one BIND 9 view by signed transfer. named.conf, other views, ACLs, TSIG keys, DNSSEC and zone options are not exported. zonectl unpack writes standard zone files that BIND 9 and other servers can load.")
 		}
 		if snap.DNS != "" && snap.DNS != ddi.BIND9 {
 			bundle.Exceptions = append(bundle.Exceptions, "Zones were read from "+snap.DNS+". Zone settings, access policy, signing, health checks, tags and the account are not exported.")

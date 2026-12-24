@@ -1,0 +1,54 @@
+#!/bin/sh
+# The second name server and resolver, on a separate guest. It fetches both
+# zones with a signed transfer and accepts notifications only from the primary.
+set -eu
+umask 077
+base=/run/pdns
+mkdir -p "$base" /run/pdns-recursor
+sqlite3 "$base/zone.db" <"$(find /usr/share -name schema.sqlite3.sql | head -1)"
+cat >"$base/pdns.conf" <<END
+launch=gsqlite3
+gsqlite3-database=$base/zone.db
+local-address=192.0.2.11
+local-port=5300
+query-local-address=192.0.2.11
+socket-dir=$base
+secondary=yes
+disable-axfr=yes
+allow-notify-from=192.0.2.10/32
+xfr-cycle-interval=2
+cache-ttl=0
+query-cache-ttl=0
+negquery-cache-ttl=0
+security-poll-suffix=
+END
+util(){ pdnsutil --config-dir="$base" "$@"; }
+util import-tsig-key transfer hmac-sha256 "$(cat /run/transfer.key)" >/dev/null
+for zone in lab.test 2.0.192.in-addr.arpa; do
+ util create-secondary-zone "$zone" 192.0.2.10:5300
+ util activate-tsig-key "$zone" transfer secondary
+done
+pdns_server --config-dir="$base" --daemon=no --guardian=no >/run/pdns.log 2>&1 &
+echo $! >/run/authority.pid
+cat >/run/pdns-recursor/recursor.conf <<END
+local-address=192.0.2.11
+allow-from=192.0.2.0/24
+forward-zones=lab.test=192.0.2.10:5300;192.0.2.11:5300,2.0.192.in-addr.arpa=192.0.2.10:5300;192.0.2.11:5300,.=192.0.2.10:5300;192.0.2.11:5300
+dnssec=process-no-validate
+hint-file=no
+dont-query=
+security-poll-suffix=
+max-negative-ttl=5
+END
+pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 &
+echo $! >/run/recursor.pid
+for i in $(seq 1 60);do
+ if dig +time=1 +tries=1 +short @192.0.2.11 -p 5300 plotter.lab.test A | grep -qx 192.0.2.46 &&
+    dig +time=1 +tries=1 +short @192.0.2.11 -p 5300 -x 192.0.2.45 | grep -qx unexpected.lab.test.;then
+  echo 'PASS both zones arrived on the second guest by signed transfer'
+  exit
+ fi
+ sleep 1
+done
+tail -24 /run/pdns.log
+exit 1

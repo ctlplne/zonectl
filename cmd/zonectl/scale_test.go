@@ -51,7 +51,7 @@ func TestScaleControlPlane(t *testing.T) {
 			snap.Network.Leases = append(snap.Network.Leases, ddi.Lease{Address: a.Address, Device: a.Device, Start: now.Unix(), End: now.Unix() + 3600})
 			snap.Records = append(snap.Records, ddi.Record{Zone: scope.Zone, Name: a.Name, Type: "A", TTL: 20, Values: []string{a.Address}, ManagedType: true}, ddi.Record{Zone: scope.Reverse, Name: fmt.Sprintf("%d.%s", i, scope.Reverse), Type: "PTR", TTL: 20, Values: []string{a.Name}, ManagedType: true})
 		}
-		plan := ddi.Plan{Rules: 1, ID: "ID", Requester: "developer", Reason: "scale", RetireOn: "2099-01-01", Scope: scope, Claim: ddi.Assignment{Address: "192.0.2.1", Name: "host.lab.test.", Device: "02:00:00:00:00:01", Owner: "Facilities"},
+		plan := ddi.Plan{Rules: 2, ID: "ID", Requester: "developer", Reason: "scale", RetireOn: "2099-01-01", Scope: scope, Claim: ddi.Assignment{Address: "192.0.2.1", Name: "host.lab.test.", Device: "02:00:00:00:00:01", Owner: "Facilities"},
 			Steps: []ddi.Step{{Provider: "IPAM"}, {Provider: "Kea"}, {Provider: "PowerDNS"}, {Provider: "PowerDNS"}}, Prerequisites: strings.Repeat("0", 64)}
 		raw, _ := json.Marshal(plan)
 		if err := s.DB.Do(ctx, true, func(tx *store.Tx) error {

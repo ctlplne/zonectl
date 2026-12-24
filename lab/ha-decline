@@ -1,6 +1,7 @@
 #!/bin/sh
 # Stock dhclient must reject its own lab-only reservation while a synthetic
 # station holds it. Duplicate-address detection is restricted to this single IP.
+# With "outage", the primary DHCP server is down when the client declines.
 set -eu
 cd "$(dirname "$0")/.."
 ./lab/run verify
@@ -13,9 +14,24 @@ docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -ec '
  zonectl refresh /lab/plan.csv >/run/before-decline
  jq -e ".Snapshot.Network.HA.InTouch and .Snapshot.Peer.Network.HA.InTouch and .Snapshot.Network.Leases==[] and .Snapshot.Peer.Network.Leases==[]" /run/before-decline
 '
+answering=192.0.2.10
+state(){
+ docker exec "$1" sh -ec 'printf "{\"command\":\"status-get\"}" | socat -T 4 - UNIX-CONNECT:/run/kea/dhcp4.sock' | docker exec -i "$1" jq -er '.arguments["high-availability"][0]["ha-servers"].local.state'
+}
+if [ "${1:-}" = outage ];then
+ answering=192.0.2.11
+ docker exec "$p" sh -ec '
+  pid=$(cat /run/kea.pid); test "$(cat /proc/$pid/comm)" = kea-dhcp4; kill -TERM "$pid"
+  for n in $(seq 1 10);do if ! test -S /run/kea/dhcp4.sock;then exit 0;fi; sleep 1;done; exit 1'
+fi
 docker exec "$s" ip -4 addr add 192.0.2.46/32 dev lan0
 cleanup(){
  docker exec "$c" sh -ec '
+  if [ -f /run/other.pid ];then
+   pid=$(cat /run/other.pid)
+   if [ -r /proc/$pid/comm ] && [ "$(cat /proc/$pid/comm)" = dhclient ];then kill -KILL "$pid";fi
+   unlink /run/other.pid; ip link del other1
+  fi
   if [ -f /run/decline.pid ];then
    pid=$(cat /run/decline.pid)
    if [ -r /proc/$pid/comm ] && [ "$(cat /proc/$pid/comm)" = dhclient ];then kill -KILL "$pid";fi
@@ -25,7 +41,8 @@ cleanup(){
  docker exec "$s" ip -4 addr del 192.0.2.46/32 dev lan0
 }
 trap cleanup EXIT
-docker exec -i "$c" sh -es <<'INNER'
+docker exec -i -e ANSWERING="$answering" "$c" sh -es <<'INNER'
+echo "$ANSWERING" >/run/answering
 ip link set ddi0 down
 ip link set ddi0 address 02:00:00:00:00:45
 ip link set ddi0 up
@@ -35,7 +52,7 @@ set -eu
 test "$interface" = ddi0
 if [ "$reason" = BOUND ];then
  test "$new_ip_address" = 192.0.2.46
- test "$new_dhcp_server_identifier" = 192.0.2.10
+ test "$new_dhcp_server_identifier" = "$(cat /run/answering)"
  if arping -D -c 2 -w 3 -I ddi0 192.0.2.46 >/run/duplicate.log 2>&1;then
   echo 'No duplicate observed' > /run/unexpected
   exit 0
@@ -49,9 +66,17 @@ HOOK
 chmod 700 /run/conflict-hook
 : >/run/decline.leases
 INNER
+if [ "${1:-}" = outage ];then
+ # The standby takes over only when several clients get no answer.
+ docker exec "$c" sh -ec '
+  ip link add link ddi0 name other1 address 02:00:00:00:01:09 type macvlan mode bridge
+  ip link set other1 up
+  dhclient -4 -d -v -sf /bin/true -lf /run/other.leases -pf /run/other.dhcp.pid other1 >/run/other.log 2>&1 &
+  echo $! >/run/other.pid'
+fi
 docker exec -d "$c" sh -ec 'echo $$ >/run/decline.pid; exec dhclient -4 -d -v -sf /run/conflict-hook -lf /run/decline.leases -pf /run/decline.dhcp.pid ddi0 >/run/decline.log 2>&1'
 docker exec "$c" sh -ec '
- for n in $(seq 1 30);do
+ for n in $(seq 1 75);do
   if grep -q DHCPDECLINE /run/decline.log;then break;fi
   test ! -f /run/unexpected
   sleep 1
@@ -63,6 +88,22 @@ docker exec "$c" sh -ec '
 '
 cleanup
 trap - EXIT
+if [ "${1:-}" = outage ];then
+ test "$(state "$s")" = partner-down
+ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es <<'INNER'
+zonectl refresh /lab/plan.csv >/run/decline-outage
+jq -e '.Snapshot.Network.Leases==null and any(.Snapshot.Peer.Network.Leases[];.Address=="192.0.2.46" and .State==1) and
+ any(.Findings[];.Source=="Kea peer" and .Address=="192.0.2.46" and (.Problem|contains("Client declined")))' /run/decline-outage >/dev/null
+if zonectl export >/dev/null 2>&1;then exit 1;fi
+echo 'PASS a decline during the outage is shown from the remaining server, and export stays blocked'
+INNER
+ docker exec "$p" sh -ec 'kea-dhcp4 -c /run/kea/kea.conf >>/run/kea-ha.log 2>&1 & echo $! >/run/kea.pid'
+ for n in $(seq 1 60);do
+  if [ "$(state "$p" 2>/dev/null || true)" = hot-standby ] && [ "$(state "$s")" = hot-standby ];then break;fi
+  sleep 1
+ done
+ test "$(state "$p")" = hot-standby
+fi
 for peer in "$p" "$s";do
  docker exec -i "$peer" sh -es <<'INNER'
 for n in $(seq 1 12);do
@@ -75,7 +116,11 @@ jq -e 'any(.arguments.leases[]; .["ip-address"]=="192.0.2.46" and .state==1 and 
 INNER
 done
 docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$p" sh -es <<'INNER'
-zonectl refresh /lab/plan.csv >/run/after-decline
+for n in $(seq 1 20);do
+ zonectl refresh /lab/plan.csv >/run/after-decline
+ if jq -e 'all(.Findings[];.Source!="Kea peer")' /run/after-decline >/dev/null;then break;fi
+ sleep 1
+done
 jq -e 'any(.Findings[];.Address=="192.0.2.46" and (.Problem|contains("Client declined"))) and
  any(.Snapshot.Network.Leases[];.Address=="192.0.2.46" and .State==1) and
  any(.Snapshot.Peer.Network.Leases[];.Address=="192.0.2.46" and .State==1)' /run/after-decline

@@ -8,9 +8,11 @@ docker exec zonectl-ddi-device sh -ec '
  bound=$(grep "^BOUND " /run/observations | tail -1 | cut -d" " -f6)
  set -- $(grep "^RENEW " /run/observations | tail -1)
  test "$2" = "$address"
- name=$(dig +time=2 +tries=1 +short @"$3" -x "$address")
- forward=$(dig +time=2 +tries=1 +short @"$3" "$name" A)
- jq -n --arg mac "$mac" --arg ip "$address" --arg domain "$4" --arg ns "$3" --arg name "$name" --arg a "$forward" --argjson life "$5" --argjson bound "$bound" --argjson renewed "$6" "{Device:\$mac,Address:\$ip,Domain:\$domain,DNS:\$ns,Forward:\$a,Reverse:\$name,Lifetime:\$life,Bound:\$bound,Renewed:\$renewed,Queried:(now|floor),Location:\"bench/internal\"}"
+ ask=${3%%,*}
+ servers=$(echo "$3" | tr , " ")
+ name=$(dig +time=2 +tries=1 +short @"$ask" -x "$address")
+ forward=$(dig +time=2 +tries=1 +short @"$ask" "$name" A)
+ jq -n --arg mac "$mac" --arg ip "$address" --arg domain "$4" --arg ns "$servers" --arg name "$name" --arg a "$forward" --argjson life "$5" --argjson bound "$bound" --argjson renewed "$6" "{Device:\$mac,Address:\$ip,Domain:\$domain,DNS:\$ns,Forward:\$a,Reverse:\$name,Lifetime:\$life,Bound:\$bound,Renewed:\$renewed,Queried:(now|floor),Location:\"bench/internal\"}"
 ' | docker exec -e MODE="${1:-verify}" -i zonectl-ddi-service sh -ec '
  jq -s ".[0]*.[1]" /run/approve - >/run/client-report
  if [ "$MODE" = collect ];then exit;fi

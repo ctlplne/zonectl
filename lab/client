@@ -30,7 +30,7 @@ docker exec "$client" sh -ec '
  done
  cat /run/observations
  for action in BOUND RENEW;do
-  grep -Fq "$action $1 192.0.2.10 lab.test 30 " /run/observations || { tail -15 /run/client.log;exit 1; }
+  grep -Fq "$action $1 $4 lab.test 30 " /run/observations || { tail -15 /run/client.log;exit 1; }
  done
  ip -4 addr show dev ddi0 | grep -F "$1/24"
  for port in 5300 53;do
@@ -40,7 +40,7 @@ docker exec "$client" sh -ec '
   fi
  done
  echo "PASS stock client acquisition, renewal, address, options and dig"
-' sh "$address" "$name" "$1"
+' sh "$address" "$name" "$1" "${LAB_RESOLVERS:-192.0.2.10}"
 # During a management outage lab/db-outage checks the live lease on recovery.
 if [ "${2:-}" = serving ];then exit 0;fi
 docker exec zonectl-ddi-service sh -ec '

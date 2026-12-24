@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +22,21 @@ type ClientReport struct {
 // checked against Kea at the time of verification.
 const ReportAge = 2 * time.Minute
 
+// servers reads a list of DNS servers in the order of preference. Kea separates
+// them with commas and DHCP clients report them with spaces. An unreadable list
+// is empty, so it never matches a real one.
+func servers(list string) []netip.Addr {
+	var out []netip.Addr
+	for _, part := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' }) {
+		ip, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil
+		}
+		out = append(out, ip)
+	}
+	return out
+}
+
 // check explains the first way in which a report does not support this plan.
 func (client ClientReport) check(p Plan, resolver string, now time.Time) error {
 	a := p.Claim
@@ -35,7 +51,7 @@ func (client ClientReport) check(p Plan, resolver string, now time.Time) error {
 		{client.Location != p.Scope.Site+"/"+p.Scope.View, "the report comes from another site or view"},
 		{client.Device != a.Device, "the report comes from another device"},
 		{client.Address != a.Address, "the client received " + client.Address + ", not " + a.Address},
-		{err == nil && client.DNS != ns.Addr().String(), "the client received another DNS server"},
+		{err == nil && !slices.Contains(servers(client.DNS), ns.Addr()), "the client did not receive this site's DNS server"},
 		{client.Domain != strings.TrimSuffix(p.Scope.Zone, "."), "the client received another domain name"},
 		{client.Forward != a.Address, "the client's forward lookup returned another address"},
 		{client.Reverse != a.Name, "the client's reverse lookup returned another name"},
@@ -66,7 +82,7 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 		return errors.New("incomplete observation coverage")
 	}
 	server, domain := p.Scope.resolverOptions()
-	if s.Network.Options[server] != client.DNS || strings.TrimSuffix(s.Network.Options[domain], ".") != client.Domain {
+	if !slices.Equal(servers(s.Network.Options[server]), servers(client.DNS)) || strings.TrimSuffix(s.Network.Options[domain], ".") != client.Domain {
 		return errors.New("Kea options differ from client configuration")
 	}
 	live := false

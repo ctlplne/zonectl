@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
@@ -43,4 +44,30 @@ func (c Config) replica(ctx context.Context, answers []ddi.Answer) *ddi.Replicat
 		r.Answers = append(r.Answers, b)
 	}
 	return r
+}
+
+// CaughtUp waits for the secondary to have the serials of the primary. After a
+// write, the transfer takes a moment. It reports false only if both servers
+// answer and still differ. The full comparison judges every other problem.
+func (c Config) CaughtUp(ctx context.Context, wait time.Duration) bool {
+	if c.Secondary == "" {
+		return true
+	}
+	for end := time.Now().Add(wait); ; {
+		behind := false
+		for _, zone := range []string{c.Scope.Zone, c.Scope.Reverse} {
+			a, b := serial(ctx, c.Authority, zone), serial(ctx, c.Secondary, zone)
+			if a == nil || b == nil {
+				return true
+			}
+			behind = behind || *a != *b
+		}
+		if !behind {
+			return true
+		}
+		if ctx.Err() != nil || time.Now().After(end) {
+			return false
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }

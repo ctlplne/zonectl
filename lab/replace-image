@@ -1,0 +1,167 @@
+#!/bin/sh
+# Install, upgrade across a schema change, roll back and remove the container
+# image beside live DNS and DHCP with a real client. PostgreSQL has its own guest
+# and a lasting volume. Run after ./lab/run packaged. Finish with ./lab/run clean.
+# usage: lab/replace-image OLD_IMAGE_ID NEW_IMAGE_ID
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+./lab/run verify
+old=$1
+new=$2
+test "$old" != "$new"
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+api=zonectl-ddi-api
+db=zonectl-ddi-db
+label=org.zonectl.lab=isolated-v1
+pg=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+for c in "$api" "$db";do if docker inspect --type container "$c" >/dev/null 2>&1;then echo "$c exists. Run ./lab/run clean." >&2;exit 1;fi;done
+work=$(mktemp -d build/image-XXXXXX)
+trap 'rm -r "${work:?}"' EXIT
+# The files in each image match the checksums that came with its package.
+for i in "$old" "$new";do
+ test "$(docker image inspect --format '{{.Config.User}} {{index .Config.Labels "org.opencontainers.image.title"}}' "$i")" = '65532:65532 zonectl'
+ c=$(docker create --pull never --network none "$i")
+ mkdir "$work/files"
+ docker cp "$c:/usr" "$work/files/usr"
+ docker rm "$c" >/dev/null
+ (cd "$work/files" && shasum -a 256 -c usr/share/zonectl/SHA256SUMS >/dev/null)
+ rm -r "$work/files"
+done
+echo 'PASS both images match their checksums'
+# The guest's own program stops for good. From here only containers manage.
+docker exec "$server" sh -ec 'for p in /proc/[0-9]*;do if [ "$(cat "$p/comm" 2>/dev/null)" = zonectl ];then kill "${p#/proc/}";fi;done; sleep 1; if zonectl ready >/dev/null 2>&1;then exit 1;fi'
+for v in data socket;do docker volume create --label "$label" "zonectl-ddi-v1-$v" >/dev/null;done
+database(){
+ docker run -d --pull never --name "$db" --label "$label" --network none -v zonectl-ddi-v1-data:/var/lib/postgresql/data -v zonectl-ddi-v1-socket:/var/run/postgresql \
+  -e POSTGRES_HOST_AUTH_METHOD=trust "$pg" -c listen_addresses= >/dev/null
+ for i in $(seq 1 60);do if docker exec "$db" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q';then return;fi;sleep 1;done
+ return 1
+}
+database
+sql(){ docker exec -i "$db" psql -XAtq -v ON_ERROR_STOP=1 -U postgres "$@"; }
+program(){ i=$1; shift; docker run --rm --pull never --read-only --network none --cap-drop ALL "$i" "$@"; }
+uid=$(docker exec "$server" id -u zonectl_runtime)
+start(){ # IMAGE DATABASE
+ docker run -d --pull never --name "$api" --label "$label" --network "container:$server" --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --user "$uid" -v zonectl-ddi-v1-site:/run/zc -v zonectl-ddi-v1-socket:/var/run/postgresql:ro \
+  -e "ZONECTL_DB=host=/var/run/postgresql user=zonectl_runtime dbname=$2 sslmode=disable" "$1" serve /run/zc/config >/dev/null
+ for i in $(seq 1 15);do if docker exec "$server" zonectl ready >/dev/null 2>&1;then return;fi;sleep 1;done
+ docker logs --tail 5 "$api"; return 1
+}
+stop(){ docker rm -f "$api" >/dev/null; }
+z(){ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl "$@"; }
+count(){ sql -d zonectl -c 'SELECT count(*) FROM zonectl.events'; }
+events(){ sql -d zonectl -c "SELECT md5(string_agg(e::text,'|' ORDER BY seq)) FROM (SELECT * FROM zonectl.events ORDER BY seq LIMIT $1) e"; }
+serving(){ docker exec "$server" sh -c 'sha256sum /run/pdns/pdns.conf /run/pdns-recursor/recursor.conf; for f in kea authority recursor;do p=$(cat /run/$f.pid); echo "$f $p $(cat /proc/$p/comm) $(cut -d" " -f22 /proc/$p/stat)";done'; }
+sql -c 'CREATE DATABASE zonectl'
+program "$old" schema | sql -d zonectl
+start "$old" zonectl
+z refresh - <lab/plan.csv >/dev/null
+./lab/execute normal
+./lab/client printer
+./lab/attest
+serving >"$work/serving"
+docker exec -d "$server" sh -c '
+ : >/run/asked
+ while [ ! -e /run/stop-asking ];do
+  for port in 5300 53;do
+   echo "$(date +%s) $port $(dig +short +tries=1 +time=1 @192.0.2.10 -p $port printer-07.lab.test A) $(dig +short +tries=1 +time=1 @192.0.2.10 -p $port -x 192.0.2.50)" >>/run/asked
+  done; sleep 0.5
+ done'
+echo 'PASS the older image installed on an empty database and completed a device change'
+n=$(count); first=$(events "$n")
+tables(){ sql -d zonectl -c "SELECT string_agg(table_name,' ' ORDER BY table_name) FROM information_schema.tables WHERE table_schema='zonectl'"; }
+early=$(tables)
+stop
+docker exec "$db" pg_dump -U postgres -Fc zonectl >"$work/before.dump"
+program "$new" update-sql | sql -d zonectl >/dev/null
+late=$(tables)
+test "$early" != "$late"
+echo "schema before: $early"
+echo "schema after:  $late"
+start "$new" zonectl
+test "$(events "$n")" = "$first"
+z device printer-07-001 | docker exec -i "$server" jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
+echo 'PASS upgraded across a schema change. Every earlier event is unchanged'
+# Work goes on between the upgrade and the rollback: another owner edits DNS and
+# the newer version completes part of a change.
+docker exec "$db" pg_dump -U postgres -Fc zonectl >"$work/middle.dump"
+docker exec -i "$server" sh -es <<'INNER'
+sh /lab/foreign add lab.test meanwhile A 20 192.0.2.77
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/next >/run/second
+jq '{ID:.Plan.ID,Revision}' /run/second >/run/second-approve
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/second-approve >/dev/null
+touch /run/fail-ptr
+if zonectl apply /run/second-approve >/dev/null 2>&1;then exit 1;fi
+rm /run/fail-ptr
+zonectl changes | jq -e 'any(.[]; .Plan.ID=="printer-08-001" and .State=="publishing-PTR")' >/dev/null
+INNER
+m=$(count); second=$(events "$m")
+# Roll back the program only. The newer tables stay.
+stop
+start "$old" zonectl
+test "$(count)" = "$m"; test "$(events "$m")" = "$second"
+z device printer-07-001 | docker exec -i "$server" jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
+if docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl apply /run/second-approve >"$work/older" 2>&1;then resumed=yes;else resumed=no;fi
+docker exec "$server" sh -c 'test "$(dig +short @192.0.2.10 -p 5300 meanwhile.lab.test A)" = 192.0.2.77'
+echo "PASS rolled back to the older image on the upgraded database with the same history. It continued the newer version's change: $resumed"
+stop
+start "$new" zonectl
+if [ "$resumed" = no ];then docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl apply /run/second-approve >/dev/null;fi
+z changes | docker exec -i "$server" jq -e 'any(.[]; .Plan.ID=="printer-08-001" and .State=="awaiting-observation")' >/dev/null
+test "$(docker exec "$server" sh -c 'grep -c "^accepted PTR" /run/read-trace')" = 2
+echo 'PASS upgraded again and the interrupted change is complete, with one write for each record'
+# Now the worse case: the database itself goes back to an earlier backup.
+stop
+docker rm -f "$db" >/dev/null
+database
+test "$(count)" -gt "$m"
+echo 'PASS the database kept its data when its container was replaced'
+sql -c 'CREATE DATABASE returned'
+docker exec -i "$db" pg_restore -U postgres --exit-on-error -d returned <"$work/middle.dump"
+start "$new" returned
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+wrote=$(wc -l </run/read-trace)
+jq '.ID="printer-09-001"|.Request.Name="printer-09.lab.test"|.Request.Device="02:00:00:00:00:09"' /lab/request.json >/run/ninth
+zonectl refresh /lab/plan.csv >/dev/null
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/ninth | jq '{ID:.Plan.ID,Revision}' >/run/approve9
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve9 >/dev/null
+if zonectl apply /run/approve9 >/run/x 2>&1;then echo 'wrote from an old database';exit 1;fi
+grep -q 'restored from a backup' /run/x
+if tail -n +"$((wrote+1))" /run/read-trace | grep -E '^(accepted|config-set|config-write)';then exit 1;fi
+zonectl restore >/run/restore
+jq -e '.Older and any(.Unknown[]; .Device=="02:00:00:00:00:08")' /run/restore >/dev/null
+jq '{Revision,Reason:"Compared with the live services"}' /run/restore >/run/accept
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl restore /run/accept >/dev/null
+zonectl apply /run/approve9 | jq -e '.State=="awaiting-observation"' >/dev/null
+test "$(dig +short @192.0.2.10 -p 5300 printer-08.lab.test A)" = 192.0.2.51
+test "$(dig +short @192.0.2.10 -p 5300 meanwhile.lab.test A)" = 192.0.2.77
+INNER
+echo 'PASS a restored older database could not write until an approver had compared it. Later edits and devices were kept'
+serving | diff "$work/serving" -
+stop
+docker rm -f "$db" >/dev/null
+docker exec "$server" date +%s >"$work/removed"
+docker exec "$device" sh -ec '
+ for i in $(seq 1 40);do at=$(grep "^RENEW 192.0.2.50 " /run/observations | tail -1 | cut -d" " -f6);if [ "$at" -gt "$1" ];then exit 0;fi;sleep 1;done
+ cat /run/observations;exit 1' sh "$(cat "$work/removed")"
+sleep 5
+docker exec "$server" sh -ec '
+ touch /run/stop-asking;sleep 2
+ total=$(wc -l </run/asked);bad=$(grep -cvE "^[0-9]+ (5300|53) 192.0.2.50 printer-07.lab.test.$" /run/asked || true)
+ test "$total" -gt 40;test "$bad" = 0 || { grep -vE " 192.0.2.50 printer-07.lab.test.$" /run/asked | head;exit 1; }
+ echo "PASS $total rounds of forward and reverse lookups had no failure through all of it"'
+serving | diff "$work/serving" -
+echo 'PASS with management and its database removed, the same DNS and DHCP processes kept serving and the client renewed'
+# The volume still holds the full history for whoever needs it later.
+database
+test "$(sql -d returned -c 'SELECT count(*) FROM zonectl.events')" -gt 0
+test "$(count)" -gt "$m"
+docker rm -f "$db" >/dev/null
+./lab/run verify
+echo 'PASS the history can still be read from the volume after the removal'

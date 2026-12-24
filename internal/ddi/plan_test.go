@@ -254,6 +254,23 @@ func TestOnlyPrerequisitesInvalidateAnApproval(t *testing.T) {
 			t.Fatal("ignored a conflict:", name)
 		}
 	}
+	// PowerDNS raises the serial with each write, including our own.
+	soa := func(s Snapshot, serial, refresh string) Snapshot {
+		s.Records[0].Values = []string{"ns.lab.test. host.lab.test. " + serial + " " + refresh + " 600 86400 30"}
+		return s
+	}
+	for rules, survives := range []bool{false, false, true} {
+		p, err := buildPlan(soa(build(), "7", "3600"), r, nil, req, "dev", "request-1", now, "", rules)
+		if err != nil || p.Revalidate(soa(build(), "7", "3600"), r, nil, now) != nil {
+			t.Fatal(rules, err)
+		}
+		if (p.Revalidate(soa(build(), "8", "3600"), r, nil, now) == nil) != survives {
+			t.Fatal("wrong treatment of a new serial in format", rules)
+		}
+		if p.Revalidate(soa(build(), "7", "60"), r, nil, now) == nil {
+			t.Fatal("ignored another SOA field in format", rules)
+		}
+	}
 	for _, name := range []string{"x.branch.lab.test", "x.apps.lab.test", "branch.lab.test"} {
 		q := req
 		q.Name = name

@@ -45,10 +45,10 @@ func securedQuery(ctx context.Context, endpoint, name string, typ uint16, recurs
 	msg.RecursionDesired = recursive
 	msg.SetEdns0(1232, true)
 	client := dns.Client{Timeout: 2 * time.Second}
-	resp, _, err := client.ExchangeContext(ctx, msg, endpoint)
+	resp, err := exchange(ctx, client, msg, endpoint)
 	if err == nil && resp.Truncated {
 		client.Net = "tcp"
-		resp, _, err = client.ExchangeContext(ctx, msg, endpoint)
+		resp, err = exchange(ctx, client, msg, endpoint)
 	}
 	if err != nil || resp.Truncated || !resp.Response || len(resp.Question) != 1 || resp.Question[0] != msg.Question[0] {
 		return nil, errors.New("invalid DNSSEC response")
