@@ -10,7 +10,7 @@ os.chdir(Path(__file__).resolve().parents[1])
 os.umask(0o077)
 
 def drive(commands, expected):
-    result = subprocess.run(['./lab/desk'], input=commands, text=True, stdout=subprocess.PIPE)
+    result = subprocess.run(['./lab/desk', '--strict'], input=commands, text=True, stdout=subprocess.PIPE)
     if result.returncode:
         print(result.stdout[-800:])
         raise SystemExit(result.returncode)

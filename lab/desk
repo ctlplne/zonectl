@@ -150,8 +150,7 @@ def session(site, browser, folder):
                 except (subprocess.CalledProcessError, ValueError) as exc:
                     errors += 1
                     print(str(exc) if isinstance(exc, ValueError) else 'Lab action failed. Check site, client and change state.', file=sys.stderr)
-                    if not sys.stdin.isatty():
-                        print('Scripted input stops at the first refused command. Start ./lab/desk again to continue on this site.', file=sys.stderr)
+                    if '--strict' in sys.argv[1:]:
                         return 1
                 finally:
                     with (folder/'actions.jsonl').open('a') as log:

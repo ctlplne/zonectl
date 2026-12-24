@@ -358,7 +358,8 @@ function textField(label:string){
 }
 async function drawWindows(role:string){
  const w=await api('windows') as WindowReport
- el('freeze-now').textContent=w.Active?'New changes are frozen until '+w.Active.Until+'. '+w.Active.Reason:'No freeze is in force.'
+ const next=w.Freezes.find(f=>!f.LiftedBy&&Date.parse(f.From)>Date.parse(w.Now))
+ el('freeze-now').textContent=w.Active?'New changes are frozen until '+w.Active.Until+'. '+w.Active.Reason:next?'No freeze is in force now. The next one starts at '+next.From+'. '+next.Reason:'No freeze is in force.'
  el('freeze-panel').hidden=!['operator','approver'].includes(role)
  const freezes=w.Freezes.filter(f=>f.LiftedBy||Date.parse(f.Until)>Date.parse(w.Now)).slice(-20)
  el('freeze-list').replaceChildren()
