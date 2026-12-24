@@ -94,7 +94,7 @@ func (s *Server) lastSaved(t *store.Tx) (*savedEntry, error) {
 	}
 	if len(e.snap.Sources) > 0 {
 		// Judge findings at the time of the observation. Age is shown separately.
-		at := e.snap.Sources[0].Observed
+		at := e.snap.Read()
 		e.findings, e.complete = len(e.snap.Findings(at)), e.snap.Complete(at)
 		e.pool, e.leased = e.snap.Network.PoolUse(at)
 	}

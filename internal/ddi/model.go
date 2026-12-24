@@ -204,6 +204,36 @@ func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {
 func (s Source) Fresh(now time.Time) bool {
 	return s.Problem == "" && !now.Before(s.Observed) && now.Before(s.Expires)
 }
+
+// Read returns when the last source of this snapshot answered. Sources answer
+// one after another, so a saved snapshot must be judged at this time. At any
+// earlier time some of its sources would seem to come from the future. If the
+// read took so long that an early source expired, it still counts as expired.
+func (s Snapshot) Read() time.Time {
+	var last time.Time
+	see := func(src Source) {
+		if src.Observed.After(last) {
+			last = src.Observed
+		}
+	}
+	for _, src := range s.Sources {
+		see(src)
+	}
+	for _, a := range s.Answers {
+		see(a.Source)
+	}
+	if s.IPAM != nil {
+		see(s.IPAM.Source)
+	}
+	if s.Peer != nil {
+		see(s.Peer.Source)
+	}
+	if s.Replication != nil {
+		see(s.Replication.Source)
+	}
+	return last
+}
+
 func (s Snapshot) Findings(now time.Time) []Finding {
 	out := []Finding{}
 	add := func(a Assignment, src, msg, action string) {

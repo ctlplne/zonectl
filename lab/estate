@@ -159,7 +159,7 @@ zonectl overview >/run/overview
 zonectl find 02:00:00:00:00:09 >/run/find
 cross=$(( $(date +%s%3N)-begin ))
 test "$cross" -lt 3000
-jq -e 'length==2 and all(.[]; .Problem=="") and
+jq -e 'length==2 and all(.[]; .Problem=="" and (.Next|test("incomplete")|not)) and
  (.[0].Attention|length==1 and .[0].State=="awaiting-observation" and .[0].Role=="observer") and
  .[1].Changes=={"verified":1} and .[1].Attention==[] and .[1].Devices==1' /run/overview >/dev/null
 jq -e 'length==2 and .[0].Matches==0 and .[1].Matches>=1 and any(.[1].Entries[]; .Address=="198.18.32.255" and .ChangeID=="printer-09-001")' /run/find >/dev/null
