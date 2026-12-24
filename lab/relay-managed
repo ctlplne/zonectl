@@ -115,7 +115,14 @@ station 02:00:00:00:00:08 printer-08.lab.test
 attest
 echo 'PASS after the hold, a different device behind the relay received .50 and was verified'
 if [ "${1:-}" = shared ]; then
- docker exec "$server" sh -c 'jq -S ".Dhcp4[\"shared-networks\"][0].subnet4[0]" /run/kea/kea.conf | jq -S "{id,subnet,pools,reservations,\"user-context\"}" >/run/now; jq -S "{id,subnet,pools,reservations,\"user-context\"}" /run/neighbour >/run/was; jq -e --slurpfile w /run/was "(.id==\$w[0].id) and (.[\"user-context\"]==\$w[0][\"user-context\"]) and (.reservations[0][\"ip-address\"]==\"198.18.64.5\") and (.reservations|length)==1" /run/now >/dev/null'
+ docker exec -i "$server" sh -es <<'INNER'
+# Kea sorts subnets by ID and writes its defaults out when it saves.
+core='{id,subnet,owner:.["user-context"].owner,pools:[.pools[].pool|gsub(" ";"")],reservations:[.reservations[]|{hostname,"hw-address","ip-address"}]}'
+jq -S "$core" /run/neighbour >/run/was
+jq -S ".Dhcp4[\"shared-networks\"][0].subnet4[]|select(.id==9)|$core" /run/kea/kea.conf >/run/now
+cmp /run/was /run/now
+test "$(jq '.reservations|length' /run/now)" = 1
+INNER
  echo 'PASS the other team subnet in the shared network kept its settings'
 fi
 ./lab/run verify
