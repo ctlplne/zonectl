@@ -3,10 +3,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 pg=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
-new=$(cat build/zonectl.iid)
+new=$(cat "${ZONECTL_IMAGE:-build/zonectl.iid}")
 initial=$new
 if [ "${1:-}" = upgrade ];then
- initial=$(cat build/package-baseline/zonectl.iid)
+ initial=$(cat "${ZONECTL_BASELINE_IMAGE:-build/package-baseline/zonectl.iid}")
  test "$initial" != "$new"
 fi
 for image in "$initial" "$new";do

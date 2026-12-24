@@ -1,0 +1,57 @@
+#!/bin/sh
+# Collect one release for a site without internet access. Run after make image
+# deb chart in a clean checkout. Set ZONECTL_RELEASE_KEY to an Ed25519 private
+# key in PEM form to sign it. Nothing is uploaded.
+set -eu
+umask 022
+cd "$(dirname "$0")/.."
+if [ -n "$(git status --porcelain)" ]; then echo 'Use a clean checkout.' >&2; exit 1; fi
+(cd build/package && shasum -a 256 -c SHA256SUMS >/dev/null)
+(cd build/chart && shasum -a 256 -c SHA256SUMS >/dev/null)
+field(){ python3 -c 'import json,sys; print(json.load(open("build/package/build.json"))[sys.argv[1]])' "$1"; }
+test "$(field source)" = "$(git rev-parse HEAD)"
+version=$(field version); arch=$(field arch); epoch=$(field epoch)
+image=$(cat build/zonectl.iid)
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$(git rev-parse HEAD)"
+name=zonectl-offline-$(echo "$version" | tr '~+' '--')-$arch
+out=build/offline
+rm -rf "${out:?}/$name"
+mkdir -p "$out/$name"
+dir=$out/$name
+cp build/package/zonectl.deb build/package/zonectl-linux.tar.gz build/package/build.json build/package/sbom.cdx.json "$dir/"
+cp "build/chart/$(awk '{print $2}' build/chart/SHA256SUMS)" "$dir/"
+cp packaging/verify packaging/OFFLINE.md "$dir/"
+tag=zonectl:$(echo "$version" | tr '~+' '--')
+docker tag "$image" "$tag"
+docker save -o "$dir/zonectl-image.tar" "$tag"
+docker rmi "$tag" >/dev/null 2>&1 || true
+if ! docker image inspect "$image" >/dev/null 2>&1; then docker load -q -i "$dir/zonectl-image.tar" >/dev/null; fi
+python3 - "$dir" "$tag" "$image" <<'PY'
+import hashlib,json,pathlib,subprocess,sys,datetime
+folder,tag,image=pathlib.Path(sys.argv[1]),sys.argv[2],sys.argv[3]
+build=json.loads((folder/'build.json').read_text())
+digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+files=sorted(p for p in folder.iterdir() if p.name not in ('provenance.json','SHA256SUMS'))
+version=lambda *a: subprocess.check_output(a,text=True).strip()
+statement={'_type':'https://in-toto.io/Statement/v1','predicateType':'https://slsa.dev/provenance/v1',
+ 'subject':[{'name':p.name,'digest':{'sha256':digest(p)}} for p in files],
+ 'predicate':{'buildDefinition':{'buildType':'https://zonectl.invalid/local-make/v1',
+   'externalParameters':{'targets':['image','deb','chart'],'arch':build['arch']},
+   'resolvedDependencies':[{'uri':'git+file:zonectl','digest':{'gitCommit':build['source']}}]},
+  'runDetails':{'builder':{'id':'local, not an independent build service'},
+   'metadata':{'finishedOn':datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')},
+   'byproducts':[{'name':'tools','annotations':{'go':build['go'],'docker':version('docker','version','--format','{{.Server.Version}}'),'helm':version('helm','version','--short')}},
+    {'name':'image','annotations':{'reference':tag,'id':image}}]}}}
+(folder/'provenance.json').write_text(json.dumps(statement,indent=2)+'\n')
+names=sorted(p.name for p in folder.iterdir())
+(folder/'SHA256SUMS').write_text(''.join(digest(folder/n)+'  '+n+'\n' for n in names))
+PY
+if [ -n "${ZONECTL_RELEASE_KEY:-}" ]; then
+ openssl pkeyutl -sign -inkey "$ZONECTL_RELEASE_KEY" -rawin -in "$dir/SHA256SUMS" -out "$dir/SHA256SUMS.sig"
+else
+ echo 'Not signed. Set ZONECTL_RELEASE_KEY to sign.' >&2
+fi
+find "$dir" -exec touch -t "$(python3 -c 'import sys,time; print(time.strftime("%Y%m%d%H%M.%S",time.localtime(int(sys.argv[1]))))' "$epoch")" {} +
+COPYFILE_DISABLE=1 tar -C "$out" --uid 0 --gid 0 -cf "$out/$name.tar" "$name"
+rm -rf "${dir:?}"
+(cd "$out" && shasum -a 256 "$name.tar")

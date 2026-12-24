@@ -1,0 +1,50 @@
+#!/bin/sh
+# Install, upgrade, roll back and remove from two signed bundles, in guests
+# without any network.
+# usage: lab/offline OLD.tar NEW.tar PUBLIC_KEY
+set -eu
+cd "$(dirname "$0")/.."
+old=$1; new=$2; key=$3
+work=$(mktemp -d build/offline-lab-XXXXXX)
+guest=
+trap 'if [ -n "$guest" ]; then docker rm -f "$guest" >/dev/null 2>&1; fi; rm -r "${work:?}"' EXIT
+guest=$(docker run --pull never -d --network none --name zonectl-offline-$$ zonectl-lab:bookworm sleep 600)
+test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$guest")" = none
+docker cp "$old" "$guest:/tmp/old.tar"; docker cp "$new" "$guest:/tmp/new.tar"; docker cp "$key" "$guest:/tmp/release.pub"
+docker exec -i "$guest" sh -es <<'INNER'
+mkdir /tmp/a /tmp/b
+tar -C /tmp/a -xf /tmp/old.tar; tar -C /tmp/b -xf /tmp/new.tar
+# By hand first, as the instructions say. The script comes with the bundle.
+for d in /tmp/a/* /tmp/b/*; do
+ cd "$d"
+ openssl pkeyutl -verify -pubin -inkey /tmp/release.pub -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig | grep -q 'Signature Verified Successfully'
+ sha256sum --quiet --strict -c SHA256SUMS
+done
+sh /tmp/a/*/verify /tmp/release.pub >/dev/null
+sh /tmp/b/*/verify /tmp/release.pub
+cd /tmp/b/*
+refused(){ if sh ./verify "$1" >/tmp/x 2>&1; then echo "accepted $2"; exit 1; fi; }
+openssl genpkey -algorithm ed25519 2>/dev/null | openssl pkey -pubout -out /tmp/other.pub
+refused /tmp/other.pub 'another key'
+cp /tmp/release.pub key.pub; refused ./key.pub 'the key from the bundle'; rm key.pub
+echo x >extra; refused /tmp/release.pub 'an extra file'; rm extra
+cp zonectl.deb /tmp/keep; printf x >>zonectl.deb; refused /tmp/release.pub 'a changed package'; cp /tmp/keep zonectl.deb
+cp SHA256SUMS /tmp/keep; echo "$(sha256sum /etc/hostname | cut -d' ' -f1)  hosts" >>SHA256SUMS; refused /tmp/release.pub 'a changed list'; cp /tmp/keep SHA256SUMS
+mv SHA256SUMS.sig /tmp/sig; refused /tmp/release.pub 'a missing signature'; mv /tmp/sig SHA256SUMS.sig
+sh ./verify /tmp/release.pub >/dev/null
+jq -e '.predicateType=="https://slsa.dev/provenance/v1" and (.subject|length)>=8' provenance.json >/dev/null
+echo 'PASS both bundles verified without a network. Another key, the bundled key, an extra file, a changed package, a changed list and a missing signature were refused'
+INNER
+docker rm -f "$guest" >/dev/null; guest=
+mkdir "$work/old" "$work/new"
+tar -C "$work/old" --strip-components 1 -xf "$old"; tar -C "$work/new" --strip-components 1 -xf "$new"
+for d in old new; do (cd "$work/$d" && shasum -a 256 build.json sbom.cdx.json zonectl-linux.tar.gz zonectl.deb >package.sums && mkdir package && mv build.json sbom.cdx.json zonectl-linux.tar.gz zonectl.deb package/ && mv package.sums package/SHA256SUMS); done
+ZONECTL_PACKAGE="$work/new/package" ZONECTL_BASELINE="$work/old/package" ./lab/package upgrade
+load(){ # The image ID comes from the bundle, never from this machine's builds.
+ docker load -q -i "$1/zonectl-image.tar" >/dev/null
+ ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["predicate"]["runDetails"]["byproducts"][1]["annotations"]["reference"])' "$1/provenance.json")
+ docker image inspect --format '{{.Id}}' "$ref" >"$1/iid"
+}
+load "$work/old"; load "$work/new"
+ZONECTL_IMAGE="$work/new/iid" ZONECTL_BASELINE_IMAGE="$work/old/iid" ./lab/container upgrade
+echo 'PASS the package and the image from the bundles were installed, upgraded, rolled back and removed without a network'

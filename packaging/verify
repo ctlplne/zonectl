@@ -1,0 +1,19 @@
+#!/bin/sh
+# Check a zonectl offline bundle. Needs sha256sum and openssl, and no network.
+# The public key must reach you on another path than this bundle. Check the
+# signature by hand first, as OFFLINE.md says. A changed bundle could hold a
+# changed copy of this script.
+# usage: ./verify /path/to/zonectl-release.pub
+set -eu
+key=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+cd "$(dirname "$0")"
+here=$(pwd -P)
+case "$key" in "$here"/*) echo 'This key came with the bundle, so it proves nothing. Get the key separately.' >&2; exit 1 ;; esac
+if [ ! -f SHA256SUMS.sig ]; then echo 'This bundle is not signed.' >&2; exit 1; fi
+openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig >/dev/null || { echo 'The signature does not match this key.' >&2; exit 1; }
+sha256sum --quiet --strict -c SHA256SUMS
+for f in * .[!.]*; do
+ case "$f" in SHA256SUMS|SHA256SUMS.sig|'.[!.]*') continue ;; esac
+ if ! grep -Fq "  $f" SHA256SUMS; then echo "Unexpected file $f" >&2; exit 1; fi
+done
+echo 'The signature and every file match.'

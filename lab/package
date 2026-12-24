@@ -2,19 +2,21 @@
 # Evaluate the local package on a fresh disconnected Debian guest. No bind mounts.
 set -eu
 cd "$(dirname "$0")/.."
-(cd build/package && shasum -a 256 -c SHA256SUMS)
-grep -q '  zonectl.deb$' build/package/SHA256SUMS
+package=${ZONECTL_PACKAGE:-build/package}
+baseline=${ZONECTL_BASELINE:-build/package-baseline}
+(cd "$package" && shasum -a 256 -c SHA256SUMS)
+grep -q '  zonectl.deb$' "$package/SHA256SUMS"
 mode=install
 if [ "${1:-}" = upgrade ];then
  mode=upgrade
- (cd build/package-baseline && grep '  zonectl.deb$' SHA256SUMS | shasum -a 256 -c -)
+ (cd "$baseline" && grep '  zonectl.deb$' SHA256SUMS | shasum -a 256 -c -)
 fi
 guest=$(docker run --pull never -d --rm --network none --name zonectl-install-$$ zonectl-lab:bookworm sleep 300)
 trap 'docker stop -t 1 "$guest" >/dev/null' EXIT
 test "$(docker inspect -f '{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}}' "$guest")" = 'none 0'
-docker cp build/package "$guest:/transfer"
+docker cp "$package" "$guest:/transfer"
 docker cp lab/plan.csv "$guest:/tmp/plan.csv"
-if test "$mode" = upgrade;then docker cp build/package-baseline/zonectl.deb "$guest:/tmp/previous.deb";fi
+if test "$mode" = upgrade;then docker cp "$baseline/zonectl.deb" "$guest:/tmp/previous.deb";fi
 docker exec -e MODE="$mode" -i "$guest" sh -es <<'INNER'
 set -eu
 test -z "$(ip -4 route show default; ip -6 route show default)"

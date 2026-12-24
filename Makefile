@@ -39,6 +39,10 @@ deb: bundle
 image: bundle
 	./packaging/image
 
+.PHONY: offline
+offline: image deb chart
+	./packaging/offline
+
 .PHONY: chart
 chart:
 	python3 -B packaging/helm/package.py
