@@ -181,6 +181,17 @@ func group(zone string, rrs []dns.RR) ([]ddi.Record, uint32, error) {
 // record set was not what the approved plan expects. It changed nothing.
 var ErrPrerequisite = errors.New("provider state differs from the approved prerequisites")
 
+// Refusal means that the provider understood a write and rejected it, so nothing
+// of it was stored. Repeating the same write cannot help.
+type Refusal struct {
+	Keys   []string // the record sets at fault, if known
+	Reason string
+}
+
+func (r Refusal) Error() string {
+	return "update refused. " + r.Reason
+}
+
 // writer returns a copy that can send updates. The grant is checked again here.
 func (b BIND) writer(g Grant) (*BIND, error) {
 	if !literalEndpoint(g.API) || !strings.HasPrefix(g.UpdateKeyFile, "/") || g.UpdateKeyFile == b.KeyFile {
@@ -236,7 +247,7 @@ func (b BIND) send(ctx context.Context, m *dns.Msg) error {
 	case dns.RcodeYXDomain, dns.RcodeYXRrset, dns.RcodeNXRrset, dns.RcodeNameError:
 		return ErrPrerequisite
 	}
-	return fmt.Errorf("BIND 9 update refused (%s)", dns.RcodeToString[r.Rcode])
+	return Refusal{Reason: "BIND 9 answered " + dns.RcodeToString[r.Rcode]}
 }
 
 func record(name string, ttl uint32, typ, value string) (dns.RR, error) {

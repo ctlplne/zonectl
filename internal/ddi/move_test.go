@@ -25,12 +25,15 @@ func TestCompareZonesNeverOverwrites(t *testing.T) {
 		t.Fatal(rows)
 	}
 	for _, x := range rows {
+		if x.Values == nil {
+			t.Error("null values for", x.Name)
+		}
 		if want[x.Name+" "+x.Type] != x.State || x.State != "same" && x.State != "missing" && x.Note == "" {
 			t.Errorf("%s %s is %s: %s", x.Name, x.Type, x.State, x.Note)
 		}
 	}
 	steps := MoveSteps(rows)
-	if len(steps) != 3 || steps[1].Values[0] != `"a  b"` {
+	if len(steps) != 3 || steps[0].Type != "A" || steps[1].Values[0] != `"a  b"` {
 		t.Fatal(steps)
 	}
 	scope := Scope{Site: "bench"}

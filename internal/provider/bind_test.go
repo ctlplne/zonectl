@@ -379,7 +379,7 @@ func TestBINDUpdateMessages(t *testing.T) {
 		}
 	}
 	rcode.Store(dns.RcodeRefused)
-	if err := b.withdraw(ctx, r); err == nil || err.Error() != "BIND 9 update refused (REFUSED)" {
+	if err := b.withdraw(ctx, r); err == nil || err.Error() != "update refused. BIND 9 answered REFUSED" {
 		t.Fatal(err)
 	}
 	rcode.Store(0)

@@ -67,7 +67,7 @@ source_state >/run/source-before
 configure '.Move={BIND:{Transfer:"192.0.2.10:5301",KeyFile:"/run/zc/move-read.key"},Authority:"192.0.2.10:5301",Update:"192.0.2.10:5301",UpdateKeyFile:"/run/zc/move-write.key",Lock:"/run/zc/move.lock"}'
 restart
 zonectl move >/run/list
-jq -e '.Counts=={"missing":131,"same":1,"different":1,"review":1,"target":4} and (.Ready|not) and any(.Rows[];.Name=="parked.lab.test." and .State=="review") and any(.Rows[];.Name=="old.lab.test." and .State=="different")' /run/list >/dev/null || { jq '.Counts,[.Rows[]|select(.State!="missing")]' /run/list; exit 1; }
+jq -e '.Counts=={"missing":130,"same":1,"different":1,"review":1,"target":4} and (.Ready|not) and any(.Rows[];.Name=="parked.lab.test." and .State=="review") and any(.Rows[];.Name=="old.lab.test." and .State=="different")' /run/list >/dev/null || { jq '.Counts,[.Rows[]|select(.State!="missing")]' /run/list; exit 1; }
 rev=$(jq -r .Revision /run/list)
 act copy "$rev"; refused 'not the current move' zonectl move /run/act
 act propose "$rev"; refused 'role cannot' as developer move /run/act; zonectl move /run/act >/dev/null
@@ -78,18 +78,31 @@ printf 'server 192.0.2.10 5301\nzone lab.test\nupdate add host-77.lab.test 60 A 
 act copy "$rev"; refused 'has another host-77.lab.test. A' zonectl move /run/act
 test "$(dig +short @192.0.2.10 -p 5301 host-76.lab.test A | wc -l)" = 0
 printf 'server 192.0.2.10 5301\nzone lab.test\nupdate delete host-77.lab.test A\nsend\n' | nsupdate -k /run/zc/move-write.key
-zonectl move /run/act >/run/copied
+# BIND refuses mail servers without an address. The rest must still arrive.
+refused 'does not accept lab.test. MX. BIND 9 answered REFUSED' zonectl move /run/act
+test "$(dig +short @192.0.2.10 -p 5301 host-120.lab.test A | wc -l)" = 1
+jq -r .Revision /run/list >/run/stuck
+p add-record lab.test mail A 60 192.0.2.205
+p add-record lab.test mail2 A 60 192.0.2.206
+source_state >/run/source-before
+refused 'gained mail.lab.test. A after the approval' zonectl move /run/act
+zonectl move >/run/list
+jq -e '.Counts.missing==3' /run/list >/dev/null || { jq .Counts /run/list; exit 1; }
+rev=$(jq -r .Revision /run/list)
+act propose "$rev"; zonectl move /run/act >/dev/null
+act approve "$rev"; as reviewer move /run/act >/dev/null
+act copy "$rev"; zonectl move /run/act >/run/copied
 jq -e '.Left==0 and .Move.State=="staged" and (.Answers|length)==0 and (.Ready|not) and .Counts.different==1 and .Counts.review==1' /run/copied >/dev/null || { jq 'del(.Rows)' /run/copied; exit 1; }
 test "$(dig +short @192.0.2.10 -p 5301 old.lab.test A)" = 192.0.2.201
 test "$(dig +short @192.0.2.10 -p 5301 lab.test MX | sort | xargs)" = '10 mail.lab.test. 20 mail2.lab.test.'
 test "$(dig +short @192.0.2.10 -p 5301 any.apps.lab.test A)" = 192.0.2.202
 source_state | cmp - /run/source-before
-echo 'PASS a rival record stopped the copy before any write. 131 record sets were copied, the disagreeing one was left alone, and PowerDNS is unchanged'
+echo 'PASS a rival record stopped the copy before any write. Records that BIND does not accept were named and everything else was copied, the disagreeing one was left alone, and PowerDNS is unchanged'
 # A person settles the two open points at the providers.
 printf 'server 192.0.2.10 5301\nzone lab.test\nupdate delete old.lab.test A\nupdate add old.lab.test 60 A 192.0.2.200\nsend\n' | nsupdate -k /run/zc/move-write.key
 p delete-rrset lab.test parked A
 zonectl move >/run/ready
-jq -e '.Ready and .Counts=={"same":133,"target":4}' /run/ready >/dev/null || { jq 'del(.Rows)' /run/ready; exit 1; }
+jq -e '.Ready and .Counts=={"same":134,"target":4}' /run/ready >/dev/null || { jq 'del(.Rows)' /run/ready; exit 1; }
 echo 'PASS both providers hold the same records and BIND answers every one of them'
 INNER
 docker exec "$server" cat /run/list | ruby api/response.rb move

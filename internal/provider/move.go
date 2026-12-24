@@ -173,7 +173,29 @@ func (c Config) CreateSets(ctx context.Context, list []ddi.MoveSet) error {
 			}
 			m.Insert(set)
 		}
-		return c.BIND.send(ctx, m)
+		err := c.BIND.send(ctx, m)
+		var no Refusal
+		if !errors.As(err, &no) {
+			return err
+		}
+		if len(list) == 1 {
+			return Refusal{[]string{list[0].Key()}, no.Reason}
+		}
+		// BIND stored nothing of the batch. Send its sets one by one to find the
+		// ones it does not accept.
+		for _, s := range list {
+			var one Refusal
+			switch err := c.CreateSets(ctx, []ddi.MoveSet{s}); {
+			case errors.As(err, &one):
+				no.Keys = append(no.Keys, one.Keys...)
+			case err != nil:
+				return err
+			}
+		}
+		if len(no.Keys) == 0 {
+			return nil
+		}
+		return no
 	}
 	// PowerDNS has no condition for this. Read again right before the write, and
 	// rely on the exclusive grant for the moment in between.
@@ -311,6 +333,15 @@ func (c Config) answers(ctx context.Context, s ddi.MoveSet) (bool, error) {
 	r, err := askDirect(ctx, c.Authority, s.Name, dns.StringToType[s.Type])
 	if err != nil {
 		return false, err
+	}
+	// Below a delegation the server refers to others instead of answering. Only
+	// address records matter there, and they come as additional data.
+	for _, x := range r.Ns {
+		if h := x.Header(); h.Rrtype == dns.TypeNS && len(r.Answer) == 0 && !strings.EqualFold(h.Name, s.Name) && !strings.EqualFold(h.Name, s.Zone) && dns.IsSubDomain(h.Name, s.Name) {
+			glue := map[string][]string{}
+			addresses(r.Extra, glue, func(host string) bool { return host == s.Name })
+			return len(glue[s.Name]) == 0 || s.Type != "A" && s.Type != "AAAA" || !slices.ContainsFunc(s.Values, func(v string) bool { return !slices.Contains(glue[s.Name], v) }), nil
+		}
 	}
 	got := ddi.Record{Name: s.Name, Type: s.Type}
 	// A delegation is a referral, so its records come beside the answer.

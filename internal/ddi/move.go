@@ -57,7 +57,7 @@ var caseless = []string{"NS", "CNAME", "PTR", "MX", "SRV", "DNAME"}
 
 // MoveValues makes the values of two providers comparable.
 func MoveValues(typ string, values []string) []string {
-	out := slices.Clone(values)
+	out := append([]string{}, values...) // Never null in the API.
 	for i, v := range out {
 		v = strings.Join(strings.Fields(v), " ")
 		if typ == "TXT" || typ == "SPF" || typ == "CAA" {
@@ -160,6 +160,15 @@ func MoveSteps(rows []MoveRow) []MoveSet {
 			out = append(out, MoveSet{r.Zone, r.Name, r.Type, r.TTL, r.Values})
 		}
 	}
+	// Addresses go first. Some servers refuse a record that points to a name
+	// without one.
+	late := func(typ string) int {
+		if typ == "A" || typ == "AAAA" {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(out, func(a, b MoveSet) int { return cmp.Compare(late(a.Type), late(b.Type)) })
 	return out
 }
 

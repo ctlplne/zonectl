@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -210,6 +212,19 @@ func (s *Server) agreeMove(ctx context.Context, action, revision, reason string,
 	return problem, err
 }
 
+func refusedText(r provider.Refusal) string {
+	names := []string{}
+	for _, k := range r.Keys {
+		_, name, _ := strings.Cut(k, " ")
+		names = append(names, name)
+	}
+	more := ""
+	if len(names) > moveShown {
+		names, more = names[:moveShown], " and others"
+	}
+	return "Everything else was copied, but the new provider does not accept " + strings.Join(names, ", ") + more + ". " + r.Reason + ". Often the name it points to does not exist. Correct it at the current provider, or add it by hand, and compare again."
+}
+
 // runMove copies what an approved move still lacks, or takes back what it
 // created. Every batch is recorded before it is sent.
 func (s *Server) runMove(ctx context.Context, copying bool, revision, reason string, u User) (problem string, err error) {
@@ -226,6 +241,7 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 		return "Another move is running.", nil
 	}
 	end := time.Now().Add(moveTime)
+	var refused provider.Refusal
 	for {
 		_, _, rows, err := s.compare(ctx)
 		if err != nil {
@@ -264,6 +280,11 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 				all := ddi.Together(list)
 				next, _ = all.Undo(rows)
 			}
+			next = slices.DeleteFunc(next, func(x ddi.MoveSet) bool { return slices.Contains(refused.Keys, x.Key()) })
+			if len(next) == 0 && len(refused.Keys) > 0 {
+				problem = refusedText(refused)
+				return nil
+			}
 			// One batch holds sets of one zone.
 			for i := range next {
 				if next[i].Zone != next[0].Zone || i == writer.MoveBatch() {
@@ -297,6 +318,12 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 			err = writer.CreateSets(ctx, next)
 		} else {
 			err = writer.RemoveSets(ctx, next)
+		}
+		var no provider.Refusal
+		if errors.As(err, &no) && len(no.Keys) > 0 {
+			// Go on with the others and name these at the end.
+			refused = provider.Refusal{Keys: append(refused.Keys, no.Keys...), Reason: no.Reason}
+			err = nil
 		}
 		if errors.Is(err, provider.ErrPrerequisite) {
 			return "The new provider changed at this moment. Nothing was overwritten. Read the list again.", nil
