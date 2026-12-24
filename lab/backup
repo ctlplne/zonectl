@@ -1,6 +1,6 @@
 #!/bin/sh
 # Restore an old database backup after an address moved to another live device.
-# Run after ./lab/run managed, then ./lab/run clean.
+# Run after ./lab/run managed, and ./lab/bind-managed start for BIND 9, then ./lab/run clean.
 set -eu
 cd "$(dirname "$0")/.."
 server=zonectl-ddi-service
@@ -58,6 +58,7 @@ jq -e '[.Dhcp4.subnet4[0].reservations[]|select(."ip-address"=="192.0.2.50")]|le
 test "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.50)" = printer-08.lab.test.
 echo 'PASS after acceptance a waiting change was applied elsewhere, and .50 still belongs to printer-08'
 INNER
+for i in $(seq 1 30); do if [ "$(renewed)" -gt "$before" ]; then break; fi; sleep 1; done
 test "$(renewed)" -gt "$before"
 echo 'PASS printer-08 kept renewing .50 through all of it'
 ./lab/run verify

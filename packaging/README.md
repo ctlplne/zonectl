@@ -38,6 +38,8 @@ Run `./lab/container` to create an empty site in an isolated, owner-only volume 
 
 For a compatible image upgrade, save the earlier image ID in `build/package-baseline/zonectl.iid` before rebuilding. Run `./lab/container upgrade` for the previous image, replacement and rollback with the same database and site files. Keep production site configuration and provider state outside the image. Before replacing an image fence writes and use the same backup and schema review as for the Debian package.
 
+To rehearse the same beside live DNS and DHCP, run `./lab/run packaged`, then `./lab/replace-image OLD_IMAGE_ID NEW_IMAGE_ID`. It covers a schema change, work in progress during a rollback, an older database backup and removal. An earlier release cannot continue a change that a newer one started. It refuses and leaves the change as it is, so finish or cancel open changes before you roll back.
+
 ## Offline bundle
 
 Run `make offline` in a clean checkout to collect the package, archive, image, chart, component list and provenance in one file below `build/offline`. Set `ZONECTL_RELEASE_KEY` to an Ed25519 private key to sign it. Create a test key with `openssl genpkey -algorithm ed25519 -out release.key` and its public half with `openssl pkey -in release.key -pubout -out release.pub`. The bundle has its own [instructions](OFFLINE.md) and a verification script. Publish the public key and the two manual commands from those instructions somewhere other than the bundle. Run `./lab/offline OLD.tar NEW.tar release.pub` to rehearse installation, upgrade, rollback and removal of two bundles without a network.
