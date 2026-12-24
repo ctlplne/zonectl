@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -88,7 +89,7 @@ func (c *class4) UnmarshalJSON(b []byte) error {
 	}
 	for _, k := range slices.Sorted(maps.Keys(keys)) {
 		switch k {
-		case "name", "test", "option-data", "option-def", "only-if-required", "next-server", "server-hostname", "boot-file-name", "user-context", "comment":
+		case "name", "test", "option-data", "option-def", "only-if-required", "only-in-additional-list", "template-test", "next-server", "server-hostname", "boot-file-name", "user-context", "comment":
 		default:
 			c.Other = append(c.Other, k)
 		}
@@ -145,6 +146,11 @@ type Config4 struct {
 		Shared      []network4 `json:"shared-networks"`
 		Options     []option4  `json:"option-data"`
 		Global      []any      `json:"reservations"`
+		HostsDB     any        `json:"hosts-database"`
+		HostsDBs    []any      `json:"hosts-databases"`
+		Control     struct {
+			Databases []any `json:"config-databases"`
+		} `json:"config-control"`
 	}
 }
 type LeaseList struct {
@@ -257,7 +263,7 @@ func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]
 	}
 	req.Header.Set("X-API-Key", strings.TrimSpace(string(key)))
 	req.Header.Set("Content-Type", "application/json")
-	client := http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{Timeout: maxReplyTime, Transport: &http.Transport{DisableKeepAlives: true, ResponseHeaderTimeout: 5 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, errors.New("PowerDNS unavailable")
@@ -266,7 +272,14 @@ func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("PowerDNS HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxServerReply+1))
+	if err != nil {
+		return nil, errors.New("incomplete PowerDNS reply")
+	}
+	if len(raw) > maxServerReply {
+		return nil, errors.New("the PowerDNS reply is larger than zonectl accepts")
+	}
+	return raw, nil
 }
 
 // DNSSystem names the authoritative zone source shown with each observation.
@@ -346,13 +359,43 @@ func plainValue(typ, value string) string {
 	return value
 }
 
+// A large subnet or zone gives a long answer. A silent server is given up soon,
+// and one that keeps sending may take longer.
+const (
+	maxServerReply = 64 << 20
+	keaPause       = 4 * time.Second
+	maxReplyTime   = 15 * time.Second
+)
+
+// patient reads until the server pauses too long, sends too much or takes too
+// long altogether.
+type patient struct {
+	conn net.Conn
+	end  time.Time
+	size int
+}
+
+func (p *patient) Read(b []byte) (int, error) {
+	if p.size > maxServerReply {
+		return 0, io.ErrUnexpectedEOF
+	}
+	next := time.Now().Add(keaPause)
+	if next.After(p.end) {
+		next = p.end
+	}
+	p.conn.SetReadDeadline(next)
+	n, err := p.conn.Read(b)
+	p.size += n
+	return n, err
+}
+
 func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", c.Socket)
 	if err != nil {
 		return errors.New("Kea socket unavailable")
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(4 * time.Second))
+	conn.SetWriteDeadline(time.Now().Add(keaPause))
 	msg := map[string]any{"command": cmd}
 	if args != nil {
 		msg["arguments"] = args
@@ -364,7 +407,11 @@ func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 		Result    *int
 		Arguments json.RawMessage
 	}
-	if err = json.NewDecoder(io.LimitReader(conn, 8<<20)).Decode(&result); err != nil || result.Result == nil {
+	reply := &patient{conn: conn, end: time.Now().Add(maxReplyTime)}
+	if err = json.NewDecoder(reply).Decode(&result); reply.size > maxServerReply {
+		return errors.New("the Kea reply is larger than zonectl accepts")
+	}
+	if err != nil || result.Result == nil {
 		return errors.New("incomplete Kea reply")
 	}
 	if *result.Result != 0 && !((cmd == "lease4-get-all" || cmd == "lease6-get-all") && *result.Result == 3) {
@@ -425,11 +472,20 @@ func (n sections) understand(raw map[string]any) (conf Config4, err error) {
 func (sub subnet4) reservations(v6 bool, at int) []ddi.Assignment {
 	r := sub.Reservations[at]
 	if !v6 {
-		return []ddi.Assignment{{Address: r.IP, Device: r.MAC, Name: r.Hostname}}
+		// Kea can also reserve by client ID, circuit ID or flexible ID, and an
+		// entry can set options only. Its address is taken all the same.
+		a := ddi.Assignment{Address: r.IP, Device: strings.ToLower(r.MAC), Name: r.Hostname}
+		if a.Device == "" {
+			a.Device = ddi.OtherIdentifier
+		}
+		if a.Address == "" {
+			a.Address = ddi.NoAddress
+		}
+		return []ddi.Assignment{a}
 	}
 	device := strings.ToLower(r.DUID)
 	if device == "" {
-		device = "other identifier"
+		device = ddi.OtherIdentifier
 		if r.MAC != "" {
 			device = "MAC " + strings.ToLower(r.MAC)
 		}
@@ -442,7 +498,7 @@ func (sub subnet4) reservations(v6 bool, at int) []ddi.Assignment {
 		out = append(out, ddi.Assignment{Address: value, Device: device, Name: r.Hostname})
 	}
 	if len(out) == 0 {
-		out = append(out, ddi.Assignment{Address: "no address", Device: device, Name: r.Hostname})
+		out = append(out, ddi.Assignment{Address: ddi.NoAddress, Device: device, Name: r.Hostname})
 	}
 	return out
 }
@@ -516,6 +572,9 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	}
 	if masked(raw) {
 		d.Restricts = append(d.Restricts, "Kea hides a password in its configuration, so zonectl cannot write it back")
+	}
+	if sub.Pools != nil {
+		d.Pools = []string{} // Kea reports that this subnet has no pool.
 	}
 	for _, p := range sub.Pools {
 		d.Pools = append(d.Pools, p.Pool)
@@ -604,6 +663,13 @@ func (conf Config4) policy(in network4, sub subnet4, d *ddi.DHCP) error {
 func (conf Config4) restricts(in network4, sub subnet4) (out []string) {
 	if !sub.over(in.over(conf.Dhcp4.over(true))) {
 		out = append(out, "Kea ignores the reservations of this subnet")
+	}
+	elsewhere := conf.Dhcp4.HostsDB != nil || len(conf.Dhcp4.HostsDBs) > 0 || len(conf.Dhcp4.Control.Databases) > 0
+	for _, h := range conf.Dhcp4.Hooks {
+		elsewhere = elsewhere || strings.Contains(h.Library, "libdhcp_radius")
+	}
+	if elsewhere {
+		out = append(out, "Kea can hold reservations or settings outside its configuration, in a database or a RADIUS server, and zonectl cannot see them")
 	}
 	id := "hw-address"
 	if strings.Contains(sub.Subnet, ":") {
@@ -754,8 +820,42 @@ func negativeTTL(name string, response *dns.Msg) *uint32 {
 	}
 	return out
 }
+
+// lookups runs many DNS queries, a few at a time, and keeps their order.
+const lookups = 16
+
+func parallel(n int, do func(i int) ddi.Answer) []ddi.Answer {
+	out := make([]ddi.Answer, n)
+	slots := make(chan struct{}, lookups)
+	var running sync.WaitGroup
+	for i := range n {
+		slots <- struct{}{}
+		running.Go(func() {
+			defer func() { <-slots }()
+			out[i] = do(i)
+		})
+	}
+	running.Wait()
+	return out
+}
+
+// Collect reads every source and looks up every planned device.
 func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot {
+	return c.collect(ctx, plan, plan)
+}
+
+// CollectServices reads every source, which is all that a change depends on. It
+// looks up one planned device, so a large plan does not use up the time in which
+// the sources count as current.
+func (c Config) CollectServices(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot {
+	return c.collect(ctx, plan, plan[:min(len(plan), 1)])
+}
+
+func (c Config) collect(ctx context.Context, plan, asked []ddi.Assignment) ddi.Snapshot {
 	s := ddi.Snapshot{Scope: c.Scope, Plan: plan, RecordTTL: c.RecordTTL}
+	if len(asked) < len(plan) {
+		s.Sampled = len(asked)
+	}
 	if c.BIND != nil {
 		s.DNS = ddi.BIND9
 		s.ZoneUpdates = c.BIND.managed
@@ -778,19 +878,22 @@ func (c Config) Collect(ctx context.Context, plan []ddi.Assignment) ddi.Snapshot
 	if c.PeerSocket != "" {
 		s.Peer = c.peer(ctx)
 	}
-	for _, a := range plan {
-		rev, _ := dns.ReverseAddr(a.Address)
-		typ := dns.StringToType[ddi.AddressType(a.Address)]
-		for _, auth := range []bool{true, false} {
-			s.Answers = append(s.Answers, c.Lookup(ctx, auth, a.Name, typ), c.Lookup(ctx, auth, rev, dns.TypePTR))
-		}
+	if len(asked) > 0 {
+		s.Answers = parallel(4*len(asked), func(i int) ddi.Answer {
+			a, authoritative := asked[i/4], i%4 < 2
+			if i%2 == 0 {
+				return c.Lookup(ctx, authoritative, a.Name, dns.StringToType[ddi.AddressType(a.Address)])
+			}
+			rev, _ := dns.ReverseAddr(a.Address)
+			return c.Lookup(ctx, authoritative, rev, dns.TypePTR)
+		})
 	}
 	if c.Secondary != "" {
 		s.Replication = c.replica(ctx, s.Answers)
 	}
 	// Ask for the reverse name of an address that a planned device really uses.
 	now := time.Now().Unix()
-	for _, a := range plan {
+	for _, a := range asked {
 		for _, l := range s.Network.Leases {
 			if l.Device == a.Device && l.Address != a.Address && l.State == 0 && l.End > now {
 				rev, _ := dns.ReverseAddr(l.Address)

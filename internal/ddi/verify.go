@@ -47,9 +47,29 @@ func servers(list string) []netip.Addr {
 	return out
 }
 
+// ClockSkew is how far the clocks of the client, Kea and zonectl may differ.
+const ClockSkew = 30 // seconds
+
+// plain rewrites the notations that other systems use for the same values.
+func (client ClientReport) plain(s Scope) ClientReport {
+	if id, err := s.Identifier(strings.TrimSpace(client.Device)); err == nil {
+		client.Device = id
+	}
+	for _, x := range []*string{&client.Address, &client.Forward} {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(*x)); err == nil {
+			*x = ip.String()
+		}
+	}
+	if name, err := Host(client.Reverse); err == nil {
+		client.Reverse = name
+	}
+	return client
+}
+
 // check explains the first way in which a report does not support this plan.
 func (client ClientReport) check(p Plan, resolver string, now time.Time) error {
 	a := p.Claim
+	client = client.plain(p.Scope)
 	ns, err := netip.ParseAddrPort(resolver)
 	age := now.Unix() - client.Queried
 	for _, x := range []struct {
@@ -66,7 +86,7 @@ func (client ClientReport) check(p Plan, resolver string, now time.Time) error {
 		{client.Reverse != a.Name, "the client's reverse lookup returned another name"},
 		{client.Lifetime <= 0 || client.Bound <= 0, "the report has no lease times"},
 		{client.Bound >= client.Renewed, "the client has not renewed its lease yet. Wait for a renewal and collect a new report"},
-		{client.Renewed > client.Queried || age < 0, "the report times are out of order. Check the client's clock"},
+		{client.Renewed > client.Queried || age < -ClockSkew, "the report times are out of order. Check the client's clock"},
 		{client.Queried-client.Renewed >= client.Lifetime, "the client's lease had run out when it checked DNS"},
 		{age > int64(ReportAge/time.Second), fmt.Sprintf("the report is %d seconds old. Collect a new one and submit it within %d seconds", age, int64(ReportAge/time.Second))},
 	} {
@@ -96,12 +116,20 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 	}
 	live := false
 	for _, l := range s.Network.Leases {
-		if l.Address == a.Address || l.Device == a.Device {
-			if live || l.Start > now.Unix() || l.Address != a.Address || l.Device != a.Device || l.End <= now.Unix() || l.State != 0 || l.Start < client.Renewed-2 || l.End-l.Start != client.Lifetime {
-				return errors.New("live lease differs from client observation")
+		if l.Address != a.Address {
+			// An address the device had before does not matter once it has ended.
+			if l.Device == a.Device && l.State == 0 && l.End > now.Unix() {
+				return errors.New("the device also holds a lease for " + l.Address + ". Wait until it ends or the device renews again")
 			}
-			live = true
+			continue
 		}
+		if live || l.Device != a.Device || l.End <= now.Unix() || l.State != 0 || l.End-l.Start != client.Lifetime {
+			return errors.New("live lease differs from client observation")
+		}
+		if l.Start > now.Unix()+ClockSkew || l.Start < client.Renewed-ClockSkew {
+			return fmt.Errorf("Kea and the client disagree about the time of the renewal by more than %d seconds. Check the clocks of the client, Kea and zonectl", ClockSkew)
+		}
+		live = true
 	}
 	if !live {
 		return errors.New("renewed lease not observed")

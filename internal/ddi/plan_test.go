@@ -225,7 +225,7 @@ func TestOnlyPrerequisitesInvalidateAnApproval(t *testing.T) {
 		"address in the plan": func(s *Snapshot) { s.Plan = append(s.Plan, Assignment{Address: "198.18.32.255", Device: "second"}) },
 		"address reserved":    func(s *Snapshot) { s.Network.Reservations = []Assignment{{Address: "198.18.32.255", Device: "third"}} },
 		"address leased":      func(s *Snapshot) { s.Network.Leases = []Lease{{Address: "198.18.32.255", Device: "fourth"}} },
-		"device leased":       func(s *Snapshot) { s.Network.Leases = []Lease{{Address: "198.18.34.9", Device: req.Device}} },
+		"device declined":     func(s *Snapshot) { s.Network.Leases = []Lease{{Address: "198.18.34.9", Device: req.Device, State: 1}} },
 		"DHCP policy":         func(s *Snapshot) { s.Network.SettingsDigest = "changed" },
 		"pool":                func(s *Snapshot) { s.Network.Pools = []string{"198.18.34.0 - 198.18.35.201"} },
 		"zone policy":         func(s *Snapshot) { s.Records[0].Values = []string{"other"} },

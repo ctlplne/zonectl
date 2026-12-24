@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,7 +24,12 @@ const sharedKea = `{"Dhcp4":{"dhcp-ddns":{"enable-updates":false},"valid-lifetim
 // keaStub answers one command per connection and stores accepted configuration.
 func keaStub(t *testing.T, config string) (string, func() map[string]any) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "k.sock")
+	dir, err := os.MkdirTemp("", "zk") // Unix socket paths have a short limit.
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "k")
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
@@ -54,6 +60,9 @@ func keaStub(t *testing.T, config string) (string, func() map[string]any) {
 			out := map[string]any{"result": 0}
 			if in.Command == "config-get" {
 				out["arguments"] = now
+			}
+			if in.Command == "lease4-get-all" {
+				out["arguments"] = map[string]any{"leases": now["test-leases"]}
 			}
 			json.NewEncoder(c).Encode(out)
 			state <- now

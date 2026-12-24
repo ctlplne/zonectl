@@ -104,6 +104,14 @@ The subnet may be inside a Kea shared network. Its options then come from the su
 
 Kea replaces its whole configuration on every write and has no version check. All sites that write to one Kea server must therefore use the same `Lock` file, and no other tool may write to that server while zonectl has a grant. If the configuration changes between zonectl's read and its write, zonectl normally stops, but a very small window remains.
 
+Reservations by client ID, circuit ID or another identifier keep their addresses, and zonectl leaves them as they are. It only adds reservations by MAC address, or by DUID for DHCPv6. A subnet without a dynamic pool works too. zonectl refuses changes if Kea can hold reservations or settings where `config-get` does not show them: a hosts database, a configuration database or a RADIUS server. It could otherwise give away an address that is already reserved.
+
+A device can be online on a pool address when you request a fixed one. It moves when it next renews, and only then can it be verified. Run `./lab/online` after a fresh `./lab/run managed` to see this with a real client.
+
+The clocks of the client, Kea and zonectl may differ by up to 30 seconds. A larger difference stops the verification with a message about the clocks.
+
+If Kea grants leases without an end, a retired device keeps its lease until somebody deletes it at Kea with `lease4-del` or `lease6-del`. The release check says so.
+
 ### What a write does to the Kea configuration file
 
 With a grant, zonectl adds and removes reservations in the running configuration and then lets Kea save it with `config-write`. Kea [does not keep comments and writes included files into one file](https://kea.readthedocs.io/en/kea-2.6.3/arm/config.html). Keep a copy of the original file, move comments into `user-context`, and do not let another tool such as Ansible own the same file. If you need that, leave out the grant and use zonectl to compare only. zonectl refuses to write if Kea shows a password as asterisks, because the real one would be lost.

@@ -61,7 +61,7 @@ func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error
 	lo, e := netip.ParseAddr(r.First)
 	hi, e2 := netip.ParseAddr(r.Last)
 	p, pe := netip.ParsePrefix(s.Prefix)
-	if pe != nil || !managedSize(p) || e != nil || e2 != nil || !p.Contains(lo) || !p.Contains(hi.Next()) || hi.Less(lo) || lo == p.Addr() || len(pools) == 0 {
+	if pe != nil || !managedSize(p) || e != nil || e2 != nil || !p.Contains(lo) || !p.Contains(hi.Next()) || hi.Less(lo) || lo == p.Addr() || pools == nil {
 		return lo, hi, bad
 	}
 	for _, pool := range pools {
@@ -164,8 +164,10 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		return plan, collision
 	}
 	for _, l := range s.Network.Leases {
-		if l.Device == mac {
-			return plan, collision
+		// A device that is online on another address moves to the reserved one when
+		// it renews. Only a declined address needs somebody first.
+		if l.Device == mac && l.State == 1 {
+			return plan, errors.New("this device declined " + l.Address + ". Find the other device on that address first")
 		}
 		used[l.Address] = true
 	}

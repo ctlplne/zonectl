@@ -1,0 +1,44 @@
+#!/bin/sh
+# Give a fixed address to a device that is already online, on a Kea server with
+# other kinds of reservation. Run after ./lab/run managed, then ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+docker exec -i "$server" sh -es <<'INNER'
+ask(){ socat -T 5 - UNIX-CONNECT:/run/kea/dhcp4.sock; }
+# A phone that is known by its client ID, one behind a switch port, and an entry
+# that only sets options.
+printf '{"command":"config-get"}' | ask | jq -c '.arguments | .Dhcp4.subnet4[0].reservations += [
+ {"client-id":"01112233445566","ip-address":"192.0.2.50","hostname":"phone"},
+ {"circuit-id":"706f72742d37","ip-address":"192.0.2.51"},
+ {"hw-address":"02:00:00:00:00:46","option-data":[{"name":"ntp-servers","data":"192.0.2.10"}]}] | {command:"config-set",arguments:.}' | ask | jq -e '.result==0' >/dev/null
+printf '{"command":"config-write"}' | ask | jq -e '.result==0' >/dev/null
+INNER
+docker cp lab/lease-hook "$client:/run/lease-hook"
+docker exec "$client" sh -ec '
+ ip -4 addr flush dev ddi0; ip link set ddi0 down; ip link set ddi0 address 02:00:00:00:00:07; ip link set ddi0 up
+ : >/run/observations; : >/run/client.leases'
+docker exec -d "$client" sh -ec 'echo $$ >/run/client.pid; exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/client.log 2>&1'
+docker exec "$client" sh -ec 'for i in $(seq 1 40);do if grep -q "^RENEW 192.0.2.1[0-4][0-9] " /run/observations;then exit;fi;sleep 1;done;cat /run/observations;exit 1'
+before=$(docker exec "$client" cat /run/client.pid)
+echo 'PASS the device is online on a pool address before anybody requested it'
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/proposed || { cat /run/proposed;exit 1; }
+jq -e '.Plan.Claim.Address=="192.0.2.52"' /run/proposed >/dev/null
+jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
+ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/dev/null
+zonectl apply /run/approve >/run/applied || { cat /run/applied;exit 1; }
+jq -e '.State=="awaiting-observation"' /run/applied >/dev/null
+jq -e '[.Dhcp4.subnet4[0].reservations[]]|length==5 and any(.[]; .["client-id"]=="01112233445566" and .["ip-address"]=="192.0.2.50") and any(.[]; (.["circuit-id"]//""|ascii_downcase)=="706f72742d37")' /run/kea/kea.conf >/dev/null
+INNER
+echo 'PASS the addresses of reservations by client ID and circuit ID were skipped, and those reservations were kept'
+docker exec "$client" sh -ec '
+ for i in $(seq 1 60);do if grep -q "^RENEW 192.0.2.52 " /run/observations;then break;fi;sleep 1;done
+ grep -q "^RENEW 192.0.2.52 " /run/observations || { cat /run/observations;tail -20 /run/client.log;exit 1; }
+ test "$(cat /run/client.pid)" = "$1"; test "$(cat /proc/$1/comm)" = dhclient' sh "$before"
+echo 'PASS the running device moved to its fixed address by itself'
+./lab/attest
+./lab/run verify

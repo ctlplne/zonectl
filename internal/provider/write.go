@@ -182,6 +182,17 @@ func masked(v any) bool {
 
 var errMasked = errors.New("Kea hides a password in its configuration, so writing it back would lose the real one")
 
+// replace tests and sets a changed configuration. Newer Kea versions add a hash
+// of the old one to what they return, and that does not belong in the new one.
+func (c Config) replace(ctx context.Context, raw map[string]any) error {
+	raw = maps.Clone(raw)
+	delete(raw, "hash")
+	if e := c.kea(ctx, "config-test", raw, nil); e != nil {
+		return e
+	}
+	return c.kea(ctx, "config-set", raw, nil)
+}
+
 func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) error {
 	var raw map[string]any
 	if e := c.kea(ctx, "config-get", nil, &raw); e != nil {
@@ -202,10 +213,7 @@ func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) 
 		entry = map[string]any{"duid": a.Device, "ip-addresses": []any{a.Address}, "hostname": strings.TrimSuffix(a.Name, ".")}
 	}
 	sub["reservations"] = append(res, entry)
-	if e = c.kea(ctx, "config-test", raw, nil); e != nil {
-		return e
-	}
-	return c.kea(ctx, "config-set", raw, nil)
+	return c.replace(ctx, raw)
 }
 func (c Config) Persist(ctx context.Context) error {
 	return c.kea(ctx, "config-write", nil, nil)
@@ -337,8 +345,5 @@ func (c Config) Unreserve(ctx context.Context, p ddi.Plan, expected string) erro
 		return ddi.ErrDrift
 	}
 	sub["reservations"] = keep
-	if e = c.kea(ctx, "config-test", raw, nil); e != nil {
-		return e
-	}
-	return c.kea(ctx, "config-set", raw, nil)
+	return c.replace(ctx, raw)
 }

@@ -26,6 +26,14 @@ type Assignment struct {
 	Address, Name, Device, Owner string
 	Tags                         string `json:",omitempty" db:"-"`
 }
+
+// Placeholders for reservations that name no MAC address, DUID or address. They
+// are never equal to a real one.
+const (
+	OtherIdentifier = "other identifier"
+	NoAddress       = "no address"
+)
+
 type Source struct {
 	System, Location  string
 	Observed, Expires time.Time
@@ -103,6 +111,8 @@ type Snapshot struct {
 	Records     []Record
 	Network     DHCP
 	Answers     []Answer
+	// Sampled is set if only this many planned devices were looked up.
+	Sampled int `json:",omitempty"`
 	// InUse holds reverse names of addresses that planned devices use instead of
 	// their own. They inform people. No approval or release depends on them.
 	InUse []Answer `json:",omitempty"`

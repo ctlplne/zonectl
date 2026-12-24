@@ -73,7 +73,11 @@ func (s Snapshot) ReplicaProblem(now time.Time) string {
 			return "Authoritative answers differ for " + a.Name + " " + a.Type
 		}
 	}
-	if count == 0 || count != len(r.Answers) || count != 2*len(s.Plan) {
+	asked := len(s.Plan)
+	if s.Sampled > 0 {
+		asked = min(asked, s.Sampled)
+	}
+	if count == 0 || count != len(r.Answers) || count != 2*asked {
 		return "Incomplete secondary answer coverage"
 	}
 	return ""

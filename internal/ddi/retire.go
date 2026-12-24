@@ -186,6 +186,11 @@ func sameValues(a, b []string) bool {
 	return slices.Equal(left, right)
 }
 
+const (
+	endlessLease = 10 * 365 * 24 * 3600 // seconds
+	reclaimLate  = 15 * 60
+)
+
 func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 	h.Reasons, h.Notes = []string{}, nil
 	block := func(msg string) {
@@ -223,8 +228,16 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 		if l.Address != p.Claim.Address {
 			continue
 		}
+		// Kea writes an endless lease as one of 136 years. Waiting for it is
+		// pointless, and once it is deleted nothing may remember its end.
+		if l.End-l.Start > endlessLease {
+			block("Kea granted this lease without an end. Turn the device off, then delete the lease at Kea with lease4-del or lease6-del.")
+			continue
+		}
 		h.LeaseUntil = max(h.LeaseUntil, l.End)
 		switch {
+		case l.State == 0 && l.End < now.Unix()-reclaimLate:
+			block("The lease ended at " + time.Unix(l.End, 0).UTC().Format(time.RFC3339) + " and Kea has not reclaimed it. Check expired-leases-processing at Kea, or delete the lease there.")
 		case l.State == 1:
 			block("Kea reports a declined address. Resolve the conflict before reuse.")
 		case l.State != 2 || l.End > now.Unix():

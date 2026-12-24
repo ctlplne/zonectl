@@ -34,15 +34,18 @@ func (c Config) replica(ctx context.Context, answers []ddi.Answer) *ddi.Replicat
 		r.Serials = append(r.Serials, ddi.SerialPair{Zone: zone, Primary: serial(ctx, c.Authority, zone), Secondary: serial(ctx, c.Secondary, zone)})
 	}
 	c.Authority = c.Secondary
+	var asked []ddi.Answer
 	for _, a := range answers {
-		if a.Source.System != "authority" {
-			continue
+		if a.Source.System == "authority" {
+			asked = append(asked, a)
 		}
-		b := c.Lookup(ctx, true, a.Name, dns.StringToType[a.Type])
+	}
+	r.Answers = parallel(len(asked), func(i int) ddi.Answer {
+		b := c.Lookup(ctx, true, asked[i].Name, dns.StringToType[asked[i].Type])
 		b.Source.System = "secondary"
 		b.Server = "secondary " + c.Secondary
-		r.Answers = append(r.Answers, b)
-	}
+		return b
+	})
 	return r
 }
 

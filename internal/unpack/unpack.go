@@ -254,7 +254,8 @@ func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error
 	}
 	reservations := []map[string]any{}
 	for _, a := range n.Reservations {
-		if a.Device == "" || a.Address == "" {
+		_, noAddress := netip.ParseAddr(a.Address)
+		if _, noDevice := s.Scope.Identifier(a.Device); noDevice != nil || noAddress != nil {
 			note("A reservation for %q has no plain device identifier and address. It is not in %s.", a.Name+a.Address+a.Device, name)
 			continue
 		}

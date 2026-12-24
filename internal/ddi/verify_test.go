@@ -117,9 +117,9 @@ func TestVerificationEvidence(t *testing.T) {
 		t.Fatal("refused a client that renewed again after its report", err)
 	}
 	for why, lease := range map[string]Lease{
-		"live lease differs":  {a.Address, a.Device, 90000, 118800, 0}, // older than the report
-		"live lease":          {a.Address, "02:00:00:00:00:99", 99900, 128700, 0},
-		"live lease differs ": {a.Address, a.Device, 71000, 99800, 0}, // expired
+		"disagree about the time": {a.Address, a.Device, 90000, 118800, 0}, // older than the report
+		"live lease":              {a.Address, "02:00:00:00:00:99", 99900, 128700, 0},
+		"live lease differs ":     {a.Address, a.Device, 71000, 99800, 0}, // expired
 	} {
 		s.Network.Leases = []Lease{lease}
 		if err := verify(); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(why)) {
@@ -131,7 +131,7 @@ func TestVerificationEvidence(t *testing.T) {
 		"121 seconds old":        func() { c.Bound, c.Renewed, c.Queried = 99800, 99870, 99879 },
 		"has not renewed":        func() { c.Renewed = 99990 },
 		"had run out":            func() { c.Bound, c.Renewed, c.Queried = 99900, 99960, 99990 },
-		"out of order":           func() { c.Queried = 100001 },
+		"out of order":           func() { c.Queried = 100031 },
 		"received 192.0.2.77":    func() { c.Address = "192.0.2.77" },
 		"another device":         func() { c.Device = "02:00:00:00:00:99" },
 		"another change":         func() { c.Revision = "old" },

@@ -42,7 +42,7 @@ func (s *Server) planInputs(ctx context.Context, t *store.Tx, except string, liv
 			return ddi.Snapshot{}, nil, err
 		}
 	}
-	snap := s.Provider.Collect(ctx, prior.Plan)
+	snap := s.Provider.CollectServices(ctx, prior.Plan)
 	snap.IPAM = ipam
 	return snap, existing, nil
 }
