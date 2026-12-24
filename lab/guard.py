@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 
 REVERSE6='0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.'
+SIX='yes' in (os.getenv('DUAL'),os.getenv('RELAY'))
 ZONES=('lab.test.','2.0.192.in-addr.arpa.',REVERSE6)
 
 def trace(value):
@@ -65,7 +66,7 @@ if os.getenv('HA_OBSERVER_UID'):
     observer.serve_forever()
     raise SystemExit
 
-if os.getenv('DUAL')=='yes':
+if SIX:
     sock6='/run/zc/readonly6.sock'
     server6=socketserver.UnixStreamServer(sock6,Kea6)
     os.chmod(sock6,0o600)
@@ -129,7 +130,7 @@ class KeaWriter6(KeaWriter):
 
 if os.getenv('MANAGED')=='yes':
     writers=[('/run/zc/writer.sock',KeaWriter)]
-    if os.getenv('DUAL')=='yes':
+    if SIX:
         writers.append(('/run/zc/writer6.sock',KeaWriter6))
     for wsock,handler in writers:
         ws=socketserver.ThreadingUnixStreamServer(wsock,handler)

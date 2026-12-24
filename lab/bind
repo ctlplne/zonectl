@@ -7,7 +7,8 @@ cd "$(dirname "$0")/.."
 ./lab/run verify
 server=zonectl-ddi-service
 bind=zonectl-ddi-bind
-image=internetsystemsconsortium/bind9@sha256:978201d91548ec63c3b1c1befd5e6a3c9fa127f79f9058fd82d8e3493fe90ce1
+# Native Debian BIND 9.18. The ISC 9.20 image runs too where Docker can run amd64.
+image=${ZONECTL_BIND_IMAGE:-zonectl-lab:bind-9.18}
 test "$(docker inspect --format '{{.Config.Image}}' "$server")" = zonectl-lab:bookworm
 if docker inspect --type container "$bind" >/dev/null 2>&1; then
  echo "A container named $bind exists. Check its labels before running ./lab/run clean." >&2
@@ -16,7 +17,7 @@ fi
 docker exec "$server" test ! -e /run/zc/config.powerdns
 docker exec "$server" rm -f /run/bind-phase-1 /run/bind-phase-2 /run/bind-phase-3
 start=$(date +%s)
-docker run -d --rm --pull never --platform linux/amd64 --name "$bind" --label org.zonectl.lab=isolated-v1 \
+docker run -d --rm --pull never --name "$bind" --label org.zonectl.lab=isolated-v1 \
  --network "container:$server" --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
  --entrypoint sleep "$image" 1800 >/dev/null
 cleanup(){

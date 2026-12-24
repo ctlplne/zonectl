@@ -56,9 +56,12 @@ type DHCP struct {
 	Relays []string   `json:",omitempty"`
 	// Shared names the Kea shared network of this subnet. Nearby lists the
 	// reservations of the other subnets in it.
-	Shared                       string        `json:",omitempty"`
-	Nearby                       []Assignment  `json:",omitempty"`
-	Classes                      []ClientClass `json:",omitempty"`
+	Shared  string        `json:",omitempty"`
+	Nearby  []Assignment  `json:",omitempty"`
+	Classes []ClientClass `json:",omitempty"`
+	// Restricts lists the settings that can keep Kea from serving a reserved
+	// device as planned.
+	Restricts                    []string `json:",omitempty"`
 	Lifetime, Renew, Rebind      int
 	Options                      map[string]string
 	ConfigDigest, SettingsDigest string
@@ -313,7 +316,10 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		add(Assignment{}, "Kea DDNS", "Kea has dynamic DNS enabled. Static device changes are blocked.", "Check the lease, forward record, reverse record and update service. Establish one writer before changing DNS.")
 	}
 	if len(s.Network.Classes) > 0 {
-		add(Assignment{}, "Kea subnet", "Client class policy is read-only.", "Confirm the actual options on a client before changing Kea.")
+		add(Assignment{}, "Kea subnet", "Client classes can add options for some devices.", "Confirm the actual options on a client.")
+	}
+	for _, r := range s.Network.Restricts {
+		add(Assignment{}, "Kea subnet", r+". Device changes are blocked.", "A reserved device might not get its address. Change this at Kea, or keep managing the subnet there.")
 	}
 	if len(s.Network.Relays) > 0 {
 		add(Assignment{}, "Kea subnet", "Clients reach this subnet through a relay.", "Kea cannot show whether the relay works. Verify each change with a client on the far side of the relay.")

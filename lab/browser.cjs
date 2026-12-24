@@ -98,8 +98,8 @@ async function main() {
    assert.match(policy,/routers = 192\.0\.2\.1/)
    assert.match(policy,/Client class LabPrint/)
    assert.match(policy,/ntp-servers = 192\.0\.2\.10/)
-   assert.match(await page.locator('#findings').innerText(),/policy is read-only/)
-   console.log('PASS Kea relay address, subnet options, class and read-only coverage')
+   assert.match(await page.locator('#findings').innerText(),/Client classes can add options/)
+   console.log('PASS Kea relay address, subnet options, class and finding')
   }
   if(process.argv[2]==='views'){
    await page.getByText('DNS views',{exact:true}).waitFor()

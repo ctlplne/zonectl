@@ -2,18 +2,28 @@
 set -eu
 test -z "$(ip -6 route show default)"
 install -d -m 0700 /var/lib/kea
-ip -6 addr replace 2001:db8:7::10/64 dev ddi0
+listen=ddi0 link='"interface":"ddi0",'
+if [ "${RELAY6:-no}" = yes ];then
+ # The client segment is behind a router. Only the transit link is local.
+ ip -6 addr replace 2001:db8:18::1/64 dev ddi0
+ ip -6 addr replace 2001:db8:7::10/128 dev ddi0
+ ip -6 route replace 2001:db8:7::/64 via 2001:db8:18::2 dev ddi0
+ listen=ddi0/2001:db8:18::1 link='"relay":{"ip-addresses":["2001:db8:7::1"]},'
+ sleep 2
+else
+ ip -6 addr replace 2001:db8:7::10/64 dev ddi0
+fi
 hook=$(find /usr/lib -name libdhcp_lease_cmds.so | head -1)
 test -n "$hook"
 cat >/run/kea/dhcp6.conf <<END
 {"Dhcp6":{
- "interfaces-config":{"interfaces":["ddi0"]},
+ "interfaces-config":{"interfaces":["$listen"]},
  "control-socket":{"socket-type":"unix","socket-name":"/run/kea/dhcp6.sock"},
  "hooks-libraries":[{"library":"$hook"}],
  "lease-database":{"type":"memfile","persist":true,"name":"/run/kea/leases6.csv","lfc-interval":0},
  "expired-leases-processing":{"reclaim-timer-wait-time":2,"flush-reclaimed-timer-wait-time":2,"hold-reclaimed-time":1},
  "valid-lifetime":60,"preferred-lifetime":50,"renew-timer":10,"rebind-timer":30,
- "subnet6":[{"id":17,"interface":"ddi0","subnet":"2001:db8:7::/64",
+ "subnet6":[{"id":17,$link"subnet":"2001:db8:7::/64",
   "pools":[{"pool":"2001:db8:7::100 - 2001:db8:7::1ff"}],
   "pd-pools":[{"prefix":"2001:db8:7100::","prefix-len":48,"delegated-len":64}],
   "option-data":[{"name":"dns-servers","data":"2001:db8:7::10"},{"name":"domain-search","data":"lab.test"}]

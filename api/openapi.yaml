@@ -1094,6 +1094,7 @@ components:
             properties:
               Name: {type: string}
               Options: {type: object, additionalProperties: {type: string}}
+        Restricts: {type: array, items: {type: string}, description: Settings that can keep Kea from serving a reserved device. Any entry blocks device changes}
         Lifetime: {type: integer}
         Renew: {type: integer}
         Rebind: {type: integer}

@@ -1,14 +1,32 @@
 #!/bin/sh
 # One device with an IPv4 and an IPv6 address, managed by two sites that share
-# the forward zone. Run after ./lab/run managed6, then ./lab/run clean.
+# the forward zone. Run after ./lab/run managed6, then ./lab/run clean. With the
+# argument relay, run after ./lab/run relay-managed. The device is then behind a
+# router with a stock DHCPv6 relay.
 set -eu
 cd "$(dirname "$0")/.."
 ./lab/run verify
 server=zonectl-ddi-service
 device=zonectl-ddi-device
+port=ddi0
+router=
+if [ "${1:-}" = relay ]; then router=$device device=zonectl-ddi-downstream port=lan0; fi
 phase(){ { cat; echo "echo $1 >/run/six-phase"; } | docker exec -i "$server" sh -es; test "$(docker exec "$server" cat /run/six-phase)" = "$1"; }
 docker cp lab/. "$server:/lab/"
-docker exec "$server" sh /lab/start6
+if [ -n "$router" ]; then
+ docker exec "$router" sh -ec '
+  test "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 1
+  ip -6 addr replace 2001:db8:18::2/64 dev ddi0; ip -6 addr replace 2001:db8:7::1/64 dev down0
+  ip -6 route replace 2001:db8:7::10/128 via 2001:db8:18::1 dev ddi0'
+ docker exec -e RELAY6=yes "$server" sh /lab/start6
+else
+ docker exec "$server" sh /lab/start6
+fi
+relay(){
+ docker exec -d "$router" sh -ec 'echo $$ >/run/relay6.pid; exec dhcrelay -6 -d --no-pid -l down0 -u 2001:db8:18::1%ddi0 >>/run/relay6.log 2>&1'
+ sleep 1
+ docker exec "$router" sh -ec 'test "$(cat /proc/$(cat /run/relay6.pid)/comm)" = dhcrelay || { tail /run/relay6.log; exit 1; }'
+}
 docker cp lab/hook6-device "$device:/run/hook6-device"
 phase ready <<'INNER'
 umask 077
@@ -80,9 +98,13 @@ INNER
 # connect MAC: start the stock DHCPv6 client with a DUID made from this MAC.
 connect(){
  docker exec "$device" sh -ec '
-  ip addr flush dev ddi0; ip link set ddi0 down; ip link set ddi0 address "$1"; ip link set ddi0 up; sleep 3
-  : >/run/device6; rm -f /run/device6.leases; ip -6 route replace 2001:db8:7::10/128 dev ddi0' sh "$1"
- docker exec -d "$device" sh -ec 'exec dhclient -6 -N -D LL -d -v -pf /run/device6.pid -lf /run/device6.leases -sf /run/hook6-device ddi0 >/run/device6.log 2>&1'
+  ip addr flush dev "$2"; ip link set "$2" down; ip link set "$2" address "$1"; ip link set "$2" up; sleep 3
+  : >/run/device6; rm -f /run/device6.leases
+  if [ -n "$3" ]; then
+   ip -6 route replace 2001:db8:7::1/128 dev "$2"
+   ip -6 route replace 2001:db8:7::10/128 via 2001:db8:7::1 dev "$2"
+  else ip -6 route replace 2001:db8:7::10/128 dev "$2"; fi' sh "$1" "$port" "$router"
+ docker exec -d "$device" sh -ec 'exec dhclient -6 -N -D LL -d -v -pf /run/device6.pid -lf /run/device6.leases -sf /run/hook6-device "$1" >/run/device6.log 2>&1' sh "$port"
  docker exec "$device" sh -ec '
   for i in $(seq 1 60); do if grep -q "^RENEW6 $1 " /run/device6; then break; fi; sleep 1; done
   grep -q "^BOUND6 $1 2001:db8:7::10 lab.test. 60 " /run/device6 && grep -q "^RENEW6 $1 " /run/device6 || { cat /run/device6; tail -15 /run/device6.log; exit 1; }
@@ -91,19 +113,38 @@ connect(){
 }
 attest(){
  docker exec "$device" sh -ec '
-  mac=$(cat /sys/class/net/ddi0/address); bound=$(grep "^BOUND6 " /run/device6 | tail -1 | cut -d" " -f6)
+  mac=$(cat /sys/class/net/$1/address); bound=$(grep "^BOUND6 " /run/device6 | tail -1 | cut -d" " -f6)
   set -- $(grep "^RENEW6 " /run/device6 | tail -1)
   name=$(dig -6 +short @"$3" -x "$2")
   jq -n --arg d "00:03:00:01:$mac" --arg ip "$2" --arg ns "$3" --arg dom "${4%.}" --arg n "$name" --arg f "$(dig -6 +short @"$3" "$name" AAAA)" --argjson l "$5" --argjson b "$bound" --argjson r "$6" "{Device:\$d,Address:\$ip,Domain:\$dom,DNS:\$ns,Forward:\$f,Reverse:\$n,Lifetime:\$l,Bound:\$b,Renewed:\$r,Queried:(now|floor),Location:\"bench/internal\"}"
- ' | docker exec -i "$server" sh -ec '
+ ' sh "$port" | docker exec -i "$server" sh -ec '
   . /run/six.sh; jq -s ".[0]*.[1]" /run/approve - >/run/client-report
   jq ".Address=\"2001:db8:7::51\"" /run/client-report >/run/wrong
   if ZONECTL_SITE=$six as client observe /run/wrong >/dev/null 2>&1; then exit 1; fi
   ZONECTL_SITE=$six as client observe /run/client-report >/run/verified || { cat /run/verified; exit 1; }
   jq -e ".State==\"verified\"" /run/verified >/dev/null'
 }
+if [ -n "$router" ]; then relay; fi
 connect 02:00:00:00:00:07 2001:db8:7::50 printer-07.lab.test
 attest
+if [ -n "$router" ]; then
+ docker exec "$server" sh -ec '. /run/six.sh; ZONECTL_SITE=$six zonectl refresh /run/plan6.csv | jq -e ".Snapshot.Network.Relays==[\"2001:db8:7::1\"] and any(.Findings[]; .Problem|contains(\"through a relay\"))" >/dev/null'
+ docker exec "$router" sh -ec 'grep -q "Relaying Renew from" /run/relay6.log; pid=$(cat /run/relay6.pid); test "$(cat /proc/$pid/comm)" = dhcrelay; kill -TERM "$pid"'
+ # DHCPv6 renews through the relay, so an outage stops renewal. The lease and
+ # the names must survive it.
+ docker exec "$device" sh -ec '
+  sleep 2; before=$(grep -cE "^(RENEW6|REBIND6) " /run/device6); sleep 25
+  test "$(grep -cE "^(RENEW6|REBIND6) " /run/device6)" = "$before"
+  ip -6 addr show dev lan0 | grep -q "2001:db8:7::50/128"
+  test "$(dig -6 +short +tries=1 +time=3 @2001:db8:7::10 printer-07.lab.test AAAA)" = 2001:db8:7::50
+  echo "$before" >/run/before'
+ docker exec "$server" sh -ec '. /run/six.sh; ZONECTL_SITE=$six zonectl device printer-07-six | jq -e ".Complete and .Drift==[]" >/dev/null'
+ relay
+ docker exec "$device" sh -ec '
+  for i in $(seq 1 40); do if [ "$(grep -cE "^(RENEW6|REBIND6) 2001:db8:7::50 " /run/device6)" -gt "$(cat /run/before)" ]; then exit 0; fi; sleep 1; done
+  tail -15 /run/device6.log; exit 1'
+ echo 'PASS a 25 second relay outage stopped renewals but not the lease, and the device renewed again afterwards'
+fi
 echo 'PASS a stock DHCPv6 client received the reserved address, renewed it, resolved both ways and was verified'
 phase retired <<'INNER'
 . /run/six.sh
@@ -119,7 +160,7 @@ test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
 ZONECTL_SITE=$four zonectl device printer-07-001 | jq -e '.Complete and .Drift==[]' >/dev/null
 echo 'PASS retiring IPv6 kept the live lease on hold and left the IPv4 record and its checks alone'
 INNER
-docker exec "$device" sh -ec 'for f in $(grep -lsx dhclient /proc/[0-9]*/comm); do p=${f#/proc/}; kill -KILL "${p%/comm}"; done; ip addr flush dev ddi0'
+docker exec "$device" sh -ec 'for f in $(grep -lsx dhclient /proc/[0-9]*/comm); do p=${f#/proc/}; kill -KILL "${p%/comm}"; done; ip addr flush dev "$1"' sh "$port"
 phase reused <<'INNER'
 . /run/six.sh
 export ZONECTL_SITE=$six

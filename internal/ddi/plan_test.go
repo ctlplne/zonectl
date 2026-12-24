@@ -1,6 +1,7 @@
 package ddi
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,10 +37,17 @@ func TestPropose(t *testing.T) {
 	}
 	s.Network.Relays = nil
 	s.Network.Classes = []ClientClass{{Name: "LabPrint"}}
-	if _, err := try(); err == nil {
-		t.Fatal("managed grant ignored class policy")
+	if beside, err := try(); err != nil || !strings.HasSuffix(beside.Steps[1].After, "options from class LabPrint") {
+		t.Fatal("a class that only adds options stopped the change, or was not shown", beside.Steps, err)
 	}
-	s.Network.Classes = nil
+	if plan.Revalidate(s, r, existing, now) == nil {
+		t.Fatal("a class appeared after approval")
+	}
+	s.Network.Restricts = []string{"Kea drops the clients of class DROP"}
+	if _, err := try(); err == nil || !strings.Contains(err.Error(), "class DROP") {
+		t.Fatal("ignored a setting that can stop the device", err)
+	}
+	s.Network.Classes, s.Network.Restricts = nil, nil
 	existing = append(existing, plan.Claim)
 	if _, err := try(); err == nil {
 		t.Fatal("duplicate identity")

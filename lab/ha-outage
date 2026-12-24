@@ -71,13 +71,18 @@ case "$reason" in
 esac
 HOOK
 chmod 700 /run/extra-hook
+# Both stations share this guest with a third client. The kernel would send a
+# unicast renewal from the wrong interface, and the answer would miss them. They
+# renew by broadcast after 20 of 30 seconds, so they must retry often enough.
+# The client on ddi0 covers unicast renewal.
+echo 'backoff-cutoff 3;' >/run/extra.conf
 for n in 1 2;do
  dev="trial$n"
  ip link add link ddi0 name "$dev" address "02:00:00:00:01:0$n" type macvlan mode bridge
  ip link set "$dev" up
  : >/run/$dev.leases
  : >/run/$dev.records
- dhclient -4 -d -v -pf "/run/$dev.dhcp.pid" -lf "/run/$dev.leases" -sf /run/extra-hook "$dev" >"/run/$dev.log" 2>&1 &
+ dhclient -4 -d -v -pf "/run/$dev.dhcp.pid" -lf "/run/$dev.leases" -cf /run/extra.conf -sf /run/extra-hook "$dev" >"/run/$dev.log" 2>&1 &
  echo $! >"/run/$dev.pid"
 done
 test -z "$(ip route show default)"
@@ -106,6 +111,8 @@ for dev in trial1 trial2;do
  for action in BOUND RENEW;do
   grep -Eq "^$action 192[.]0[.]2[.]1[0-4][0-9] 192[.]0[.]2[.]11 192[.]0[.]2[.]10 " /run/$dev.records
  done
+ test "$(grep -c "^BOUND " /run/$dev.records)" = 1
+ test "$(sed -n "s/^DHCPACK of .* from //p" /run/$dev.log | sort -u)" = 192.0.2.11
 done
 test "$(awk '/^BOUND/{print $2}' /run/trial1.records /run/trial2.records | sort -u | wc -l)" = 2
 test -z "$(ip route show default)"

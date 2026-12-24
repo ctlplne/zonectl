@@ -7,9 +7,10 @@ cd "$(dirname "$0")/.."
 server=zonectl-ddi-service
 device=zonectl-ddi-device
 bind=zonectl-ddi-bind
-image=internetsystemsconsortium/bind9@sha256:978201d91548ec63c3b1c1befd5e6a3c9fa127f79f9058fd82d8e3493fe90ce1
+# Native Debian BIND 9.18. The ISC 9.20 image runs too where Docker can run amd64.
+image=${ZONECTL_BIND_IMAGE:-zonectl-lab:bind-9.18}
 phase(){ { cat; echo "echo $1 >/run/move-phase"; } | docker exec -i "$server" sh -es; test "$(docker exec "$server" cat /run/move-phase)" = "$1"; }
-docker run -d --rm --pull never --platform linux/amd64 --name "$bind" --label org.zonectl.lab=isolated-v1 \
+docker run -d --rm --pull never --name "$bind" --label org.zonectl.lab=isolated-v1 \
  --network "container:$server" --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
  --entrypoint sleep "$image" 3600 >/dev/null
 docker exec -i "$bind" sh -es <<'INNER'

@@ -51,13 +51,61 @@ type relay4 struct {
 	Addresses []string `json:"ip-addresses"`
 	Legacy    string   `json:"ip-address"`
 }
+
+// hostRules decide whether Kea looks at the reservations of a subnet at all.
+// Each level can set them, and the most specific one counts.
+type hostRules struct {
+	InSubnet *bool  `json:"reservations-in-subnet"`
+	Mode     string `json:"reservation-mode"`
+}
+
+func (r hostRules) over(use bool) bool {
+	if r.InSubnet != nil {
+		return *r.InSubnet
+	}
+	if r.Mode != "" {
+		return r.Mode == "all" || r.Mode == "out-of-pool"
+	}
+	return use
+}
+
+// class4 keeps the names of the keys that zonectl does not know.
+type class4 struct {
+	Name    string
+	Options []option4 `json:"option-data"`
+	Other   []string  `json:"-"`
+}
+
+func (c *class4) UnmarshalJSON(b []byte) error {
+	type plain class4
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(b, (*plain)(c)); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return err
+	}
+	for _, k := range slices.Sorted(maps.Keys(keys)) {
+		switch k {
+		case "name", "test", "option-data", "option-def", "only-if-required", "next-server", "server-hostname", "boot-file-name", "user-context", "comment":
+		default:
+			c.Other = append(c.Other, k)
+		}
+	}
+	return nil
+}
+
 type network4 struct {
+	hostRules
+	Guard   string `json:"client-class"`
 	Name    string
 	Options []option4 `json:"option-data"`
 	Relay   relay4
 	Subnets []subnet4 `json:"subnet4"`
 }
 type subnet4 struct {
+	hostRules
+	Guard        string    `json:"client-class"`
 	Lifetime     int       `json:"valid-lifetime"`
 	Renew        int       `json:"renew-timer"`
 	Rebind       int       `json:"rebind-timer"`
@@ -88,15 +136,14 @@ type Config4 struct {
 		DDNS struct {
 			Enabled *bool `json:"enable-updates"`
 		} `json:"dhcp-ddns"`
-		Hooks   []hook4 `json:"hooks-libraries"`
-		Classes []struct {
-			Name    string
-			Options []option4 `json:"option-data"`
-		} `json:"client-classes"`
-		Subnets []subnet4  `json:"subnet4"`
-		Shared  []network4 `json:"shared-networks"`
-		Options []option4  `json:"option-data"`
-		Global  []any      `json:"reservations"`
+		Hooks []hook4 `json:"hooks-libraries"`
+		hostRules
+		Identifiers []string   `json:"host-reservation-identifiers"`
+		Classes     []class4   `json:"client-classes"`
+		Subnets     []subnet4  `json:"subnet4"`
+		Shared      []network4 `json:"shared-networks"`
+		Options     []option4  `json:"option-data"`
+		Global      []any      `json:"reservations"`
 	}
 }
 type LeaseList struct {
@@ -541,7 +588,50 @@ func (conf Config4) policy(in network4, sub subnet4, d *ddi.DHCP) error {
 		classes[class.Name] = true
 		d.Classes = append(d.Classes, ddi.ClientClass{Name: class.Name, Options: options4(class.Options)})
 	}
+	d.Restricts = conf.restricts(in, sub)
 	return nil
+}
+
+// restricts lists every setting that can keep Kea from serving a reserved
+// device as planned. A class that only adds other options is no obstacle.
+func (conf Config4) restricts(in network4, sub subnet4) (out []string) {
+	if !sub.over(in.over(conf.Dhcp4.over(true))) {
+		out = append(out, "Kea ignores the reservations of this subnet")
+	}
+	id := "hw-address"
+	if strings.Contains(sub.Subnet, ":") {
+		id = "duid"
+	}
+	if list := conf.Dhcp4.Identifiers; len(list) > 0 && !slices.Contains(list, id) {
+		out = append(out, "Kea does not look up reservations by "+id)
+	}
+	for _, guard := range []string{sub.Guard, in.Guard} {
+		if guard != "" {
+			out = append(out, "Kea serves this subnet only to clients of class "+guard)
+		}
+	}
+	// Options of the subnet win over those of a class. Options from any other
+	// level may not.
+	own := options4(sub.Options)
+	for _, class := range conf.Dhcp4.Classes {
+		if class.Name == "DROP" {
+			out = append(out, "Kea drops the clients of class DROP")
+		}
+		for _, k := range class.Other {
+			out = append(out, "Class "+class.Name+" sets "+k)
+		}
+		for _, o := range class.Options {
+			switch o.Name {
+			case "":
+				out = append(out, "Class "+class.Name+" sets an option without a name")
+			case "domain-name", "domain-name-servers", "dns-servers", "domain-search":
+				if own[o.Name] == "" {
+					out = append(out, "Class "+class.Name+" can replace "+o.Name)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (c Config) Leases(ctx context.Context) ([]ddi.Lease, error) {

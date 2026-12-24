@@ -1,0 +1,2 @@
+FROM zonectl-lab:bookworm
+RUN test -x /usr/sbin/policy-rc.d && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bind9=1:9.18.* procps && apt-get clean && rm -rf /var/lib/apt/lists/* /etc/bind/rndc.key

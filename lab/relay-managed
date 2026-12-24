@@ -9,7 +9,7 @@ test "$(docker network inspect --format '{{index .Labels "org.zonectl.relay"}}' 
 router=zonectl-ddi-device
 leaf=zonectl-ddi-downstream
 server=zonectl-ddi-service
-docker exec "$server" sh -ec 'jq -e ".Execution.Exclusive==true" /run/zc/config >/dev/null; jq -e ".Dhcp4|has(\"client-classes\")|not" /run/kea/kea.conf >/dev/null'
+docker exec "$server" sh -ec 'jq -e ".Execution.Exclusive==true" /run/zc/config >/dev/null; jq -e ".Dhcp4[\"client-classes\"][0].name==\"LabPrint\"" /run/kea/kea.conf >/dev/null'
 if [ "${1:-}" = shared ]; then
  docker exec -i "$server" sh -es <<'INNER'
 umask 077
@@ -42,19 +42,26 @@ relay(){
  docker exec "$router" sh -ec 'test "$(cat /proc/$(cat /run/relay.pid)/comm)" = dhcrelay || { tail /run/relay.log; exit 1; }'
 }
 unplug(){ docker exec "$leaf" sh -ec 'pid=$(cat /run/station.pid); test "$(cat /proc/$pid/comm)" = dhclient; kill -KILL "$pid"; rm /run/station.pid; ip -4 address flush dev lan0'; }
-# Arguments: MAC NAME. The device must get .50 through the relay, then renew.
+# Arguments: MAC NAME VENDOR NTP. The device must get .50 through the relay with
+# this NTP option, then renew.
 station(){
+ plug "$1" "$3"
+ docker exec "$leaf" sh -c 'echo "$1" >/run/station.ntp' sh "$4"
+ renewed 0 "$2"
+}
+plug(){
  docker exec "$leaf" sh -ec '
   test ! -f /run/station.pid
   ip -4 address flush dev lan0; ip link set lan0 down; ip link set lan0 address "$1"; ip link set lan0 up
-  : >/run/relayed; : >/run/station.leases' sh "$1"
- docker exec -d "$leaf" sh -ec 'echo $$ >/run/station.pid; exec dhclient -4 -d -v -pf /run/leaf.pid -lf /run/station.leases -sf /run/relay-hook lan0 >/run/station.log 2>&1'
- renewed 0 "$2"
+  : >/run/relayed; : >/run/station.leases
+  printf "send vendor-class-identifier \"%s\";\nalso request ntp-servers;\n" "$2" >/run/station.conf' sh "$1" "$2"
+ docker exec -d "$leaf" sh -ec 'echo $$ >/run/station.pid; exec dhclient -4 -d -v -pf /run/leaf.pid -lf /run/station.leases -cf /run/station.conf -sf /run/relay-hook lan0 >/run/station.log 2>&1'
 }
 renewed(){
  docker exec "$leaf" sh -ec '
+  ntp=$(cat /run/station.ntp)
   for n in $(seq 1 60); do
-   at=$(grep "^RENEW 192.0.2.50 192.0.2.10 lab.test 192.0.2.1 none 198.18.0.1 " /run/relayed | tail -1 | cut -d" " -f8)
+   at=$(grep "^RENEW 192.0.2.50 192.0.2.10 lab.test 192.0.2.1 $ntp 198.18.0.1 " /run/relayed | tail -1 | cut -d" " -f8)
    if [ "${at:-0}" -gt "$1" ]; then break; fi
    sleep 1
   done
@@ -79,10 +86,73 @@ docker exec "$server" sh -ec '
  export ZONECTL_TOKEN_FILE=/run/zc/netops
  zonectl refresh /lab/plan.csv >/run/relayed-inventory
  jq -e ".Snapshot.Network.Relays==[\"192.0.2.1\"] and any(.Findings[]; .Problem|contains(\"through a relay\"))" /run/relayed-inventory >/dev/null'
+if [ -z "${1:-}" ]; then
+ # Change one Kea setting. zonectl must refuse a new device, and a real client
+ # with a reservation shows why.
+ kea(){
+  docker exec -i "$server" python3 - "$@" <<'INNER'
+import json, socket, sys
+def ask(command, args=None):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect('/run/kea/dhcp4.sock')
+    s.sendall(json.dumps({'command': command, **({'arguments': args} if args else {})}).encode())
+    raw = b''
+    while part := s.recv(65536): raw += part
+    out = json.loads(raw)
+    assert out['result'] == 0, out
+    return out.get('arguments')
+if sys.argv[1] == 'keep':
+    json.dump({'Dhcp4': ask('config-get')['Dhcp4']}, open('/run/kea/kept.json', 'w'))
+conf = json.load(open('/run/kea/kept.json'))
+at = conf['Dhcp4'] if sys.argv[1] == 'server' else conf['Dhcp4']['subnet4'][0]
+if len(sys.argv) > 3:
+    value = json.loads(sys.argv[3])
+    at[sys.argv[2]] = at.get(sys.argv[2], []) + value if isinstance(value, list) and sys.argv[2] == 'client-classes' else value
+if sys.argv[1] != 'keep':
+    ask('config-set', conf)
+INNER
+ }
+ refused(){
+  docker exec "$server" sh -ec '
+   if ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/x 2>&1; then echo "accepted despite: $1"; exit 1; fi
+   grep -q "$1" /run/x || { cat /run/x; exit 1; }' sh "$1"
+ }
+ got(){
+  docker exec "$leaf" sh -ec '
+   for n in $(seq 1 25); do if grep -q "^BOUND " /run/relayed; then break; fi; sleep 1; done
+   address=$(grep "^BOUND " /run/relayed | tail -1 | cut -d" " -f2)
+   case "${address:-nothing}" in $1) ;; *) echo "expected $1, got ${address:-nothing}"; tail -15 /run/station.log; exit 1;; esac' sh "$1"
+ }
+ relay
+ kea keep
+ kea subnet reservations-in-subnet false
+ refused 'ignores the reservations of this subnet'
+ plug 02:00:00:00:00:45 zonectl-other
+ got '192.0.2.1[0-4][0-9]'
+ unplug
+ echo 'PASS Kea gave a reserved device a pool address, and zonectl refuses new devices under that setting'
+ kea subnet client-class '"LabPrint"'
+ refused 'only to clients of class LabPrint'
+ plug 02:00:00:00:00:45 zonectl-other
+ got nothing
+ unplug
+ kea server client-classes '[{"name":"DROP","test":"option[60].text == '"'zonectl-other'"'"}]'
+ refused 'drops the clients of class DROP'
+ plug 02:00:00:00:00:45 zonectl-other
+ got nothing
+ unplug
+ echo 'PASS a class restriction and the DROP class each left a reserved device without an address, and zonectl refuses both'
+ kea restore
+ plug 02:00:00:00:00:45 zonectl-print
+ got 192.0.2.46
+ unplug
+ docker exec "$router" sh -ec 'pid=$(cat /run/relay.pid); test "$(cat /proc/$pid/comm)" = dhcrelay; kill -TERM "$pid"; rm /run/relay.pid'
+fi
 ./lab/execute interrupt
-echo 'PASS interrupted change completed on a relayed subnet'
+docker exec "$server" sh -ec 'ZONECTL_TOKEN_FILE=/run/zc/netops zonectl changes | jq -e ".[0].Plan.Steps[1].After|endswith(\"Kea may add options from class LabPrint\")" >/dev/null'
+echo 'PASS interrupted change completed on a relayed subnet, and the approver saw the client class'
 relay
-station 02:00:00:00:00:07 printer-07.lab.test
+station 02:00:00:00:00:07 printer-07.lab.test zonectl-print 192.0.2.10
+echo 'PASS the class added its NTP option and could not replace the domain name of the subnet'
 docker exec "$router" sh -ec 'grep -q "Forwarded BOOTREQUEST for 02:00:00:00:00:07 to 198.18.0.1" /run/relay.log; grep -q "BOOTREPLY giaddr: 192.0.2.1" /run/relay.log'
 attest
 echo 'PASS a stock client behind the relay leased, renewed and resolved .50, and its report verified the change'
@@ -111,7 +181,7 @@ zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
 echo reused >/run/relay-phase
 INNER
 test "$(docker exec "$server" cat /run/relay-phase)" = reused
-station 02:00:00:00:00:08 printer-08.lab.test
+station 02:00:00:00:00:08 printer-08.lab.test zonectl-other none
 attest
 echo 'PASS after the hold, a different device behind the relay received .50 and was verified'
 if [ "${1:-}" = shared ]; then

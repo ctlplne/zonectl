@@ -1,0 +1,21 @@
+#!/bin/sh
+# Restart Kea from its saved files. Run after ./lab/execute, before a client.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+docker exec -i zonectl-ddi-service sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+pid=$(cat /run/kea.pid); test "$(cat /proc/$pid/comm)" = kea-dhcp4; kill -KILL "$pid"
+for i in $(seq 1 10); do if [ ! -d "/proc/$pid" ] || grep -q '^State:.Z' "/proc/$pid/status"; then break; fi; sleep 1; done
+zonectl device printer-07-001 | jq -e '.Complete==false and .Drift==[]' >/dev/null
+# No init reaps the dead process in this guest, so its stale PID file would stop
+# the next start.
+if [ -d "/proc/$pid" ]; then grep -q '^State:.Z' "/proc/$pid/status"; fi
+rm -f /run/kea/dhcp4.sock /run/kea/dhcp4.sock.lock /run/kea/kea.kea-dhcp4.pid
+kea-dhcp4 -c /run/kea/kea.conf >>/run/kea.log 2>&1 &
+echo $! >/run/kea.pid
+for i in $(seq 1 20); do if [ -S /run/kea/dhcp4.sock ]; then break; fi; sleep 1; done
+chmod 600 /run/kea/dhcp4.sock
+zonectl device printer-07-001 | jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
+echo 'PASS a killed Kea was reported as unknown, and after a cold start the reservation was still there'
+INNER

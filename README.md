@@ -209,7 +209,7 @@ For the full lifecycle, start from a clean site and make BIND its only authority
 ./lab/reuse
 ```
 
-On another clean site, `./lab/bind-managed race` adds a rival record between zonectl's read and its update. `./lab/browser journey` also works after `./lab/bind-managed start`. Finish each run with `./lab/run clean`. The labs use the pinned ISC BIND 9.20 image, which must already be present. BIND shares the service guest's network namespace and listens only on the overlay address.
+On another clean site, `./lab/bind-managed race` adds a rival record between zonectl's read and its update. `./lab/browser journey` also works after `./lab/bind-managed start`. Finish each run with `./lab/run clean`. Build their image first with `docker build --pull=false -t zonectl-lab:bind-9.18 - < lab/Dockerfile.bind`. To use another BIND, name its image in `ZONECTL_BIND_IMAGE`. ISC's 9.20 image was tested as well. It is built for amd64 only. BIND shares the service guest's network namespace and listens only on the overlay address.
 
 ## Connect cloud DNS
 
@@ -665,7 +665,16 @@ The three private guests are a server, a router running dhcrelay and a station. 
 
 A client in the LabPrint class receives its MAC reservation, subnet router and DNS options and a class-specific NTP address. With the relay stopped, this client still has a route for unicast renewal. A second client on the same segment must wait for the relay before it can discover a server. Its dynamic lease lacks the NTP option. These results describe the two observed clients. An option in configuration cannot prove that other clients received it.
 
-Review **DHCP relay and client policy** or the Relays, Classes and Options fields in the saved network snapshot. The connector shows selected options, with subnet values replacing inherited global ones. It omits classification expressions and unrelated option contents. Client classes disable device changes, because a class can drop a client or change what it receives. A relay address alone does not. Configuration export flags both for manual migration, and the synthetic restore refuses these profiles. Class and host option precedence are pending.
+Review **DHCP relay and client policy** or the Relays, Classes and Options fields in the saved network snapshot. The connector shows selected options, with subnet values replacing inherited global ones. It omits classification expressions and unrelated option contents. Configuration export flags relays and classes for manual migration, and the synthetic restore refuses these profiles.
+
+A class that only adds options does not stop device changes. The approver sees its name in the plan, because zonectl does not evaluate class tests. Any setting that can keep Kea from serving a reserved device as planned blocks new devices, and the refusal names it:
+
+- `reservations-in-subnet` is off, or an older `reservation-mode` ignores the subnet's reservations
+- `host-reservation-identifiers` leaves out the MAC address, or the DUID for DHCPv6
+- `client-class` limits the subnet or its shared network to some clients
+- a class named `DROP`
+- a class that sets lease times or anything zonectl does not know
+- a class that sets DNS servers or a domain name which the subnet itself does not set
 
 ### Change a relayed subnet
 
@@ -677,7 +686,9 @@ Kea cannot show whether a relay works, so verify each change with a client on th
 ./lab/run clean
 ```
 
-The device behind the relay leases, renews and verifies its address, keeps renewing while the relay is down, and is later replaced by a second device on the same address.
+The device behind the relay leases, renews and verifies its address, keeps renewing while the relay is down, and is later replaced by a second device on the same address. Before that, the lab switches on settings that keep Kea from serving a reserved device, shows the effect on a real client and checks that zonectl refuses new devices.
+
+For DHCPv6, run `./lab/run relay-managed` and then `./lab/ipv6 relay` on another clean lab. A DHCPv6 client normally renews through the relay, so a relay that stays down past the lease time costs the device its address.
 
 ## Dual-stack observation
 

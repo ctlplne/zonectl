@@ -18,7 +18,7 @@ case "${1:-}" in
  dual|managed6) image=zonectl-lab:dual ;;
  routed) image=zonectl-lab:dual;topology=routed ;;
  ha|ha-decline) image=zonectl-lab:ha-2.2.0-6;topology=ha ;;
- relay|relay-managed) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward=net.ipv4.ip_forward=1 ;;
+ relay|relay-managed) image=zonectl-lab:relay4-4.4.3-p1-2;topology=routed;relay=yes;forward="net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1" ;;
 esac
 if [ "${1:-}" = clean ]; then
  for c in zonectl-ddi-office zonectl-ddi-login zonectl-ddi-netbox zonectl-ddi-netbox-db zonectl-ddi-netbox-cache zonectl-ddi-bind zonectl-ddi-desk "$leaf" "$client" "$server"; do
@@ -85,7 +85,7 @@ if [ "$topology" = ha ];then
  docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 --cap-add NET_ADMIN -v "$monitor:/run/ha-monitor" "$image"
 elif [ "$topology" = routed ];then
  docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
-  --sysctl "$forward" --cap-add NET_ADMIN "$image"
+  --sysctl $forward --cap-add NET_ADMIN "$image"
  docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 \
   --cap-add NET_ADMIN "$image"
 else

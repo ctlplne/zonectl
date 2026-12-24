@@ -112,10 +112,10 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if s.Network.HA != nil || s.Peer != nil {
 		return plan, errors.New("redundant DHCP is read-only")
 	}
-	// A MAC reservation applies the same way behind a relay. A class can drop a
-	// client or change what it receives, so those subnets stay read-only.
-	if len(s.Network.Classes) > 0 {
-		return plan, errors.New("this client class policy is read-only")
+	// A reservation applies the same way behind a relay, and beside a class that
+	// only adds options.
+	if len(s.Network.Restricts) > 0 {
+		return plan, errors.New("a reserved device might not be served here. " + strings.Join(s.Network.Restricts, ". "))
 	}
 	lo, hi, err := delegated.Addresses(s.Scope, s.Network.Pools)
 	if err != nil {
@@ -199,12 +199,25 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 			Prerequisites: s.prerequisites(delegated, name, rev, rules),
 			Steps: []Step{
 				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},
-				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, "."), "Remove only the matching reservation. Keep any live lease on hold."},
+				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, ".") + s.Network.mayAdd(), "Remove only the matching reservation. Keep any live lease on hold."},
 				{s.ZoneSource(), name + " " + typ, "absent", fmt.Sprintf("%s TTL %d", addr, PublishTTL), "Remove only this " + typ + " value after readback."},
 				{s.ZoneSource(), rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, PublishTTL), "Remove only this PTR value after readback."},
 			}}, nil
 	}
 	return plan, errors.New("no eligible address in the reservation range")
+}
+
+// mayAdd tells the approver which classes could add options for this device.
+// zonectl never evaluates their tests.
+func (d DHCP) mayAdd() string {
+	var out []string
+	for _, c := range d.Classes {
+		out = append(out, c.Name)
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return ". Kea may add options from class " + strings.Join(out, ", ")
 }
 
 // governs reports whether a delegation, DNAME or wildcard controls this name.

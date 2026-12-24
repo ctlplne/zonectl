@@ -65,7 +65,7 @@ END
 fi
 six=
 # PowerDNS caches its list of zones, so every zone must exist before it starts.
-if [ "${DUAL:-no}$MANAGED" = yesyes ];then six=0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa;fi
+if [ "$MANAGED" = yes ] && { [ "${DUAL:-no}" = yes ] || [ "${RELAY:-no}" = yes ]; };then six=0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa;fi
 for zone in lab.test 2.0.192.in-addr.arpa $six; do
  pdnsutil --config-dir=/run/pdns create-zone "$zone" ns.lab.test
  if [ "${REPLICAS:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-kind "$zone" primary;fi
@@ -114,7 +114,7 @@ if [ "${RELAY:-no}" = yes ];then
   .["client-classes"]=[{"name":"LabPrint","test":"option[60].text == \u0027zonectl-print\u0027","option-data":[{"name":"ntp-servers","data":"192.0.2.10"}]}] |
   .subnet4[0].relay={"ip-addresses":["192.0.2.1"]} |
   .subnet4[0]["option-data"]+=[{"name":"routers","data":"192.0.2.1"}] |
-  if env.MANAGED=="yes" then del(.["client-classes"]) else . end
+  if env.MANAGED=="yes" then .["client-classes"][0]["option-data"]+=[{"name":"domain-name","data":"wrong.test"}] else . end
  )' /run/kea/kea.conf >/run/kea/relayed.conf
  mv /run/kea/relayed.conf /run/kea/kea.conf
  kea-dhcp4 -t /run/kea/kea.conf >/run/test4.log 2>&1 || { tail /run/test4.log;exit 1; }
