@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install, upgrade, roll back and remove the chart on a disposable Kubernetes
-# node with no route out. Needs docker, kind, helm and kubectl. The node and
+# node with no route out. Needs docker, kind, helm, kubectl and go. The node and
 # PostgreSQL images must be present. Run make image and make chart first.
 set -eu
 umask 077
@@ -16,11 +16,14 @@ chart=build/chart/$(awk '{print $2}' build/chart/SHA256SUMS)
 for i in "$node_image" "$pg_image" "$image"; do docker image inspect "$i" >/dev/null; done
 if docker inspect "$node" >/dev/null 2>&1 || docker network inspect "$net" >/dev/null 2>&1; then echo "An earlier $name run is still present." >&2; exit 1; fi
 work=$(mktemp -d build/helm-XXXXXX)
+go build -trimpath -o "$work/zonectl" ./cmd/zonectl
 relay=
 cleanup(){
  if [ -n "$relay" ]; then kill "$relay" 2>/dev/null || true; fi
  docker rm -f -v "$node" >/dev/null 2>&1 || true
  if [ "$(docker network inspect --format '{{index .Labels "org.zonectl.lab"}}' "$net" 2>/dev/null)" = helm-v1 ]; then docker network rm "$net" >/dev/null; fi
+ # zonectl-helm-new:lab is the only name of the release image. Removing it would
+ # delete that image, so it stays.
  docker image rm zonectl-helm-postgres:lab zonectl-helm-old:lab >/dev/null 2>&1 || true
  rm -r "${work:?}"
 }
@@ -59,8 +62,8 @@ docker tag "$pg_image" zonectl-helm-postgres:lab
 load zonectl-helm-postgres:lab
 # An older image with the same program and another digest stands in for the
 # previous release.
-printf 'FROM %s\nLABEL org.zonectl.test=previous\n' "$image" | docker build -q --network none --pull=false --provenance=false -t zonectl-helm-old:lab - >/dev/null
 docker tag "$image" zonectl-helm-new:lab
+printf 'FROM zonectl-helm-new:lab\nLABEL org.zonectl.test=previous\n' | docker build -q --network none --pull=false --provenance=false -t zonectl-helm-old:lab - >/dev/null
 digest(){ # Load an image and print the manifest digest the runtime resolves.
  load "$1"
  d=$(docker exec "$node" ctr -n k8s.io images ls "name==docker.io/library/$1" | awk 'NR==2{print $3}')
@@ -68,7 +71,6 @@ digest(){ # Load an image and print the manifest digest the runtime resolves.
  echo "$d"
 }
 old=$(digest zonectl-helm-old:lab); new=$(digest zonectl-helm-new:lab)
-docker image rm zonectl-helm-new:lab >/dev/null
 test "$old" != "$new"
 kubectl create namespace zonectl >/dev/null
 db=10.96.0.50
@@ -116,7 +118,7 @@ docker run --rm --pull never --network none "$image" schema | sql >/dev/null
 # Plain connections must be refused, or verify-full would prove little.
 sql -c "ALTER SYSTEM SET password_encryption='scram-sha-256'" >/dev/null
 k exec deployment/postgres -- sh -ec 'sed -i "s/^host all all all .*/hostssl all all all scram-sha-256/" /data/pg/pg_hba.conf; psql -qX -U postgres -c "SELECT pg_reload_conf()" >/dev/null'
-build/zonectl init examples/site.json "$work/site" >/dev/null
+"$work/zonectl" init examples/site.json "$work/site" >/dev/null
 secret(){ # NAME
  { printf 'host=%s user=zonectl_runtime dbname=zonectl sslmode=verify-full sslrootcert=/etc/zonectl/db-ca.crt password=' "$db"; cat "$work/runtime"; } >"$work/database"
  k create secret generic "$1" --from-file=server.json="$work/site/server.json" --from-file=db-ca.crt="$work/ca.crt" --from-file=database="$work/database" >/dev/null

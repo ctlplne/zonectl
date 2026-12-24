@@ -36,7 +36,11 @@ resource "zonectl_device" "p$1" {
 }
 END
 }
-head='terraform { required_providers { zonectl = { source = "ctlplne/zonectl" } } }
+head='terraform {
+  required_providers {
+    zonectl = { source = "ctlplne/zonectl" }
+  }
+}
 provider "zonectl" { token_file = "token" }'
 write(){ { echo "$head"; cat; } >main.tf; }
 in_lab(){ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es; }
