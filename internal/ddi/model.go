@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,14 +123,30 @@ func (s Scope) Validate() error {
 	p, e := netip.ParsePrefix(s.Prefix)
 	z, ze := Host(s.Zone)
 	r, re := Host(s.Reverse)
-	if s.Tenant == "" || s.Site == "" || s.Domain == "" || s.View == "" || s.SubnetID <= 0 || e != nil || p.Masked() != p || !p.Addr().Is4() || p.Bits() != 24 || ze != nil || re != nil || z != s.Zone || r != s.Reverse {
-		return errors.New("require a named site, view, tenant, routing domain, IPv4 /24, subnet ID and canonical zones")
+	if s.Tenant == "" || s.Site == "" || s.Domain == "" || s.View == "" || s.SubnetID <= 0 || e != nil || p.Masked() != p || !p.Addr().Is4() || p.Bits() < 16 || p.Bits() > 30 || ze != nil || re != nil || z != s.Zone || r != s.Reverse {
+		return errors.New("require a named site, view, tenant, routing domain, IPv4 prefix from /16 to /30, subnet ID and canonical zones")
 	}
-	want, _ := dns.ReverseAddr(p.Addr().String())
-	if "0."+r != want {
-		return errors.New("reverse zone does not match prefix")
+	if !coversReverse(r, p) {
+		return errors.New("reverse zone must contain the reverse name of every address in the prefix")
 	}
 	return nil
+}
+
+// coversReverse accepts an in-addr.arpa zone on an octet boundary at or above
+// the prefix, such as 2.0.192 for a /26 or 0.10 for a /22.
+func coversReverse(zone string, p netip.Prefix) bool {
+	labels, ok := strings.CutSuffix(zone, ".in-addr.arpa.")
+	octets := strings.Split(labels, ".")
+	if !ok || len(octets)*8 > p.Bits() {
+		return false
+	}
+	addr := p.Addr().As4()
+	for i, o := range octets {
+		if o != strconv.Itoa(int(addr[len(octets)-1-i])) {
+			return false
+		}
+	}
+	return true
 }
 func (s Scope) InZone(name string) bool { return strings.HasSuffix(name, "."+s.Zone) }
 func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {

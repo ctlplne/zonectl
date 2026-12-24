@@ -10,7 +10,7 @@ Use Go 1.26, Node with npm and Docker with support for isolated internal bridges
 
 The API listens on 127.0.0.1 port 8771 in the service namespace. Use a protected local token file with `ZONECTL_TOKEN_FILE`. Commands are `zonectl inventory`, `zonectl preview plan.csv`, `zonectl refresh plan.csv` and `zonectl history`. Preview compares a CSV with live providers. Refresh records a snapshot in PostgreSQL. The fixture in lab/plan.csv is synthetic.
 
-This early adapter requires a dedicated Kea DHCPv4 instance, one /24 and its matching reverse zone. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
+Each site covers one IPv4 subnet from /16 to /30 and a reverse zone that contains it. See [Run several sites](#run-several-sites) for shared Kea servers. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
 
 For an offline Linux evaluation see the [package and rollback guide](packaging/README.md). Run `make bundle` for the tarball or `make deb` for the Debian package after building the lab image. Test installation and removal with `./lab/package`. The package only contains the management tools and operator materials.
 
@@ -65,9 +65,44 @@ To add tags, append a fifth column called `tags` to the CSV. Use up to 32 space-
 
 Run `./lab/search` after `./lab/browser journey` to check direct and related results, preview isolation, keyboard navigation and disconnect. Follow with `./lab/export`, `./lab/proof`, `./lab/run clean` and `./lab/restore` to compare the tagged plan after a clean reconstruction.
 
+## Run several sites
+
+One zonectl process can serve up to 64 sites. A site is one IPv4 subnet with its forward zone, reverse zone and view. Create each site with `zonectl init` in its own directory, then pass every configuration to one command.
+
+```sh
+zonectl serve bench/server.json annex/server.json
+```
+
+A token works on every site that lists its digest, and it can have a different role on each. To let one person use several sites, copy their entry from `Users` in one `server.json` to the others with the same `ID`. In the console, choose the **Site** at the top. For the CLI, find the ID with `zonectl sites` and set it.
+
+```sh
+zonectl sites
+export ZONECTL_SITE=0123456789ab
+```
+
+API clients send the same ID in the `Zonectl-Site` header. A token never sees sites that do not list it. The server refuses to start if one token would serve two tenants or two people, or if two sites could change the same addresses.
+
+Each site handles three requests at a time and queues the rest, so a slow provider at one site does not hold up the others. The database pool grows with the number of sites. To set your own limit, add `pool_max_conns` to `ZONECTL_DB`.
+
+### Prefixes and reverse zones
+
+The subnet can be any IPv4 prefix from /16 to /30. Its reverse zone must contain the reverse name of every address, so a /22 inside 198.18.0.0/16 can use `18.198.in-addr.arpa.` but not `32.18.198.in-addr.arpa.`. zonectl does not offer an address whose reverse name is delegated to another zone, and it does not publish names under a delegation or wildcard.
+
+### Share a Kea server
+
+Kea can hold other subnets besides the one this site manages. zonectl finds its subnet by ID and prefix, shows the options it inherits from the global settings and leaves other subnets as they are. It stops if another subnet repeats the ID or overlaps the prefix, if its own subnet is inside a shared network, or if Kea has global reservations.
+
+Kea replaces its whole configuration on every write and has no version check. All sites that write to one Kea server must therefore use the same `Lock` file, and no other tool may write to that server while zonectl has a grant. If the configuration changes between zonectl's read and its write, zonectl normally stops, but a very small window remains.
+
+### What invalidates an approval
+
+Approval covers the address, name, device, delegated range, DHCP settings of the subnet and the zone's own SOA and NS records. Before each step, zonectl also checks for conflicts in the plan, leases, reservations and DNS. Changes to unrelated devices or records do not stop an approved change. Changes that were proposed with an earlier version keep the stricter rules they were approved with.
+
+Run `./lab/estate` after a fresh `./lab/run managed`. It serves three sites on one process, makes two changes at once on a shared Kea server and leases the address 198.18.32.255 in a /22 to a real client. Run `./lab/run clean` afterward.
+
 ## Use NetBox as the address plan
 
-If your team keeps addresses in NetBox, let NetBox own this site's plan. zonectl reads one IPv4 /24 from one NetBox VRF, compares it with DNS and DHCP, and never writes to NetBox. Add this object to the site profile before `zonectl init`, or see [the NetBox example profile](examples/site-netbox.json).
+If your team keeps addresses in NetBox, let NetBox own this site's plan. zonectl reads one IPv4 prefix from one NetBox VRF, compares it with DNS and DHCP, and never writes to NetBox. Add this object to the site profile before `zonectl init`, or see [the NetBox example profile](examples/site-netbox.json).
 
 ```json
 "NetBox": {"URL": "https://netbox.example", "TokenFile": "/run/zonectl/netbox.token", "CAFile": "/run/zonectl/netbox-ca.pem"}
@@ -91,7 +126,7 @@ zonectl netbox revision.json
 
 Saving reads NetBox again and stops if anything changed after your review. While NetBox owns the plan, you can preview a CSV but cannot save one.
 
-Requests, approvals and the first write of a change each read NetBox again. If NetBox is unreachable or differs from the saved plan, zonectl stops before changing anything. If the NetBox edit changes the imported devices, the proposal also needs a new request. A change that has already started can finish without NetBox. After verification the new device appears as **claim missing** until someone records it in NetBox.
+Requests, approvals and the first write of a change each read NetBox again. If NetBox is unreachable or differs from the saved plan, zonectl stops before changing anything. Read and save the plan again to continue. A pending change stays valid unless the edit takes its address, name or device. A change that has already started can finish without NetBox. After verification the new device appears as **claim missing** until someone records it in NetBox.
 
 Export works without NetBox. It contains the last saved read, the NetBox record IDs and every held record. Values of unmapped fields stay in NetBox.
 
@@ -132,7 +167,7 @@ In the server configuration, set the `Execution` grant as you would for PowerDNS
 
 Each update carries its own conditions, and BIND applies all of it or none of it. To publish, the name must have no records at all. To withdraw, the whole record set must still match the approved one. Then only the approved value is removed. If another writer changes the name first, BIND refuses the update and keeps their record. If a reply is lost, zonectl reads the zone again before it continues.
 
-A change in any other record of the two zones also stops a change that is in progress. A higher SOA serial alone does not. Zones that contain DNSKEY records are read-only for now.
+A higher SOA serial does not stop a change in progress. Zones that contain DNSKEY records are read-only for now.
 
 ### Rehearse it
 

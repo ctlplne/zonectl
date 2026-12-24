@@ -12,12 +12,14 @@ type InventoryReport = {Snapshot:{DNS?:string,ZoneUpdates?:boolean,Replication?:
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
+let site=''
+type SiteEntry={ID:string,Tenant:string,Site:string,Domain:string,View:string,Prefix:string,Zone:string,User:string,Role:string}
 let session=0
 let current:InventoryReport|undefined
 const message = (s:string)=>el('message').textContent=s
 async function api(path:string,body?:BodyInit):Promise<any>{
  const started=session
- const res=await fetch('/v1/'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token},body})
+ const res=await fetch('/v1/'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+token,...(site?{'Zonectl-Site':site}:{})},body})
  const data=await res.json()
  if(started!==session)throw Error("The previous session closed.")
  if(!res.ok)throw Error(String(data))
@@ -125,8 +127,7 @@ async function loadInventoryReport(path='inventory',body?:BodyInit){
   el('mode').textContent=path==='preview'?'Preview only. No changes saved.':'Read-only comparison. Missing observations do not establish availability.'
  }catch(e){message(String(e))}
 }
-el('login').onsubmit=e=>{
- e.preventDefault()
+function resetSite(){
  session++
  resetCapacity()
  resetSearch()
@@ -141,12 +142,41 @@ el('login').onsubmit=e=>{
  el('proposals').replaceChildren()
  el('mode').replaceChildren()
  el('scope').textContent='Local workspace'
+ current=undefined
+ el('workspace').hidden=true
+}
+// One token can serve several sites. Each choice clears the previous site's data.
+async function loadSites(){
+ site=''
+ el('site-choice').hidden=true
+ const choice=el('site') as HTMLSelectElement
+ choice.replaceChildren()
+ try{
+  const list=await api('sites') as SiteEntry[]
+  const many=new Set(list.map(s=>s.Tenant)).size>1
+  for(const s of list){
+   const option=document.createElement('option')
+   option.value=s.ID
+   option.textContent=[...(many?[s.Tenant]:[]),s.Site,s.Prefix,s.View,s.Role].join(' · ')
+   choice.append(option)
+  }
+  el('site-choice').hidden=list.length<2
+  if(list.length>1)site=list[0].ID
+  await loadInventoryReport()
+ }catch(e){message(String(e))}
+}
+el('site').onchange=()=>{
+ resetSite()
+ site=(el('site') as HTMLSelectElement).value
+ void loadInventoryReport()
+}
+el('login').onsubmit=e=>{
+ e.preventDefault()
+ resetSite()
  el('disconnect').hidden=false
  token=input('token').value
  input('token').value=''
- current=undefined
- el('workspace').hidden=true
- void loadInventoryReport()
+ void loadSites()
 }
 el('import').onsubmit=e=>{
  e.preventDefault()

@@ -1,0 +1,245 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"zonectl/internal/ddi"
+	"zonectl/internal/provider"
+	"zonectl/internal/store"
+	"zonectl/web"
+)
+
+// siteSlots bounds concurrent work per site. Provider reads hold a database
+// connection, so one stalled site must not use them all.
+const (
+	siteSlots = 3
+	maxSites  = 64
+	siteWait  = 20 * time.Second
+)
+
+// Estate serves several independent sites on one loopback listener. A token
+// only ever reaches the sites that list its digest.
+type Estate struct {
+	sites []*estateSite
+	ready func(context.Context) error
+}
+type estateSite struct {
+	*Server
+	id    string
+	slots chan struct{}
+}
+type siteEntry struct {
+	ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role string
+}
+
+func siteID(s ddi.Scope) string { return ddi.Fingerprint(s)[:12] }
+
+func loadServer(path string) (*Server, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var s Server
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(&s); err != nil {
+		return nil, err
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return nil, errors.New("unexpected trailing configuration")
+	}
+	if err = s.Provider.Validate(); err != nil {
+		return nil, err
+	}
+	// Refuse a grant that cannot work before anyone relies on it.
+	if s.Execution != (provider.Grant{}) {
+		if err = s.Provider.Manage(s.Execution); err != nil {
+			return nil, err
+		}
+	}
+	if len(s.Users) == 0 {
+		return nil, errors.New("no operators configured")
+	}
+	seen := map[string]bool{}
+	for _, u := range s.Users {
+		switch u.Role {
+		case "operator", "approver", "observer", "requester":
+		default:
+			return nil, errors.New("invalid role")
+		}
+		_, digestErr := hex.DecodeString(u.Digest)
+		if u.ID == "" || seen["id:"+u.ID] || len(u.Digest) != 64 || digestErr != nil || u.Digest != strings.ToLower(u.Digest) || seen[u.Digest] {
+			return nil, errors.New("invalid or duplicate identity")
+		}
+		seen["id:"+u.ID] = true
+		seen[u.Digest] = true
+	}
+	return &s, nil
+}
+
+// newEstate checks the rules that no single site can check for itself.
+func newEstate(servers []*Server) (*Estate, error) {
+	if len(servers) == 0 || len(servers) > maxSites {
+		return nil, fmt.Errorf("configure 1 to %d sites", maxSites)
+	}
+	e := &Estate{}
+	people := map[string][2]string{}
+	locks := map[string]string{}
+	for _, s := range servers {
+		a := s.Provider.Scope
+		p := netip.MustParsePrefix(a.Prefix)
+		for i, other := range e.sites {
+			b := other.Provider.Scope
+			if e.sites[i].id == siteID(a) {
+				return nil, fmt.Errorf("site %s is configured twice", a.Site)
+			}
+			// Two views of one subnet may be observed. Only one may change it.
+			if a.Tenant == b.Tenant && a.Domain == b.Domain && p.Overlaps(netip.MustParsePrefix(b.Prefix)) && s.Execution.Exclusive && other.Execution.Exclusive {
+				return nil, fmt.Errorf("sites %s and %s both change the same addresses", b.Site, a.Site)
+			}
+		}
+		for _, u := range s.Users {
+			who := [2]string{a.Tenant, u.ID}
+			if old, ok := people[u.Digest]; ok && old != who {
+				return nil, errors.New("one token cannot serve two tenants or two people")
+			}
+			people[u.Digest] = who
+		}
+		if g := s.Execution; g != (provider.Grant{}) {
+			// Kea replaces its whole configuration on a write.
+			if old, ok := locks[g.Socket]; ok && old != g.Lock {
+				return nil, errors.New("sites that write to one Kea server must share its lock file")
+			}
+			locks[g.Socket] = g.Lock
+		}
+		e.sites = append(e.sites, &estateSite{Server: s, id: siteID(a), slots: make(chan struct{}, siteSlots)})
+	}
+	return e, nil
+}
+
+func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.Host != endpoint {
+		http.Error(w, "use the loopback address", 400)
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+		web.Serve(w, r)
+		return
+	}
+	// Only the local process supervisor needs this one-bit status. Never
+	// include a scope, a connection failure, or an inventory payload.
+	if r.Method+" "+r.URL.Path == "GET /v1/ready" {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if e.ready == nil || e.ready(ctx) != nil {
+			send(w, 503, "unavailable")
+		} else {
+			send(w, 200, "ready")
+		}
+		return
+	}
+	var allowed []*estateSite
+	list := []siteEntry{}
+	for _, s := range e.sites {
+		if u, ok := s.user(r); ok {
+			c := s.Provider.Scope
+			allowed = append(allowed, s)
+			list = append(list, siteEntry{s.id, c.Tenant, c.Site, c.Domain, c.View, c.Prefix, c.Zone, u.ID, u.Role})
+		}
+	}
+	if len(allowed) == 0 {
+		send(w, 401, "Sign in with a valid token.")
+		return
+	}
+	if r.Method+" "+r.URL.Path == "GET /v1/sites" {
+		send(w, 200, list)
+		return
+	}
+	var site *estateSite
+	switch want := r.Header.Values("Zonectl-Site"); {
+	case len(want) == 0 && len(allowed) == 1:
+		site = allowed[0]
+	case len(want) == 0:
+		send(w, 400, "This token serves several sites. Choose one from the site list.")
+		return
+	default:
+		for _, s := range allowed {
+			if len(want) == 1 && s.id == want[0] {
+				site = s
+			}
+		}
+	}
+	// An unknown site and another tenant's site look the same.
+	if site == nil {
+		send(w, 404, "No such site for this token.")
+		return
+	}
+	wait := time.NewTimer(siteWait)
+	defer wait.Stop()
+	select {
+	case site.slots <- struct{}{}:
+		defer func() { <-site.slots }()
+	case <-r.Context().Done():
+		return
+	case <-wait.C:
+		send(w, 503, "This site is busy. Other sites are not affected.")
+		return
+	}
+	site.Server.ServeHTTP(w, r)
+}
+
+func serve(paths []string) error {
+	var servers []*Server
+	for _, path := range paths {
+		s, err := loadServer(path)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		servers = append(servers, s)
+	}
+	estate, err := newEstate(servers)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	conf, err := pgxpool.ParseConfig(os.Getenv("ZONECTL_DB"))
+	if err != nil {
+		return errors.New("invalid database config")
+	}
+	// Keep connections beyond every site's limit for readiness checks. An
+	// explicit pool_max_conns stays as the operator set it.
+	if !strings.Contains(os.Getenv("ZONECTL_DB"), "pool_max_conns") {
+		conf.MaxConns = max(conf.MaxConns, int32(siteSlots*len(servers)+2))
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, conf)
+	if err != nil {
+		return errors.New("invalid database config")
+	}
+	defer pool.Close()
+	for _, s := range servers {
+		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool}
+		if err = s.DB.Do(ctx, false, func(*store.Tx) error { return nil }); err != nil {
+			return errors.New("check database availability, runtime identity and isolation policies")
+		}
+	}
+	estate.ready = func(ctx context.Context) error {
+		return servers[0].DB.Do(ctx, false, func(*store.Tx) error { return nil })
+	}
+	api := http.Server{Addr: endpoint, Handler: estate, ReadTimeout: 10 * time.Second, WriteTimeout: 70 * time.Second, IdleTimeout: time.Minute}
+	return api.ListenAndServe()
+}

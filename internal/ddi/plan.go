@@ -18,7 +18,14 @@ const PublishTTL = 20
 type Range struct{ First, Last string }
 type Request struct{ Name, Device, Owner, Reason, RetireOn string }
 type Step struct{ Provider, Target, Before, After, Recovery string }
+
+// planRules is the prerequisite format of new plans. Format 0 fingerprints
+// every plan row, record and reservation. A plan keeps the format it was
+// approved with, so work in progress survives an upgrade.
+const planRules = 1
+
 type Plan struct {
+	Rules                           int    `json:",omitempty"`
 	Secondary                       string `json:",omitempty"`
 	Retirement                      *Retirement
 	ID, Requester, Reason, RetireOn string
@@ -40,7 +47,7 @@ func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error
 	lo, e := netip.ParseAddr(r.First)
 	hi, e2 := netip.ParseAddr(r.Last)
 	p, pe := netip.ParsePrefix(s.Prefix)
-	if pe != nil || p.Bits() != 24 || !p.Addr().Is4() || e != nil || e2 != nil || !p.Contains(lo) || !p.Contains(hi.Next()) || hi.Less(lo) || lo == p.Addr() || len(pools) == 0 {
+	if pe != nil || p.Bits() < 16 || p.Bits() > 30 || !p.Addr().Is4() || e != nil || e2 != nil || !p.Contains(lo) || !p.Contains(hi.Next()) || hi.Less(lo) || lo == p.Addr() || len(pools) == 0 {
 		return lo, hi, bad
 	}
 	for _, pool := range pools {
@@ -56,14 +63,14 @@ func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error
 
 // Propose requires a separately delegated range. Missing data is never an allocation policy.
 func Propose(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time) (Plan, error) {
-	return buildPlan(s, delegated, existing, req, actor, id, now, "")
+	return buildPlan(s, delegated, existing, req, actor, id, now, "", planRules)
 }
 
 // Revalidate keeps the address assigned at proposal time. A newly available
 // lower address must never redirect an approved change or strand its work.
 func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now time.Time) error {
 	a := p.Claim
-	fresh, err := buildPlan(s, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now, a.Address)
+	fresh, err := buildPlan(s, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now, a.Address, p.Rules)
 	if err != nil || Fingerprint(fresh) != Fingerprint(p) {
 		return errors.New("the held claim or its prerequisites changed")
 	}
@@ -73,8 +80,11 @@ func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now ti
 // ErrReadOnlyZones rejects requests on a site whose zones zonectl only observes.
 var ErrReadOnlyZones = errors.New("this site's BIND 9 zones are read-only. An operator must grant updates before a device request")
 
-func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string) (Plan, error) {
+func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time, held string, rules int) (Plan, error) {
 	var plan Plan
+	if rules < 0 || rules > planRules {
+		return plan, errors.New("this plan needs a newer zonectl version")
+	}
 	if err := s.Scope.Validate(); err != nil {
 		return plan, err
 	}
@@ -138,6 +148,7 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	}
 	soa := map[string]bool{}
 	owners := map[string]bool{}
+	var cuts []Record
 	for _, r := range s.Records {
 		if r.Type == "SOA" && r.Name == r.Zone && len(r.Values) == 1 {
 			soa[r.Zone] = true
@@ -145,8 +156,11 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		if s.DNS == BIND9 && r.Type == "DNSKEY" {
 			return plan, errors.New("signed BIND 9 zones are read-only")
 		}
-		if r.Name == name || strings.HasPrefix(r.Name, "*.") || (r.Type == "NS" && r.Name != r.Zone) {
+		if r.Name == name || r.governs(name) {
 			return plan, collision
+		}
+		if r.governs("") {
+			cuts = append(cuts, r)
 		}
 		owners[r.Name] = true
 		for _, v := range append(append([]string{}, r.Values...), r.Disabled...) {
@@ -168,12 +182,12 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 		if err != nil {
 			return plan, missing
 		}
-		if taken || used[addr] || owners[rev] {
+		if taken || used[addr] || owners[rev] || slices.ContainsFunc(cuts, func(r Record) bool { return r.governs(rev) }) {
 			continue
 		}
 		claim := Assignment{Address: addr, Name: name, Device: mac, Owner: req.Owner}
-		return Plan{Secondary: s.replicaTarget(), ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
-			Prerequisites: Fingerprint([]any{s.Scope, delegated, s.Plan, s.stableRecords(), s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests}),
+		return Plan{Rules: rules, Secondary: s.replicaTarget(), ID: id, Requester: actor, Reason: req.Reason, RetireOn: req.RetireOn, Scope: s.Scope, Claim: claim,
+			Prerequisites: s.prerequisites(delegated, name, rev, rules),
 			Steps: []Step{
 				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},
 				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, "."), "Remove only the matching reservation. Keep any live lease on hold."},
@@ -182,6 +196,36 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 			}}, nil
 	}
 	return plan, errors.New("no eligible address in the reservation range")
+}
+
+// governs reports whether a delegation, DNAME or wildcard controls this name.
+// With an empty name it reports whether the record can control any name.
+func (r Record) governs(name string) bool {
+	parent := r.Name
+	switch {
+	case r.Type == "NS" && r.Name != r.Zone, r.Type == "DNAME":
+	case strings.HasPrefix(r.Name, "*."):
+		parent = r.Name[2:]
+	default:
+		return false
+	}
+	return name == "" || dns.IsSubDomain(parent, name)
+}
+
+// prerequisites identifies what must stay the same between approval and use.
+// Collisions with names, devices, addresses, leases and records are checked
+// against live data on every rebuild, so unrelated edits do not belong here.
+func (s Snapshot) prerequisites(delegated Range, name, reverse string, rules int) string {
+	if rules == 0 {
+		return Fingerprint([]any{s.Scope, delegated, s.Plan, s.stableRecords(), s.Network.Prefix, s.Network.Pools, s.Network.Reservations, s.Network.SettingsDigest, s.Network.ReservationDigests})
+	}
+	policy := []Record{}
+	for _, r := range s.stableRecords() {
+		if r.Name == r.Zone && (r.Type == "SOA" || r.Type == "NS") {
+			policy = append(policy, r)
+		}
+	}
+	return Fingerprint([]any{rules, s.Scope, delegated, name, reverse, policy, s.Network.Prefix, s.Network.Pools, s.Network.SettingsDigest})
 }
 
 // stableRecords drops the SOA serial for BIND 9. Its dynamic updates raise the

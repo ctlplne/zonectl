@@ -3,7 +3,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,7 +20,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
 	"zonectl/internal/store"
@@ -250,58 +248,11 @@ func run(args []string) error {
 	case "init", "schema", "upgrade-sql", "help", "--help", "-h":
 		return setup(args)
 	}
-	if args[0] == "serve" && len(args) == 2 {
-		data, err := os.ReadFile(args[1])
-		if err != nil {
-			return err
+	if args[0] == "serve" {
+		if len(args) < 2 {
+			return errors.New("provide one server configuration for each site")
 		}
-		var s Server
-		dec := json.NewDecoder(bytes.NewReader(data))
-		dec.DisallowUnknownFields()
-		if err = dec.Decode(&s); err != nil {
-			return err
-		}
-		if dec.Decode(&struct{}{}) != io.EOF {
-			return errors.New("unexpected trailing configuration")
-		}
-		if err = s.Provider.Validate(); err != nil {
-			return err
-		}
-		// Refuse a grant that cannot work before anyone relies on it.
-		if s.Execution != (provider.Grant{}) {
-			if err = s.Provider.Manage(s.Execution); err != nil {
-				return err
-			}
-		}
-		if len(s.Users) == 0 {
-			return errors.New("no operators configured")
-		}
-		seen := map[string]bool{}
-		for _, u := range s.Users {
-			switch u.Role {
-			case "operator", "approver", "observer", "requester":
-			default:
-				return errors.New("invalid role")
-			}
-			_, digestErr := hex.DecodeString(u.Digest)
-			if u.ID == "" || seen["id:"+u.ID] || len(u.Digest) != 64 || digestErr != nil || u.Digest != strings.ToLower(u.Digest) || seen[u.Digest] {
-				return errors.New("invalid or duplicate identity")
-			}
-			seen["id:"+u.ID] = true
-			seen[u.Digest] = true
-		}
-		ctx := context.Background()
-		pool, err := pgxpool.New(ctx, os.Getenv("ZONECTL_DB"))
-		if err != nil {
-			return errors.New("invalid database config")
-		}
-		defer pool.Close()
-		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool}
-		if err = s.DB.Do(ctx, false, func(*store.Tx) error { return nil }); err != nil {
-			return errors.New("check database availability, runtime identity and isolation policies")
-		}
-		api := http.Server{Addr: endpoint, Handler: &s, ReadTimeout: 10 * time.Second, WriteTimeout: 55 * time.Second, IdleTimeout: time.Minute}
-		return api.ListenAndServe()
+		return serve(args[1:])
 	}
 	stream := args[0] == "--token-stdin"
 	if stream {
@@ -349,7 +300,7 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use netbox to read, or netbox with a revision file to save")
 		}
-	case "ready", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
@@ -387,6 +338,9 @@ func run(args []string) error {
 			return errors.New("set ZONECTL_TOKEN_FILE to a private token file")
 		}
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
+	}
+	if site := os.Getenv("ZONECTL_SITE"); site != "" {
+		req.Header.Set("Zonectl-Site", site)
 	}
 	if args[0] == "preview" || args[0] == "refresh" {
 		req.Header.Set("Content-Type", "text/csv")

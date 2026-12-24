@@ -34,8 +34,10 @@ type NetBox struct {
 }
 
 const (
-	netboxSystem     = "NetBox"
-	netboxPage       = 100
+	netboxSystem = "NetBox"
+	netboxPage   = 100
+	// One budget covers the whole read, within the 45 seconds of an API request.
+	netboxBudget     = 30 * time.Second
 	maxNetBoxObjects = 2000
 )
 
@@ -83,7 +85,6 @@ func (n NetBox) open() (*netboxReader, error) {
 		scheme = "Bearer "
 	}
 	return &netboxReader{base: strings.TrimSuffix(n.URL, "/") + "/api/", auth: scheme + token, client: http.Client{
-		Timeout: 10 * time.Second,
 		// No proxy, so the token only reaches the configured server.
 		Transport:     &http.Transport{TLSClientConfig: conf, DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -231,7 +232,7 @@ func (c Config) ReadPlan(ctx context.Context, delegated ddi.Range) (ddi.IPAM, er
 	if c.NetBox == nil {
 		return ddi.IPAM{}, errors.New("no NetBox source configured")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, netboxBudget)
 	defer cancel()
 	out, err := c.NetBox.read(ctx, c.Scope, delegated)
 	out.Source = c.source(netboxSystem)

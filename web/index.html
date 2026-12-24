@@ -4,6 +4,7 @@
 <body><header><div><strong>zonectl</strong><span id="scope">Local workspace</span></div>
 <form id="login"><label>Access token <input type="password" id="token" required autocomplete="off"></label><button>Connect</button><button id="disconnect" type="button" hidden>Disconnect</button></form></header>
 <main><p role="status" id="message">Connect with a local operator token to view inventory.</p>
+<p id="site-choice" hidden><label for="site">Site</label> <select id="site"></select></p>
 <section id="workspace" hidden>
 <div class="tools"><h1>Address inventory</h1><button id="reload">Reload</button><button id="history">Export history</button><button id="export" hidden>Export configuration</button></div>
 <section id="lookup" aria-labelledby="lookup-title">

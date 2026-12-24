@@ -23,10 +23,11 @@ Installation
   zonectl upgrade-sql             Print the preview subnet isolation migration
   zonectl init PROFILE DIRECTORY  Create a read-only site with private role tokens
   zonectl ready                   Check API and database readiness on loopback
-  zonectl serve CONFIG            Run the API on 127.0.0.1 port 8771
+  zonectl serve CONFIG...         Run one or more sites on 127.0.0.1 port 8771
 
 Operator commands use ZONECTL_TOKEN_FILE or --token-stdin before the command.
 Use - for an input file to read the body from stdin after any token line.
+  sites (set ZONECTL_SITE to an ID when your token serves several)
   identity | inventory | history | changes | export | validation | views
   search TERM | evidence CHANGE_ID | dhcp6 [ADDRESS_OR_PREFIX]
   preview PLAN.csv | refresh PLAN.csv | capacity WORKSHEET.json

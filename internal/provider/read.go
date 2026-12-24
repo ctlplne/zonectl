@@ -1,5 +1,5 @@
 // Package provider connects to explicitly configured, site-local services.
-// The Kea socket must represent one authorized subnet on a dedicated instance.
+// The Kea socket may expose other subnets. Each site uses exactly one of them.
 package provider
 
 import (
@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +45,24 @@ type Zone struct {
 	}
 }
 type option4 struct{ Name, Data string }
+type subnet4 struct {
+	Lifetime int       `json:"valid-lifetime"`
+	Renew    int       `json:"renew-timer"`
+	Rebind   int       `json:"rebind-timer"`
+	Options  []option4 `json:"option-data"`
+	Relay    struct {
+		Addresses []string `json:"ip-addresses"`
+		Legacy    string   `json:"ip-address"`
+	}
+	ID           int
+	Subnet       string
+	Pools        []struct{ Pool string }
+	Reservations []struct {
+		IP       string `json:"ip-address"`
+		MAC      string `json:"hw-address"`
+		Hostname string
+	}
+}
 type Config4 struct {
 	Dhcp4 struct {
 		DDNS struct {
@@ -53,26 +73,9 @@ type Config4 struct {
 			Name    string
 			Options []option4 `json:"option-data"`
 		} `json:"client-classes"`
-		Subnets []struct {
-			Lifetime int       `json:"valid-lifetime"`
-			Renew    int       `json:"renew-timer"`
-			Rebind   int       `json:"rebind-timer"`
-			Options  []option4 `json:"option-data"`
-			Relay    struct {
-				Addresses []string `json:"ip-addresses"`
-				Legacy    string   `json:"ip-address"`
-			}
-			ID           int
-			Subnet       string
-			Pools        []struct{ Pool string }
-			Reservations []struct {
-				IP       string `json:"ip-address"`
-				MAC      string `json:"hw-address"`
-				Hostname string
-			}
-		} `json:"subnet4"`
-		Shared []any `json:"shared-networks"`
-		Global []any `json:"reservations"`
+		Subnets []subnet4 `json:"subnet4"`
+		Options []option4 `json:"option-data"`
+		Global  []any     `json:"reservations"`
 	}
 }
 type LeaseList struct {
@@ -257,14 +260,15 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 		d.ReservationDigests = append(d.ReservationDigests, ddi.Fingerprint(v))
 	}
 	delete(subMap, "reservations")
-	d.SettingsDigest = ddi.Fingerprint(raw)
-	if len(conf.Dhcp4.Subnets) != 1 || len(conf.Dhcp4.Shared) != 0 || len(conf.Dhcp4.Global) != 0 {
-		return d, errors.New("require a dedicated Kea instance without shared or global reservations")
+	d.SettingsDigest = ddi.Fingerprint(siteView(raw, c.Scope))
+	if len(conf.Dhcp4.Global) != 0 {
+		return d, errors.New("Kea global reservations are not supported")
 	}
-	sub := conf.Dhcp4.Subnets[0]
-	if sub.ID != c.Scope.SubnetID || sub.Subnet != c.Scope.Prefix {
+	at := slices.IndexFunc(conf.Dhcp4.Subnets, func(x subnet4) bool { return x.ID == c.Scope.SubnetID && x.Subnet == c.Scope.Prefix })
+	if at < 0 {
 		return d, errors.New("Kea scope mismatch")
 	}
+	sub := conf.Dhcp4.Subnets[at]
 	if err := conf.updatePolicy(&d); err != nil {
 		return ddi.DHCP{}, err
 	}
@@ -275,7 +279,7 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 		return ddi.DHCP{}, err
 	}
 	d.HA = status
-	if err := conf.policy(&d); err != nil {
+	if err := conf.policy(sub, &d); err != nil {
 		return ddi.DHCP{}, err
 	}
 	for _, p := range sub.Pools {
@@ -309,12 +313,10 @@ func options4(opts []option4) map[string]string {
 	}
 	return out
 }
-func (conf Config4) policy(d *ddi.DHCP) error {
-	if len(conf.Dhcp4.Subnets) != 1 {
-		return errors.New("expected one subnet")
-	}
-	sub := conf.Dhcp4.Subnets[0]
-	d.Options = options4(sub.Options)
+func (conf Config4) policy(sub subnet4, d *ddi.DHCP) error {
+	// A subnet option replaces the inherited global option of the same name.
+	d.Options = options4(conf.Dhcp4.Options)
+	maps.Copy(d.Options, options4(sub.Options))
 	if sub.Relay.Legacy != "" {
 		return errors.New("unsupported legacy relay configuration")
 	}

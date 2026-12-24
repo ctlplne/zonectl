@@ -1,0 +1,13 @@
+#!/bin/sh
+# ISC dhclient hook for the second overlay in the disposable client only.
+set -eu
+test "$interface" = ddi1
+case "$reason" in
+ BOUND|RENEW|REBIND|REBOOT)
+  test "$new_subnet_mask" = 255.255.252.0
+  ip address replace "$new_ip_address/22" dev ddi1
+  ip route replace 192.0.2.10/32 dev ddi1
+  printf '%s %s %s %s %s %s\n' "$reason" "$new_ip_address" "$new_domain_name_servers" "$new_domain_name" "$new_dhcp_lease_time" "$(date +%s)" >>/run/observations1
+ ;;
+ EXPIRE|FAIL|RELEASE|STOP) ip -4 address flush dev ddi1 ;;
+esac

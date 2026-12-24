@@ -143,3 +143,122 @@ func TestManagedBINDPlanIgnoresOnlyItsOwnSerial(t *testing.T) {
 		t.Fatal("accepted a signed zone")
 	}
 }
+
+func TestReverseZoneCoversPrefix(t *testing.T) {
+	for _, x := range []struct {
+		prefix, reverse string
+		ok              bool
+	}{
+		{"192.0.2.0/24", "2.0.192.in-addr.arpa.", true},
+		{"192.0.2.64/26", "2.0.192.in-addr.arpa.", true},
+		{"198.18.32.0/22", "18.198.in-addr.arpa.", true},
+		{"10.20.0.0/16", "10.in-addr.arpa.", true},
+		{"192.0.2.4/30", "2.0.192.in-addr.arpa.", true},
+		{"198.18.32.0/22", "32.18.198.in-addr.arpa.", false}, // covers one of four
+		{"192.0.2.0/24", "3.0.192.in-addr.arpa.", false},
+		{"192.0.2.0/24", "02.0.192.in-addr.arpa.", false},
+		{"192.0.2.0/24", "in-addr.arpa.", false},
+		{"10.0.0.0/15", "10.in-addr.arpa.", false},
+		{"192.0.2.0/31", "2.0.192.in-addr.arpa.", false},
+		{"192.0.2.1/24", "2.0.192.in-addr.arpa.", false},
+	} {
+		s := scope
+		s.Prefix, s.Reverse = x.prefix, x.reverse
+		if (s.Validate() == nil) != x.ok {
+			t.Fatal(x)
+		}
+	}
+}
+
+func TestOnlyPrerequisitesInvalidateAnApproval(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	site := scope
+	site.Prefix, site.Reverse = "198.18.32.0/22", "18.198.in-addr.arpa."
+	req := Request{"printer-07.lab.test", "02:00:00:00:00:07", "facilities", "print", "2027-01-01"}
+	build := func() Snapshot {
+		s := Snapshot{Scope: site, Plan: []Assignment{{Address: "198.18.32.9", Device: "other"}}, Network: DHCP{Prefix: site.Prefix, SettingsDigest: "policy", Pools: []string{"198.18.34.0 - 198.18.35.200"}, Leases: []Lease{}},
+			Records: []Record{
+				{Type: "SOA", Name: site.Zone, Zone: site.Zone, Values: []string{"serial"}}, {Type: "SOA", Name: site.Reverse, Zone: site.Reverse, Values: []string{"serial"}},
+				{Type: "NS", Name: "branch.lab.test.", Zone: site.Zone, Values: []string{"ns.branch.lab.test."}},
+				{Type: "A", Name: "*.apps.lab.test.", Zone: site.Zone, Values: []string{"203.0.113.9"}},
+				{Type: "NS", Name: "33.18.198.in-addr.arpa.", Zone: site.Reverse, Values: []string{"ns.lab.test."}}}}
+		for _, src := range []string{"PowerDNS " + site.Zone, "PowerDNS " + site.Reverse, "Kea subnet", "Kea leases"} {
+			s.Sources = append(s.Sources, Source{src, "lab/internal", now, now.Add(time.Minute), ""})
+		}
+		return s
+	}
+	r := Range{"198.18.32.255", "198.18.33.255"}
+	plan, err := Propose(build(), r, nil, req, "dev", "request-1", now)
+	if err != nil || plan.Claim.Address != "198.18.32.255" || plan.Rules != planRules {
+		t.Fatal("a /22 can use an address that ends in 255", plan.Claim, err)
+	}
+	for name, edit := range map[string]func(*Snapshot){
+		"another device in the plan": func(s *Snapshot) { s.Plan = append(s.Plan, Assignment{Address: "198.18.32.10", Device: "second"}) },
+		"another reservation":        func(s *Snapshot) { s.Network.Reservations = []Assignment{{Address: "198.18.32.11", Device: "third"}} },
+		"another record": func(s *Snapshot) {
+			s.Records = append(s.Records, Record{Type: "A", Name: "www.lab.test.", Zone: site.Zone, Values: []string{"203.0.113.1"}})
+		},
+		"another lease": func(s *Snapshot) { s.Network.Leases = []Lease{{Address: "198.18.34.4", Device: "fourth"}} },
+	} {
+		s := build()
+		edit(&s)
+		if err := plan.Revalidate(s, r, nil, now); err != nil {
+			t.Fatal("unrelated edit stopped the change:", name)
+		}
+		old, err := buildPlan(build(), r, nil, req, "dev", "request-1", now, "", 0)
+		if err != nil || old.Rules != 0 || old.Revalidate(build(), r, nil, now) != nil {
+			t.Fatal("an older plan no longer validates", err)
+		}
+		if name != "another lease" && old.Revalidate(s, r, nil, now) == nil {
+			t.Fatal("an older plan silently changed its rules:", name)
+		}
+	}
+	for name, edit := range map[string]func(*Snapshot){
+		"address in the plan": func(s *Snapshot) { s.Plan = append(s.Plan, Assignment{Address: "198.18.32.255", Device: "second"}) },
+		"address reserved":    func(s *Snapshot) { s.Network.Reservations = []Assignment{{Address: "198.18.32.255", Device: "third"}} },
+		"address leased":      func(s *Snapshot) { s.Network.Leases = []Lease{{Address: "198.18.32.255", Device: "fourth"}} },
+		"device leased":       func(s *Snapshot) { s.Network.Leases = []Lease{{Address: "198.18.34.9", Device: req.Device}} },
+		"DHCP policy":         func(s *Snapshot) { s.Network.SettingsDigest = "changed" },
+		"pool":                func(s *Snapshot) { s.Network.Pools = []string{"198.18.34.0 - 198.18.35.201"} },
+		"zone policy":         func(s *Snapshot) { s.Records[0].Values = []string{"other"} },
+		"address in DNS": func(s *Snapshot) {
+			s.Records = append(s.Records, Record{Type: "A", Name: "x.lab.test.", Zone: site.Zone, Values: []string{"198.18.32.255"}})
+		},
+		"name in DNS": func(s *Snapshot) {
+			s.Records = append(s.Records, Record{Type: "TXT", Name: "printer-07.lab.test.", Zone: site.Zone})
+		},
+		"name in a PTR": func(s *Snapshot) {
+			s.Records = append(s.Records, Record{Type: "PTR", Name: "9.32.18.198.in-addr.arpa.", Zone: site.Reverse, Values: []string{"printer-07.lab.test."}})
+		},
+		"wildcard over name": func(s *Snapshot) {
+			s.Records = append(s.Records, Record{Type: "A", Name: "*.lab.test.", Zone: site.Zone})
+		},
+		"DNAME over reverse": func(s *Snapshot) {
+			s.Records = append(s.Records, Record{Type: "DNAME", Name: "32.18.198.in-addr.arpa.", Zone: site.Reverse})
+		},
+		"delegation of reverse": func(s *Snapshot) {
+			s.Records = append(s.Records, Record{Type: "NS", Name: "32.18.198.in-addr.arpa.", Zone: site.Reverse})
+		},
+	} {
+		s := build()
+		edit(&s)
+		if plan.Revalidate(s, r, nil, now) == nil {
+			t.Fatal("ignored a conflict:", name)
+		}
+	}
+	for _, name := range []string{"x.branch.lab.test", "x.apps.lab.test", "branch.lab.test"} {
+		q := req
+		q.Name = name
+		if _, err := Propose(build(), r, nil, q, "dev", "request-2", now); err == nil {
+			t.Fatal("published under a delegation or wildcard", name)
+		}
+	}
+	// 198.18.33.0/24 is delegated in the reverse zone, so nothing there is offered.
+	if _, err := Propose(build(), Range{"198.18.33.1", "198.18.33.9"}, nil, req, "dev", "request-3", now); err == nil {
+		t.Fatal("allocated an address whose reverse name is delegated")
+	}
+	plan.Rules = planRules + 1
+	if plan.Revalidate(build(), r, nil, now) == nil {
+		t.Fatal("accepted unknown plan rules")
+	}
+}

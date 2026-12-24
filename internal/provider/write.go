@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/miekg/dns"
@@ -40,18 +43,48 @@ func (c Config) Writer(g Grant) (Config, error) {
 	c.API, c.Socket = g.API, g.Socket
 	return c, c.Validate()
 }
+
+// configParts finds the one subnet this site owns. Other subnets may exist, but
+// none may repeat its ID or overlap it. The returned map aliases raw.
 func configParts(raw map[string]any, scope ddi.Scope) (map[string]any, []any, error) {
-	bad := errors.New("outside dedicated Kea configuration")
+	bad := errors.New("this subnet is missing, ambiguous or overlapped in Kea")
 	cfg, ok := raw["Dhcp4"].(map[string]any)
 	if !ok {
 		return nil, nil, bad
 	}
 	subs, ok := cfg["subnet4"].([]any)
-	if !ok || len(subs) != 1 {
+	if !ok {
 		return nil, nil, bad
 	}
-	sub, ok := subs[0].(map[string]any)
-	if !ok || sub["id"] != float64(scope.SubnetID) || sub["subnet"] != scope.Prefix {
+	own, err := netip.ParsePrefix(scope.Prefix)
+	if err != nil {
+		return nil, nil, bad
+	}
+	shared, err := sharedSubnets(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	var sub map[string]any
+	for i, x := range append(slices.Clone(subs), shared...) {
+		s, ok := x.(map[string]any)
+		text, _ := s["subnet"].(string)
+		p, err := netip.ParsePrefix(text)
+		if !ok || err != nil {
+			return nil, nil, bad
+		}
+		if s["id"] == float64(scope.SubnetID) && text == scope.Prefix {
+			if i >= len(subs) {
+				return nil, nil, errors.New("this subnet is inside a Kea shared network, which is not supported")
+			}
+			if sub != nil {
+				return nil, nil, bad
+			}
+			sub = s
+		} else if s["id"] == float64(scope.SubnetID) || p.Overlaps(own) {
+			return nil, nil, bad
+		}
+	}
+	if sub == nil {
 		return nil, nil, bad
 	}
 	res, ok := sub["reservations"].([]any)
@@ -59,6 +92,55 @@ func configParts(raw map[string]any, scope ddi.Scope) (map[string]any, []any, er
 		return nil, nil, bad
 	}
 	return sub, res, nil
+}
+func sharedSubnets(cfg map[string]any) ([]any, error) {
+	var out []any
+	networks, ok := cfg["shared-networks"].([]any)
+	if !ok && cfg["shared-networks"] != nil {
+		return nil, errors.New("malformed Kea shared networks")
+	}
+	for _, n := range networks {
+		m, ok := n.(map[string]any)
+		subs, listed := m["subnet4"].([]any)
+		if !ok || !listed && m["subnet4"] != nil {
+			return nil, errors.New("malformed Kea shared networks")
+		}
+		out = append(out, subs...)
+	}
+	return out, nil
+}
+
+// siteView reduces every other subnet to its identity. Its owner can then
+// change it without invalidating plans here. Global settings stay complete.
+func siteView(raw map[string]any, scope ddi.Scope) map[string]any {
+	cfg := maps.Clone(raw["Dhcp4"].(map[string]any))
+	reduce := func(list any) any {
+		subs, ok := list.([]any)
+		if !ok {
+			return list
+		}
+		out := []any{}
+		for _, x := range subs {
+			s := x.(map[string]any)
+			if s["id"] != float64(scope.SubnetID) {
+				s = map[string]any{"id": s["id"], "subnet": s["subnet"]}
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	cfg["subnet4"] = reduce(cfg["subnet4"])
+	if networks, ok := cfg["shared-networks"].([]any); ok && len(networks) > 0 {
+		out := []any{}
+		for _, n := range networks {
+			m := n.(map[string]any)
+			out = append(out, map[string]any{"name": m["name"], "subnet4": reduce(m["subnet4"])})
+		}
+		cfg["shared-networks"] = out
+	}
+	view := maps.Clone(raw)
+	view["Dhcp4"] = cfg
+	return view
 }
 func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) error {
 	var raw map[string]any

@@ -62,6 +62,9 @@ docker exec "$netbox" curl -s -o /dev/null --max-time 180 http://127.0.0.1:8080/
 nb(){ docker exec -i "$netbox" bash -c '. /tmp/env; cd /opt/netbox/netbox; . /opt/netbox/venv/bin/activate; ./manage.py shell -v 0 -c "$(cat)" >/tmp/shell.log 2>&1 || { tail -5 /tmp/shell.log; exit 1; }'; }
 state(){ docker exec "$db" pg_dump -U netbox --data-only -t 'ipam_*' -t 'dcim_*' -t core_objectchange netbox 2>/dev/null | grep -v -e '^\\\(un\)*restrict' -e pg_catalog.setval | shasum -a 256; }
 nb <lab/netbox-fixture.py
+for path in ipam/prefixes ipam/ip-ranges ipam/ip-addresses dcim/interfaces; do
+ docker exec "$netbox" sh -c 'printf "header = \"Authorization: Token %s\"\n" "$(cat /tmp/reader.token)" | curl -s -K - -o /dev/null --max-time 180 "http://127.0.0.1:8080/api/$1/?limit=1"' sh "$path"
+done
 docker exec "$netbox" cat /tmp/reader.token | docker exec -i "$server" sh -c 'umask 077; cat >/run/zc/netbox.token; chown zonectl_runtime /run/zc/netbox.token'
 before=$(state)
 guest configure <<'INNER'

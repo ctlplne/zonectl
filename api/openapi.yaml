@@ -2,12 +2,37 @@ openapi: 3.1.0
 info:
   title: zonectl site API
   version: 0.1.0-dev
-  description: Local development API. Every token belongs to one configured site and role. Submit a single UTF-8 JSON object of at most 1 MiB for each JSON action. Use the exact field names once each. Unknown, duplicate and missing fields are rejected.
+  description: Local development API. A token has one role on each site that lists it. If it serves several sites, read /sites and send the chosen ID in the Zonectl-Site header with every other request. Submit a single UTF-8 JSON object of at most 1 MiB for each JSON action. Use the exact field names once each. Unknown, duplicate and missing fields are rejected.
 servers:
   - url: http://127.0.0.1:8771/v1
 security:
   - localToken: []
 paths:
+  /sites:
+    get:
+      operationId: sites
+      summary: List only the sites this token can use
+      responses:
+        '200':
+          description: One entry for each site
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role]
+                  properties:
+                    ID: {type: string, pattern: '^[0-9a-f]{12}$', description: Value for the Zonectl-Site header}
+                    Tenant: {type: string}
+                    Site: {type: string}
+                    Domain: {type: string, description: Routing domain}
+                    View: {type: string}
+                    Prefix: {type: string}
+                    Zone: {type: string}
+                    User: {type: string}
+                    Role: {type: string, enum: [operator, requester, approver, observer]}
+        default: {$ref: '#/components/responses/Error'}
   /ready:
     get:
       operationId: ready
@@ -680,6 +705,7 @@ components:
             Claim: {$ref: '#/components/schemas/Assignment'}
             Scope: {$ref: '#/components/schemas/Site'}
             Prerequisites: {type: string}
+            Rules: {type: integer, minimum: 1, description: Prerequisite format. Absent on plans from earlier versions.}
             Steps:
               type: array
               items:

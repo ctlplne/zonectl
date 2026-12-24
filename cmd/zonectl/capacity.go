@@ -188,7 +188,7 @@ func addInventory(req *ddi.SpaceRequest, s ddi.Snapshot, claims []ddi.Assignment
 			}
 		}
 		if record.Zone == s.Scope.Reverse {
-			if ip := ptrAddress(record.Name); ip != "" && !add(ip, true) {
+			if ip := ptrAddress(record.Name); ip != "" && !add(ip, false) {
 				return incomplete
 			}
 		}
