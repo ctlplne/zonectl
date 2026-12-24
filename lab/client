@@ -13,7 +13,8 @@ case "${1:-}" in
 esac
 docker cp lab/lease-hook "$client:/run/lease-hook"
 docker exec "$client" sh -ec '
- if grep -qsx dhclient /proc/[0-9]*/comm; then echo "A device is still connected. Turn it off first (station off, or ./lab/poweroff)." >&2; exit 1; fi
+ alive(){ for d in /proc/[0-9]*; do if [ "$(cat "$d/comm" 2>/dev/null)" = "$1" ] && ! grep -qs "^State:.Z" "$d/status"; then return 0; fi; done; return 1; }
+ if alive dhclient; then echo "A device is still connected. Turn it off first (station off, or ./lab/poweroff)." >&2; exit 1; fi
  ip -4 addr flush dev ddi0
  ip link set ddi0 down
  ip link set ddi0 address "$1"
