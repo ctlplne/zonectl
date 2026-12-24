@@ -180,6 +180,7 @@ paths:
                   Views: {type: boolean}
                   IPv6: {type: boolean}
                   Validation: {type: boolean}
+                  Move: {type: boolean, description: A next provider is configured}
         default: {$ref: '#/components/responses/Error'}
   /plan:
     get:
@@ -294,7 +295,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [ID, State, Revision, Name, Address, Device, Checked, Complete, Expected, Drift]
+                required: [ID, State, Revision, Name, Address, Device, Checked, Complete, Expected, Drift, Elsewhere]
                 properties:
                   ID: {$ref: '#/components/schemas/ID'}
                   State: {type: string}
@@ -306,6 +307,24 @@ paths:
                   Complete: {type: boolean, description: False if a source is missing. An empty Drift then proves nothing.}
                   Expected: {type: boolean, description: True if this change should be published in its state}
                   Drift: {type: array, items: {type: string}}
+                  Elsewhere:
+                    type: array
+                    description: Newest reports of independent observers. They never change Complete or Drift. An empty list is normal
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [Location, Server, Name, Type, Status, Values, Observed, By, Recent, Agrees]
+                      properties:
+                        Location: {type: string}
+                        Server: {type: string}
+                        Name: {type: string}
+                        Type: {type: string, enum: [A, PTR]}
+                        Status: {type: string}
+                        Values: {$ref: '#/components/schemas/Names'}
+                        Observed: {type: string, format: date-time}
+                        By: {type: string}
+                        Recent: {type: boolean, description: Observed during the last two hours}
+                        Agrees: {type: boolean, description: The answer is exactly the published value}
         '404':
           description: No matching change in this scope
           content: {application/json: {schema: {type: string}}}
@@ -422,6 +441,59 @@ paths:
                 Check: {const: now}
       responses:
         '200': {$ref: '#/components/responses/Domains'}
+        default: {$ref: '#/components/responses/Error'}
+  /sighting:
+    post:
+      operationId: sighting
+      summary: An independent observer reports one DNS answer it saw from another place
+      description: Needs a token with the probe role, which can do nothing else. The report appears beside a device check. It never verifies or blocks a change. A repeated report without news is stored once an hour.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Location, Server, Name, Type, Status, Values, Observed]
+              properties:
+                Location: {type: string, maxLength: 80}
+                Server: {type: string, description: 'address:port that was asked'}
+                Name: {type: string}
+                Type: {type: string, enum: [A, PTR]}
+                Status: {type: string, enum: [NOERROR, NXDOMAIN, SERVFAIL, REFUSED, TIMEOUT]}
+                Values: {type: string, description: Values separated by spaces. Empty for no data}
+                Observed: {type: string, format: date-time}
+      responses:
+        '200':
+          description: Whether the report brought news
+          content: {application/json: {schema: {type: object, additionalProperties: false, required: [Stored], properties: {Stored: {type: boolean}}}}}
+        default: {$ref: '#/components/responses/Error'}
+  /move:
+    get:
+      operationId: move
+      summary: Compare this site's zones with those at its next provider, live
+      description: Reads both providers and, once nothing is missing, asks the new authority for every record. Returns 404 if no next provider is configured.
+      responses:
+        '200': {$ref: '#/components/responses/Move'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: moveStep
+      summary: Propose, approve, copy or withdraw a move
+      description: An operator proposes, copies and withdraws. Another person approves. Copying creates only the approved record sets that do not exist yet and never changes one that does. Repeat copy after an unclear answer or if some are left. Withdraw removes only what this move created and nobody changed since.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Action, Revision, Reason]
+              properties:
+                Action: {type: string, enum: [propose, approve, copy, withdraw]}
+                Revision: {type: string, pattern: '^[0-9a-f]{64}$', description: The current list when proposing. After that the revision of the move}
+                Reason: {type: string, minLength: 1, maxLength: 500}
+      responses:
+        '200': {$ref: '#/components/responses/Move'}
         default: {$ref: '#/components/responses/Error'}
   /freeze:
     post:
@@ -1000,6 +1072,16 @@ components:
     AddressMap:
       type: object
       additionalProperties: {type: array, items: {type: string}}
+    MoveSet:
+      type: object
+      additionalProperties: false
+      required: [Zone, Name, Type, TTL, Values]
+      properties:
+        Zone: {type: string}
+        Name: {type: string}
+        Type: {type: string}
+        TTL: {type: integer, minimum: 0}
+        Values: {$ref: '#/components/schemas/Names'}
     Registration:
       type: object
       additionalProperties: false
@@ -1262,6 +1344,57 @@ components:
             HoldUntil: {type: integer}
             Reasons: {type: [array, 'null'], items: {type: string}}
   responses:
+    Move:
+      description: Both providers as they are now, and the current move
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [From, To, Checked, Revision, Counts, Rows, Move, Left, Answers, Ready, Next]
+            properties:
+              From: {type: string}
+              To: {type: string}
+              Checked: {type: string, format: date-time}
+              Revision: {type: string}
+              Counts: {type: object, additionalProperties: {type: integer}}
+              Rows:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [Zone, Name, Type, State, TTL, Values]
+                  properties:
+                    Zone: {type: string}
+                    Name: {type: string}
+                    Type: {type: string}
+                    State: {type: string, enum: [same, missing, different, extra, target, review]}
+                    TTL: {type: integer, minimum: 0}
+                    Values: {$ref: '#/components/schemas/Names'}
+                    Target: {$ref: '#/components/schemas/Names'}
+                    TargetTTL: {type: integer, minimum: 0}
+                    Note: {type: string}
+              Move:
+                anyOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [Revision, From, To, Reason, State, Requester, Approver, Proposed, Steps, Sent]
+                    properties:
+                      Revision: {type: string}
+                      From: {type: string}
+                      To: {type: string}
+                      Reason: {type: string}
+                      State: {type: string, enum: [proposed, approved, staged, withdrawn]}
+                      Requester: {type: string}
+                      Approver: {type: string}
+                      Proposed: {type: string, format: date-time}
+                      Steps: {type: array, items: {$ref: '#/components/schemas/MoveSet'}}
+                      Sent: {type: [array, 'null'], items: {type: string}, description: Record sets this move was allowed to create so far}
+                  - {type: 'null'}
+              Left: {type: integer, minimum: 0}
+              Answers: {type: array, items: {type: string}, description: Up to 20 record sets that the new authority answers differently}
+              Ready: {type: boolean}
+              Next: {type: string}
     Domains:
       description: Rebuilt from the event history. Fixed problems stay in the list for 90 days
       content:

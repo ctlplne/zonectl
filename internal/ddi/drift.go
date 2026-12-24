@@ -16,13 +16,16 @@ type DeviceCheck struct {
 	Complete bool
 	Expected bool // the change should be published in this state
 	Drift    []string
+	// Elsewhere is what independent observers reported. It is not part of the
+	// result, and an empty list is normal.
+	Elsewhere []Elsewhere
 }
 
 // Check reports every difference between a published change and what the
 // providers hold now. It never judges a change that is still in progress.
 func (p Plan) Check(state string, s Snapshot, now time.Time) DeviceCheck {
 	a := p.Claim
-	out := DeviceCheck{ID: p.ID, State: state, Revision: Fingerprint(p), Name: a.Name, Address: a.Address, Device: a.Device, Checked: now.UTC(), Drift: []string{}}
+	out := DeviceCheck{ID: p.ID, State: state, Revision: Fingerprint(p), Name: a.Name, Address: a.Address, Device: a.Device, Checked: now.UTC(), Drift: []string{}, Elsewhere: []Elsewhere{}}
 	out.Complete = s.Scope == p.Scope && s.Complete(now) && s.HasDNSPaths(a, now)
 	out.Expected = slices.Contains([]string{"awaiting-observation", "verified", "retire-proposed", "retire-approved"}, state)
 	if !out.Expected || !out.Complete {

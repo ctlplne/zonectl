@@ -46,8 +46,10 @@ type Server struct {
 	// Emergency names users whose tokens are for use when the login is down.
 	Emergency []string `json:",omitempty"`
 	// Remote sites have a worker beside their DNS and DHCP servers.
-	Remote bool     `json:",omitempty"`
-	DB     store.DB `json:"-"`
+	Remote bool `json:",omitempty"`
+	// Move names the provider that will serve this site's zones next.
+	Move   *provider.Move `json:",omitempty"`
+	DB     store.DB       `json:"-"`
 	cache  *siteCache
 	logins *logins
 }
@@ -130,6 +132,10 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 			return
 		}
 	}
+	if u.Role == probeRole && r.Method+" "+r.URL.Path != "POST /v1/sighting" {
+		send(w, 403, "This token can only report from another place.")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if s.Remote && slices.Contains(needsSite, r.Method+" "+r.URL.Path) {
@@ -163,6 +169,12 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		return
 	case "GET /v1/domains", "POST /v1/register", "POST /v1/delegation":
 		s.domains(ctx, w, r, u)
+		return
+	case "POST /v1/sighting":
+		s.sighting(ctx, w, r, u)
+		return
+	case "GET /v1/move", "POST /v1/move":
+		s.move(ctx, w, r, u)
 		return
 	case "POST /v1/cancel":
 		s.cancel(ctx, w, r, u)
@@ -208,7 +220,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = s.allChanges(t); return e })
 	case "GET /v1/device":
@@ -372,7 +384,7 @@ func run(args []string) error {
 			return errors.New("provide a change ID")
 		}
 		args[0] += "?id=" + args[1]
-	case "plan":
+	case "plan", "move":
 		if len(args) == 2 {
 			if args[1] == "-" {
 				body = input
@@ -386,7 +398,7 @@ func run(args []string) error {
 			}
 			method = "POST"
 		} else if len(args) != 1 {
-			return errors.New("use plan to read, or plan with a revision file to save")
+			return errors.New("use " + args[0] + " to read, or add a file to act")
 		}
 	case "ready", "sites", "overview", "metrics", "windows", "domains", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
@@ -397,7 +409,7 @@ func run(args []string) error {
 			return errors.New("unexpected command arguments")
 		}
 		method, body = "POST", strings.NewReader(`{"Check":"now"}`)
-	case "register", "challenge", "unchallenge", "cancel", "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
+	case "register", "sighting", "challenge", "unchallenge", "cancel", "freeze", "unfreeze", "schedule", "unschedule", "capacity", "preview", "refresh", "request", "approve", "apply", "observe", "retire", "review", "withdraw", "release":
 		if len(args) != 2 {
 			return errors.New("provide an input file path")
 		}

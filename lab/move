@@ -1,0 +1,138 @@
+#!/bin/sh
+# Move both zones from PowerDNS to BIND 9 and back while a client uses them.
+# Run after ./lab/run managed, then finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+bind=zonectl-ddi-bind
+image=internetsystemsconsortium/bind9@sha256:978201d91548ec63c3b1c1befd5e6a3c9fa127f79f9058fd82d8e3493fe90ce1
+phase(){ { cat; echo "echo $1 >/run/move-phase"; } | docker exec -i "$server" sh -es; test "$(docker exec "$server" cat /run/move-phase)" = "$1"; }
+docker run -d --rm --pull never --platform linux/amd64 --name "$bind" --label org.zonectl.lab=isolated-v1 \
+ --network "container:$server" --cap-drop ALL --cap-add SETUID --cap-add SETGID --cap-add CHOWN --cap-add KILL \
+ --entrypoint sleep "$image" 3600 >/dev/null
+docker exec -i "$bind" sh -es <<'INNER'
+umask 027
+cd /etc/bind
+for k in move-read move-write; do tsig-keygen -a hmac-sha256 $k >$k.key; done
+cat >named.conf <<END
+include "/etc/bind/move-read.key";
+include "/etc/bind/move-write.key";
+options { directory "/var/cache/bind"; listen-on port 5301 { 192.0.2.10; }; listen-on-v6 { none; }; recursion no; allow-transfer { key move-read; }; notify no; dnssec-validation no; };
+controls { };
+zone "lab.test" { type primary; file "forward.zone"; update-policy { grant move-write zonesub ANY; }; };
+zone "2.0.192.in-addr.arpa" { type primary; file "reverse.zone"; update-policy { grant move-write zonesub ANY; }; };
+END
+chgrp -R bind /etc/bind
+INNER
+# The new zones start empty, except for one record that disagrees.
+docker exec -u bind "$bind" sh -ec '
+cd /var/cache/bind
+soa(){ printf "\$TTL 60\n@ IN SOA ns.lab.test. hostmaster.lab.test. 500 3600 600 86400 20\n@ IN NS ns.lab.test.\n"; }
+{ soa; printf "ns 30 IN A 192.0.2.10\nold 60 IN A 192.0.2.201\n"; } >forward.zone
+soa >reverse.zone'
+docker exec "$bind" named -u bind -c /etc/bind/named.conf
+for k in move-read move-write; do docker exec "$bind" cat "/etc/bind/$k.key" | docker exec -i "$server" sh -c 'umask 077; cat >"/run/zc/$1.key"; chown zonectl_runtime "/run/zc/$1.key"' sh "$k"; done
+docker cp lab/. "$server:/lab/"
+phase staged <<'INNER'
+umask 077
+cat >/run/move-lib.sh <<'LIB'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+refused(){ want=$1; shift; if "$@" >/run/x 2>&1; then echo "accepted: $*"; exit 1; fi; grep -q "$want" /run/x || { cat /run/x; exit 1; }; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; cat /run/api.log; return 1; }
+configure(){ jq "$1" /run/zc/config >/run/zc/next; chown zonectl_runtime /run/zc/next; mv /run/zc/next /run/zc/config; }
+act(){ jq -n --arg a "$1" --arg r "$2" '{Action:$a,Revision:$r,Reason:"Leave the old provider"}' >/run/act; }
+resolver(){ sed -i "s/^forward-zones=.*/forward-zones=lab.test=192.0.2.10:$1,2.0.192.in-addr.arpa=192.0.2.10:$1,.=192.0.2.10:$1/" /run/pdns-recursor/recursor.conf
+ kill "$(cat /run/recursor.pid)"; sleep 1; pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 & echo $! >/run/recursor.pid; sleep 2; }
+LIB
+. /run/move-lib.sh
+p(){ pdnsutil --config-dir=/run/pdns "$@" >/dev/null 2>&1; }
+p add-record lab.test @ MX 3600 '10 Mail.lab.test.'
+p add-record lab.test @ MX 3600 '20 mail2.lab.test.'
+p add-record lab.test www CNAME 60 plotter.lab.test.
+p add-record lab.test _sip._tcp SRV 60 '0 5 5060 plotter.lab.test.'
+p add-record lab.test '*.apps' A 60 192.0.2.202
+p add-record lab.test six AAAA 60 2001:0db8:0000::7
+p add-record lab.test branch NS 60 ns.branch.lab.test.
+p add-record lab.test ns.branch A 60 192.0.2.203
+p add-record lab.test old A 60 192.0.2.200
+for i in $(seq 1 120); do printf 'host-%s\t60\tIN\tA\t192.0.2.%s\n' "$i" "$((i%40+205))"; done >/run/hosts
+sqlite3 /run/pdns/zone.db "SELECT id FROM domains WHERE name='lab.test'" >/run/zone-id
+awk -v id="$(cat /run/zone-id)" '{printf "INSERT INTO records(domain_id,name,type,content,ttl,disabled) VALUES(%s,\"%s.lab.test\",\"A\",\"%s\",60,0);\n",id,$1,$5}' /run/hosts | sed "s/\"/'/g" | sqlite3 /run/pdns/zone.db
+sqlite3 /run/pdns/zone.db "INSERT INTO records(domain_id,name,type,content,ttl,disabled) VALUES($(cat /run/zone-id),'parked.lab.test','A','192.0.2.204',60,1)"
+source_state(){ sqlite3 /run/pdns/zone.db 'SELECT name,type,content,ttl,disabled FROM records ORDER BY 1,2,3' | sha256sum; }
+source_state >/run/source-before
+configure '.Move={BIND:{Transfer:"192.0.2.10:5301",KeyFile:"/run/zc/move-read.key"},Authority:"192.0.2.10:5301",Update:"192.0.2.10:5301",UpdateKeyFile:"/run/zc/move-write.key",Lock:"/run/zc/move.lock"}'
+restart
+zonectl move >/run/list
+jq -e '.Counts=={"missing":131,"same":1,"different":1,"review":1,"target":4} and (.Ready|not) and any(.Rows[];.Name=="parked.lab.test." and .State=="review") and any(.Rows[];.Name=="old.lab.test." and .State=="different")' /run/list >/dev/null || { jq '.Counts,[.Rows[]|select(.State!="missing")]' /run/list; exit 1; }
+rev=$(jq -r .Revision /run/list)
+act copy "$rev"; refused 'not the current move' zonectl move /run/act
+act propose "$rev"; refused 'role cannot' as developer move /run/act; zonectl move /run/act >/dev/null
+act approve "$rev"; refused 'role cannot' zonectl move /run/act; as reviewer move /run/act >/dev/null
+echo 'PASS the list names every record set, and only another person could approve it'
+# A rival takes one name between the approval and the copy.
+printf 'server 192.0.2.10 5301\nzone lab.test\nupdate add host-77.lab.test 60 A 192.0.2.99\nsend\n' | nsupdate -k /run/zc/move-write.key
+act copy "$rev"; refused 'has another host-77.lab.test. A' zonectl move /run/act
+test "$(dig +short @192.0.2.10 -p 5301 host-76.lab.test A | wc -l)" = 0
+printf 'server 192.0.2.10 5301\nzone lab.test\nupdate delete host-77.lab.test A\nsend\n' | nsupdate -k /run/zc/move-write.key
+zonectl move /run/act >/run/copied
+jq -e '.Left==0 and .Move.State=="staged" and (.Answers|length)==0 and (.Ready|not) and .Counts.different==1 and .Counts.review==1' /run/copied >/dev/null || { jq 'del(.Rows)' /run/copied; exit 1; }
+test "$(dig +short @192.0.2.10 -p 5301 old.lab.test A)" = 192.0.2.201
+test "$(dig +short @192.0.2.10 -p 5301 lab.test MX | sort | xargs)" = '10 mail.lab.test. 20 mail2.lab.test.'
+test "$(dig +short @192.0.2.10 -p 5301 any.apps.lab.test A)" = 192.0.2.202
+source_state | cmp - /run/source-before
+echo 'PASS a rival record stopped the copy before any write. 131 record sets were copied, the disagreeing one was left alone, and PowerDNS is unchanged'
+# A person settles the two open points at the providers.
+printf 'server 192.0.2.10 5301\nzone lab.test\nupdate delete old.lab.test A\nupdate add old.lab.test 60 A 192.0.2.200\nsend\n' | nsupdate -k /run/zc/move-write.key
+p delete-rrset lab.test parked A
+zonectl move >/run/ready
+jq -e '.Ready and .Counts=={"same":133,"target":4}' /run/ready >/dev/null || { jq 'del(.Rows)' /run/ready; exit 1; }
+echo 'PASS both providers hold the same records and BIND answers every one of them'
+INNER
+docker exec "$server" cat /run/list | ruby api/response.rb move
+docker exec "$server" cat /run/ready | ruby api/response.rb move
+phase cutover <<'INNER'
+. /run/move-lib.sh
+umask 077
+jq '{API:.Provider.API,KeyFile:.Provider.KeyFile,Authority:.Provider.Authority,Update:.Execution.API,Lock:"/run/zc/move.lock"}' /run/zc/config >/run/old-provider
+configure '.Provider|=(.BIND={Transfer:"192.0.2.10:5301",KeyFile:"/run/zc/move-read.key"}|.API=""|.KeyFile=""|.Authority="192.0.2.10:5301")|.Execution.API="192.0.2.10:5301"|.Execution.UpdateKeyFile="/run/zc/move-write.key"'
+jq --slurpfile m /run/old-provider '.Move=$m[0]' /run/zc/config >/run/zc/next; chown zonectl_runtime /run/zc/next; mv /run/zc/next /run/zc/config
+restart
+resolver 5301
+kill -STOP "$(cat /run/authority.pid)" # The old provider is silent, so nobody can depend on it.
+zonectl refresh /lab/plan.csv | jq -e '.Snapshot.DNS=="BIND 9" and all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
+as developer request /lab/request.json | jq '{ID:.Plan.ID,Revision}' >/run/approve
+as reviewer approve /run/approve >/dev/null
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+INNER
+docker exec "$server" sh -c '. /run/move-lib.sh; test "$(dig +short @192.0.2.10 -p 53 printer-07.lab.test A)" = 192.0.2.50; test "$(dig +short @192.0.2.10 -p 53 www.lab.test A | tail -1)" = 192.0.2.46'
+docker cp lab/lease-hook "$device:/run/lease-hook"
+docker exec "$device" sh -ec 'ip -4 addr flush dev ddi0; ip link set ddi0 down; ip link set ddi0 address 02:00:00:00:00:07; ip link set ddi0 up; : >/run/observations; : >/run/client.leases'
+docker exec -d "$device" sh -ec 'echo $$ >/run/client.pid; exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/client.log 2>&1'
+docker exec "$device" sh -ec 'for i in $(seq 1 45); do if grep -q "^RENEW 192.0.2.50 " /run/observations; then break; fi; sleep 1; done; grep -q "^RENEW 192.0.2.50 " /run/observations; test "$(dig +short @192.0.2.10 printer-07.lab.test A)" = 192.0.2.50'
+./lab/attest >/dev/null
+echo 'PASS after the change to BIND, with PowerDNS silent, a new device was requested, published and verified by a real client'
+phase back <<'INNER'
+. /run/move-lib.sh
+umask 077
+kill -CONT "$(cat /run/authority.pid)"
+zonectl move >/run/list
+jq -e '.To|startswith("PowerDNS")' /run/list >/dev/null
+jq -e '[.Rows[]|select(.State=="missing")|.Name]==["50.2.0.192.in-addr.arpa.","printer-07.lab.test."]' /run/list >/dev/null || { jq '[.Rows[]|select(.State!="same")]' /run/list; exit 1; }
+rev=$(jq -r .Revision /run/list)
+act propose "$rev"; zonectl move /run/act >/dev/null
+act approve "$rev"; as reviewer move /run/act >/dev/null
+act copy "$rev"; zonectl move /run/act | jq -e '.Ready' >/dev/null
+resolver 5300
+test "$(dig +short @192.0.2.10 -p 53 printer-07.lab.test A)" = 192.0.2.50
+echo 'PASS going back first copied the device that was added after the change, so nothing was lost'
+act withdraw "$rev"; zonectl move /run/act | jq -e '.Counts.missing==2 and .Move==null' >/dev/null
+test -z "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)"
+test "$(dig +short @192.0.2.10 -p 5300 www.lab.test CNAME)" = plotter.lab.test.
+echo 'PASS withdrawing removed only the two copied record sets'
+INNER
+docker rm -f "$bind" >/dev/null
+./lab/run verify

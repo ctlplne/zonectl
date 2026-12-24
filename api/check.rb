@@ -40,7 +40,7 @@ raise 'open worksheet' unless capacity['additionalProperties']==false
 plan = body(paths.fetch('/plan').fetch('post'))
 exact_fields(plan,%w[Revision])
 raise 'open plan revision' unless plan['additionalProperties']==false
-{'session'=>%w[ID Verifier],'delegation'=>%w[Check],'freeze'=>%w[ID From Until Reason],'unfreeze'=>%w[ID Reason],'schedule'=>%w[ID Revision Start Until],'unschedule'=>%w[ID Revision Reason],'cancel'=>%w[ID Revision Reason],'challenge'=>%w[ID Host Value],'unchallenge'=>%w[ID]}.each do |name, expected|
+{'sighting'=>%w[Location Server Name Type Status Values Observed],'move'=>%w[Action Revision Reason],'session'=>%w[ID Verifier],'delegation'=>%w[Check],'freeze'=>%w[ID From Until Reason],'unfreeze'=>%w[ID Reason],'schedule'=>%w[ID Revision Start Until],'unschedule'=>%w[ID Revision Reason],'cancel'=>%w[ID Revision Reason],'challenge'=>%w[ID Host Value],'unchallenge'=>%w[ID]}.each do |name, expected|
   window = body(paths.fetch('/'+name).fetch('post'))
   exact_fields(window,expected)
   raise name unless window['additionalProperties']==false
@@ -62,7 +62,7 @@ end
   raise name unless input['unevaluatedProperties']==false && base['$ref']=='#/components/schemas/Decision'
   exact_fields(detail,expected)
 end
-puts "PASS 18 closed JSON action shapes"
+puts "PASS 20 closed JSON action shapes"
 require_relative 'response'
 answer=schemas.fetch('Answer')
 valid={'Server'=>'resolver','Name'=>'unit.lab.test.','Type'=>'A','Values'=>nil,'TTL'=>0,

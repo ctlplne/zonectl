@@ -84,6 +84,17 @@ func loadSite(path string, atSite bool) (*Server, error) {
 		}
 	}
 	files := append(s.Provider.Secrets(), s.Execution.UpdateKeyFile)
+	if s.Move != nil {
+		if _, err = s.Move.Target(s.Provider); err != nil {
+			return nil, fmt.Errorf("the next provider: %w", err)
+		}
+		if s.Move.Lock != "" {
+			if _, err = s.Move.Writer(s.Provider); err != nil {
+				return nil, fmt.Errorf("the next provider: %w", err)
+			}
+		}
+		files = append(files, s.Move.Secrets()...)
+	}
 	for _, h := range s.Webhooks {
 		files = append(files, h.SecretFile)
 	}
@@ -98,7 +109,7 @@ func loadSite(path string, atSite bool) (*Server, error) {
 	seen := map[string]bool{}
 	for _, u := range s.Users {
 		switch u.Role {
-		case "operator", "approver", "observer", "requester", monitorRole, validatorRole:
+		case "operator", "approver", "observer", "requester", monitorRole, validatorRole, probeRole:
 		default:
 			return nil, errors.New("invalid role")
 		}
@@ -298,7 +309,9 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 	// A monitor token gives no other site data, not even on another site. A
 	// validator token has no cross-site views.
 	cross := r.URL.Path == "/v1/overview" || r.URL.Path == "/v1/find"
-	hidden := func(role string) bool { return role == monitorRole || role == validatorRole && cross }
+	hidden := func(role string) bool {
+		return role == monitorRole || (role == validatorRole || role == probeRole) && cross
+	}
 	allowed = slices.DeleteFunc(allowed, func(s *estateSite) bool {
 		u, _ := s.user(r)
 		return hidden(u.Role)

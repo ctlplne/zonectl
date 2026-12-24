@@ -26,7 +26,7 @@ var needsSite = []string{
 	"POST /v1/preview", "POST /v1/refresh", "GET /v1/plan", "POST /v1/plan", "POST /v1/capacity", "GET /v1/device", "GET /v1/export",
 	"GET /v1/views", "GET /v1/validation", "GET /v1/dhcp6", "POST /v1/delegation",
 	"POST /v1/request", "POST /v1/approve", "POST /v1/apply", "POST /v1/observe", "POST /v1/retire", "POST /v1/review", "POST /v1/withdraw", "POST /v1/release",
-	"POST /v1/challenge", "POST /v1/unchallenge",
+	"POST /v1/challenge", "POST /v1/unchallenge", "GET /v1/move", "POST /v1/move",
 }
 
 const (

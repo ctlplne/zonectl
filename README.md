@@ -369,6 +369,37 @@ zonectl never stores a credential in its database, history or exports. The confi
 - systemd credentials and mounted Kubernetes or container secrets are ordinary files here and work without extra settings. A vault or trstctl can write the files.
 - Keep the database password out of the environment where you can. PostgreSQL accepts `passfile=/run/zonectl/pgpass` in `ZONECTL_DB`, or local peer authentication without a password.
 
+## Move to another DNS provider
+
+zonectl can move the two zones of a site between any of its DNS providers while clients keep using the current one. Create empty zones at the new provider first. Then describe it in the site configuration and restart:
+
+```json
+"Move": {
+  "BIND": {"Transfer": "192.0.2.30:53", "KeyFile": "/run/zonectl/transfer.key"},
+  "Authority": "192.0.2.30:53",
+  "Update": "192.0.2.30:53",
+  "UpdateKeyFile": "/run/zonectl/update.key",
+  "Lock": "/run/zonectl/move.lock"
+}
+```
+
+Use `BIND`, `Cloud`, or `API` and `KeyFile`, exactly as for a site of that kind. `Update`, `UpdateKeyFile` and `Lock` grant write access. Leave them out to compare only.
+
+1. **Compare** with **Compare both providers** in the console or `zonectl move`. Every record set is the same, to copy, different, only at the new provider, set by the new provider itself, or left for you to review. The last group holds aliases, routing rules, disabled records and types that zonectl cannot write there. Nothing is dropped silently.
+2. **Propose and approve.** An operator proposes exactly this list, and another person approves it. If the current provider changes a listed record or adds one, the copy stops and you propose again.
+3. **Copy.** Only missing record sets are created. zonectl never changes or replaces a record that the new provider already has. If an answer is lost, repeat the step. It checks what arrived first.
+4. **Check.** When nothing is missing, zonectl asks the new servers for every record. **Ready** means that both providers hold the same records and the new servers answer for them.
+5. **Change over yourself.** Freeze changes, change the delegation or the forwarding of your resolvers, and configure the site for the new provider. Put the old provider into `Move`. Old answers stay in caches for up to their TTL, so keep the old provider running.
+6. **Go back if you must.** With the old provider in `Move`, the same steps copy everything that was added since, before you change the delegation back.
+
+`{"Action": "withdraw", ...}` or **Withdraw what was copied** removes what a move created, except for records that somebody changed since.
+
+```json
+{"Action": "propose", "Revision": "THE_REVISION_OF_THE_LIST", "Reason": "Leave the old provider"}
+```
+
+zonectl does not move SOA and apex NS records, DNSSEC keys, comments, tags or DHCP settings. For a signed zone, remove the DS record at the parent and wait for its TTL before the change. Run `./lab/move` after a fresh `./lab/run managed` to rehearse a move from PowerDNS to BIND and back with a client.
+
 ## Track domains and delegation
 
 zonectl can watch the registered domains that your names depend on. It compares three things: your register, the parent zone and the domain's own servers. It never renews, pays for or transfers a domain, and it changes nothing at a registrar or parent.
@@ -427,6 +458,16 @@ Freezes and schedules belong to one site. Schedules cover new devices, not retir
 A requester can take back their own request, and an approver can reject one, as long as nothing was written. Use **Cancel this request** or **Reject this request** in the console, or `zonectl cancel cancel.json` with `ID`, `Revision` and `Reason`. The address and name are free again at once, and an open schedule ends.
 
 Use **Compare with live systems** or `zonectl device CHANGE_ID` to compare one published device with its reservation, both records and all four answers. If a source does not answer, `Complete` is false and an empty list of differences proves nothing.
+
+### Answers seen elsewhere
+
+zonectl checks each device itself, from the site and from a real client. If you also run probes in other places, for example with probectl, they can report what they see. Add a user with the role `probe` for each one. That token can only report. Send one answer at a time with `zonectl sighting report.json` or `POST /v1/sighting`:
+
+```json
+{"Location": "Lisbon office", "Server": "198.51.100.7:53", "Name": "printer-07.lab.test", "Type": "A", "Status": "NOERROR", "Values": "192.0.2.50", "Observed": "2026-12-24T09:00:00Z"}
+```
+
+The newest report of each place appears under **Compare with live systems** and in `zonectl device`, and says whether it agrees. Reports never verify a change, block one or stand in for a missing source, so everything works the same without any probe.
 
 To request devices from Terraform or OpenTofu, see [the provider](terraform/README.md).
 

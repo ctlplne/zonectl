@@ -63,16 +63,24 @@ func (s *Server) cancel(ctx context.Context, w http.ResponseWriter, r *http.Requ
 // device compares one change with the providers now. Any role may ask.
 func (s *Server) device(ctx context.Context, id string) (ddi.DeviceCheck, error) {
 	var job store.Work
+	var seen []ddi.Elsewhere
 	if err := s.DB.Do(ctx, false, func(t *store.Tx) error {
 		var e error
-		job, e = t.Work(id)
+		if job, e = t.Work(id); e != nil {
+			return e
+		}
+		seen, e = t.Sightings(job.Plan.Names())
 		return e
 	}); err != nil {
 		return ddi.DeviceCheck{}, err
 	}
 	if job.State == "cancelled" || job.State == "retired" {
-		return ddi.DeviceCheck{ID: job.Plan.ID, State: job.State, Revision: job.Revision, Name: job.Plan.Claim.Name, Address: job.Plan.Claim.Address, Device: job.Plan.Claim.Device, Checked: time.Now().UTC(), Complete: true, Drift: []string{}}, nil
+		return ddi.DeviceCheck{ID: job.Plan.ID, State: job.State, Revision: job.Revision, Name: job.Plan.Claim.Name, Address: job.Plan.Claim.Address, Device: job.Plan.Claim.Device, Checked: time.Now().UTC(), Complete: true, Drift: []string{}, Elsewhere: []ddi.Elsewhere{}}, nil
 	}
 	snap := s.Provider.Collect(ctx, []ddi.Assignment{job.Plan.Claim})
-	return job.Plan.Check(job.State, snap, time.Now()), nil
+	out := job.Plan.Check(job.State, snap, time.Now())
+	if len(seen) > 0 {
+		out.Elsewhere = job.Plan.Compare(seen, time.Now())
+	}
+	return out, nil
 }

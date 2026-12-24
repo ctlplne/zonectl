@@ -138,6 +138,7 @@ function signedIn(text:string){
 function resetSite(){
  session++
  drafts.clear()
+ resetMove()
  resetCapacity()
  resetSearch()
  resetPlan()
@@ -390,6 +391,45 @@ type ServerSide={Server:string,Problem:string,Serial:number,Nameservers:string[]
 type DomainCheck={Parents:ParentSide[],Servers:ServerSide[],Registry?:{Expires:string,Registrar:string,Source:Source}}
 type DomainAlert={ID:string,Domain:string,Owner:string,Level:string,Problem:string,Action:string,State:string,Since:string,Fixed?:string,Confirmed:boolean}
 type DomainReport={Checked:string|null,Stale:boolean,Domains:{Name:string,Registration:Registered|null,Check:DomainCheck|null}[],Alerts:DomainAlert[],Next:string}
+type MoveRow={Name:string,Type:string,State:string,TTL:number,Values:string[],Target?:string[],TargetTTL?:number,Note?:string}
+type MoveReport={From:string,To:string,Checked:string,Revision:string,Counts:Record<string,number>,Rows:MoveRow[],Move:{Revision:string,State:string,Requester:string}|null,Left:number,Answers:string[],Ready:boolean,Next:string}
+let moveUser={ID:'',Role:''}
+function resetMove(){
+ for(const id of ['move-sides','move-next'])el(id).textContent=''
+ for(const id of ['move-counts','move-rows'])el(id).replaceChildren()
+ el('move-form').hidden=true
+}
+function drawMove(m:MoveReport){
+ el('move-sides').textContent='From '+m.From+' to '+m.To+'. Compared '+m.Checked+'.'
+ el('move-next').textContent=(m.Ready?'Ready. ':'')+m.Next+(m.Answers.length?' Different answers: '+m.Answers.join(', ')+'.':'')
+ const words:Record<string,string>={same:'The same at both',missing:'To copy',different:'Different',review:'To review by hand',extra:'Only at the new provider',target:'Set by the new provider'}
+ table('move-counts',['Record sets','Number'],Object.entries(words).filter(([k])=>m.Counts[k]).map(([k,v])=>[v,String(m.Counts[k])]))
+ const rows=m.Rows.filter(r=>r.State!=='same')
+ table('move-rows',['Name and type','State','Current provider','New provider','Note'],rows.slice(0,500).map(r=>[r.Name+'\n'+r.Type,words[r.State]??r.State,r.Values.length?r.Values.join('\n')+'\nTTL '+r.TTL:'None',r.Target?.length?r.Target.join('\n')+'\nTTL '+r.TargetTTL:'None',r.Note??'']))
+ const {ID,Role}=moveUser,state=m.Move?.State,current=m.Move?.Revision===m.Revision
+ let action='',label='',revision=m.Revision
+ if(Role==='operator'&&state==='approved'&&m.Left){action='copy';label='Copy the approved record sets';revision=m.Move!.Revision}
+ else if(Role==='operator'&&m.Left&&!(state==='proposed'&&current)){action='propose';label='Propose copying '+m.Left+' record sets'}
+ else if(Role==='approver'&&state==='proposed'&&current&&!samePerson(ID,m.Move!.Requester)){action='approve';label='Approve copying '+m.Left+' record sets'}
+ const undo=Role==='operator'&&(state==='staged'||state==='approved')
+ el('move-act').hidden=!action
+ el('move-act').textContent=label
+ el('move-withdraw').hidden=!undo
+ el('move-form').hidden=!action&&!undo
+ const act=async(Action:string,Revision:string)=>{
+  if(!input('move-reason').reportValidity())return
+  message('Working at both providers.')
+  try{drawMove(await api('move',JSON.stringify({Action,Revision,Reason:input('move-reason').value})) as MoveReport);input('move-reason').value='';message('Done. Read the next step.')}
+  catch(e){message((e as Error).message)}
+ }
+ el('move-form').onsubmit=e=>{e.preventDefault();if(action)void act(action,revision)}
+ el('move-withdraw').onclick=()=>void act('withdraw',m.Move!.Revision)
+}
+el('move-read').onclick=async()=>{
+ resetMove()
+ el('move-next').textContent='Reading both providers.'
+ try{drawMove(await api('move') as MoveReport)}catch(e){el('move-next').textContent=(e as Error).message}
+}
 function drawDomains(d:DomainReport,role:string){
  el('domains-next').textContent=d.Next+(d.Checked?' Last check '+d.Checked+'.':'')
  el('domains-tools').hidden=role!=='operator'
@@ -511,6 +551,8 @@ async function changes(){
  el('import').hidden=user.Role!=='operator'
  el('netbox').hidden=user.Role!=='operator'||!user.PlanSource
  el('save-csv').hidden=!!user.PlanSource
+ el('move').hidden=!user.Move
+ moveUser=user
  el('plan-owner').textContent=user.PlanSource
  el('export').hidden=user.Role!=='operator'
  const network=current?.Snapshot.Network
@@ -638,8 +680,8 @@ async function changes(){
     button.disabled=true
     result.textContent='Checking.'
     try{
-     const c=await api('device?id='+p.ID) as {Complete:boolean,Expected:boolean,Checked:string,Drift:string[]}
-     result.textContent=c.Checked+'\n'+(!c.Complete?'A source did not answer. This check proves nothing.':!c.Expected?'This change is in progress, so it cannot be compared yet.':c.Drift.length?'Differences: '+c.Drift.join('. ')+'.':'The reservation, both records and all answers match.')
+     const c=await api('device?id='+p.ID) as {Complete:boolean,Expected:boolean,Checked:string,Drift:string[],Elsewhere:{Location:string,Server:string,Type:string,Status:string,Values:string[],Observed:string,Recent:boolean,Agrees:boolean}[]}
+     result.textContent=c.Checked+'\n'+(!c.Complete?'A source did not answer. This check proves nothing.':!c.Expected?'This change is in progress, so it cannot be compared yet.':c.Drift.length?'Differences: '+c.Drift.join('. ')+'.':'The reservation, both records and all answers match.')+c.Elsewhere.map(x=>'\n'+x.Location+' saw '+(x.Values.join(', ')||x.Status)+' for '+x.Type+' at '+x.Server+', '+x.Observed+(x.Recent?'':' (old)')+(x.Agrees?'':'. This differs.')).join('')
     }catch(err){result.textContent=String(err)}
     button.disabled=false
    }

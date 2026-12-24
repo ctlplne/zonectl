@@ -261,6 +261,38 @@ func (t *Tx) LastSignIn(fixed string) (role string, at time.Time, err error) {
 	return role, at, err
 }
 
+// Sightings returns the newest report of each observer, place, server and type
+// about these names.
+func (t *Tx) Sightings(names []string) ([]ddi.Elsewhere, error) {
+	rows, err := t.Query(t.ctx, `SELECT DISTINCT ON (actor,body->>'Location',body->>'Server',body->>'Name',body->>'Type') actor,body FROM zonectl.events
+ WHERE kind='sighting' AND body->>'Name'=ANY($1) ORDER BY actor,body->>'Location',body->>'Server',body->>'Name',body->>'Type',seq DESC`, names)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ddi.Elsewhere, error) {
+		var x ddi.Elsewhere
+		var raw []byte
+		err := r.Scan(&x.By, &raw)
+		if err == nil {
+			err = json.Unmarshal(raw, &x.Sighting)
+		}
+		return x, err
+	})
+}
+
+// Moves rebuilds the provider moves of a site.
+func (t *Tx) Moves() ([]ddi.ZoneMove, error) {
+	rows, err := t.Query(t.ctx, byKind, []string{"move-proposed", "move-approved", "move-step", "move-staged", "move-withdrawn"})
+	if err != nil {
+		return nil, err
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.WindowEvent])
+	if err != nil {
+		return nil, err
+	}
+	return ddi.Moves(events)
+}
+
 // Windows rebuilds change freezes and schedules from the stored events.
 func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 	rows, err := t.Query(t.ctx, byKind, windowKinds)
@@ -277,7 +309,7 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 // noticeKinds are the events worth telling another system about. Reads, saved
 // observations and the delivery records themselves stay local.
 const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
- 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access')`
+ 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn')`
 
 // After returns notable events beyond a position, in order.
 func (t *Tx) After(seq int64, limit int) ([]Event, error) {
