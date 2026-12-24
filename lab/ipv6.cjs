@@ -26,6 +26,10 @@ async function run(){
   await pick('2001:db8:7::/64')
   await page.getByLabel('DUID',{exact:true}).waitFor()
   assert.equal(await page.getByLabel('MAC address',{exact:true}).count(),0)
+  // The saved comparison holds the forward and reverse answers for IPv6 names.
+  const answers=(await page.locator('#assignments tbody tr').first().locator('td').allInnerTexts())
+  assert.match(answers[3],/2001:db8:7::46/)
+  assert.match(answers[4],/NXDOMAIN/)
   const values={Hostname:'printer-09.lab.test',DUID:'00:03:00:01:02:00:00:00:00:09',Reason:'New printer','Retire on':'2030-01-01'}
   for(const [label,value] of Object.entries(values))await page.getByLabel(label,{exact:true}).fill(value)
   await page.locator('#request').getByLabel('Owner').fill('Facilities')

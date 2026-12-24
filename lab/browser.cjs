@@ -40,6 +40,14 @@ async function main() {
     assert.match(await page.locator('#assignments').innerText(),/192.0.2.46 · 02:00:00:00:00:45/)
     assert.match(await page.locator('#assignments').innerText(),/Active/)
     assert.match(await page.locator('#findings').innerText(),/Lease conflict/)
+    const sides=await page.locator('#repairs tbody tr').allInnerTexts()
+    const has=(...parts)=>assert.ok(sides.some(x=>parts.every(p=>x.includes(p))),parts.join(' '))
+    has('the plan, 192.0.2.45','plotter.lab.test. A','192.0.2.46','192.0.2.45 TTL 20')
+    has('the plan, 192.0.2.45','Kea','192.0.2.46 plotter','192.0.2.45 plotter.lab.test')
+    has('the plan, 192.0.2.45','45.2.0.192.in-addr.arpa. PTR','unexpected.lab.test.','plotter.lab.test. TTL 20')
+    has('what the device uses, 192.0.2.46','Address plan','192.0.2.45','192.0.2.46')
+    has('what the device uses, 192.0.2.46','46.2.0.192.in-addr.arpa. PTR','absent','plotter.lab.test. TTL 20')
+    console.log('PASS both ways to repair the discrepancy are shown with old and new values')
    }
   }
   await page.getByRole('button',{name:'Save observations'}).click()

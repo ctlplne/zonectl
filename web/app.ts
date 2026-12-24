@@ -2,13 +2,14 @@ type Assignment = {Address:string, Name:string, Device:string, Owner:string, Tag
 type Source = {System:string,Location:string, Observed:string, Expires:string, Problem:string}
 type Answer = {TTL:number,NegativeTTL?:number,Server:string, Name:string, Type:string, Source:Source, Values:string[], Status:string}
 type Lease = {Device:string, Address:string, End:number, State:number}
+type Repair = {Name:string,Device:string,Keep:string,Address:string,Steps:{Provider:string,Target:string,Before:string,After:string}[]|null,Blocked?:string}
 type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:string}
 type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer[],Serials:{Zone:string,Primary:number|null,Secondary:number|null}[]}
 type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
 type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean}
 type KeaNetwork={DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[],Restricts?:string[]}
-type InventoryReport = {Snapshot:{DNS?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[]}
+type InventoryReport = {Snapshot:{DNS?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -100,7 +101,7 @@ function render(){
  table('assignments',['CSV assignment','Owner and device','Kea lease','Forward lookup','Reverse lookup'],plan.map(a=>{
   const leases=(s.Network.Leases??[]).filter(l=>l.Device===a.Device||l.Address===a.Address)
   const answers=(typ:string)=>{
-   const name=typ==='A'?a.Name:a.Address.split('.').reverse().join('.')+'.in-addr.arpa.'
+   const name=typ==='PTR'?reverseName(a.Address):a.Name
    return [...(s.Answers??[]),...(secondary?.Answers??[])]
     .filter(r=>r.Type===typ&&r.Name===name)
     .map(r=>{
@@ -111,9 +112,21 @@ function render(){
     }).join('\n')
   }
   const leaseState=(l:Lease)=>l.State===1?'Declined':l.State===2?'Reclaimed':l.State?'State '+l.State:l.End*1000>Date.now()?'Active':'Expired'
-  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+leaseState(l)).join('\n')||'No lease observed',answers('A'),answers('PTR')]
+  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+leaseState(l)).join('\n')||'No lease observed',answers(a.Address.includes(':')?'AAAA':'A'),answers('PTR')]
  }))
+ table('repairs',['Device','To keep','Service and target','Now','Proposed'],current.Repairs.flatMap(r=>{
+  const who=r.Name+'\n'+r.Device,side=(r.Keep==='plan'?'the plan, ':'what the device uses, ')+r.Address
+  return r.Blocked?[[who,side,'Not possible','',r.Blocked+'.']]:(r.Steps??[]).map(x=>[who,side,x.Provider+'\n'+x.Target,x.Before,x.After])
+ }))
+ el('repair-panel').hidden=!current.Repairs.length
  table('findings',['Name or IP','Source','Observation','Next action'],issues.map(x=>[x.Name||x.Address,x.Source,x.Problem,x.Action]))
+}
+function reverseName(address:string){
+ if(!address.includes(':'))return address.split('.').reverse().join('.')+'.in-addr.arpa.'
+ const [head,tail]=address.split('::')
+ const left=head?head.split(':'):[],right=tail?tail.split(':'):[]
+ const groups=[...left,...Array(address.includes('::')?8-left.length-right.length:0).fill('0'),...right]
+ return [...groups.map(g=>g.padStart(4,'0')).join('')].reverse().join('.')+'.ip6.arpa.'
 }
 async function loadInventoryReport(path='inventory',body?:BodyInit){
  resetSearch()

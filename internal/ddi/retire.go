@@ -138,7 +138,11 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 	p.Reason = reason
 	p.Steps = nil
 	for _, m := range []Removal{f, r} {
-		p.Steps = append(p.Steps, Step{s.ZoneSource(), m.Before.Name + " " + m.Before.Type, strings.Join(m.Before.Values, ", "), fmt.Sprintf("%v TTL %d", m.After, m.Before.TTL), "Re-read the set before requesting restoration."})
+		after := "absent"
+		if len(m.After) > 0 {
+			after = fmt.Sprintf("%s TTL %d", strings.Join(m.After, ", "), m.Before.TTL)
+		}
+		p.Steps = append(p.Steps, Step{s.ZoneSource(), m.Before.Name + " " + m.Before.Type, strings.Join(m.Before.Values, ", "), after, "Re-read the set before requesting restoration."})
 	}
 	p.Steps = append(p.Steps, Step{"Kea", a.Device, a.Address, "absent", "Keep the live lease on hold."}, Step{"IPAM", a.Address, a.Owner, fmt.Sprintf("hold %ds after lease and cache expiry", seconds), "Recheck ownership and observers before reuse."})
 	return p, nil

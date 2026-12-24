@@ -1512,9 +1512,33 @@ components:
         application/json:
           schema:
             type: object
-            required: [Snapshot, Findings]
+            required: [Snapshot, Findings, Repairs]
             properties:
               Snapshot: {$ref: '#/components/schemas/Snapshot'}
+              Repairs:
+                type: array
+                maxItems: 101
+                description: Preview of the changes that would make the plan and the services agree. Empty unless every observation is fresh. zonectl never applies them.
+                items:
+                  type: object
+                  required: [Name, Device, Keep, Address, Steps]
+                  properties:
+                    Name: {type: string}
+                    Device: {type: string}
+                    Keep: {type: string, enum: [plan, device], description: Side that is taken to be right}
+                    Address: {type: string}
+                    Blocked: {type: string, description: Reason this side cannot be proposed}
+                    Steps:
+                      type: [array, 'null']
+                      items:
+                        type: object
+                        required: [Provider, Target, Before, After, Recovery]
+                        properties:
+                          Provider: {type: string}
+                          Target: {type: string}
+                          Before: {type: string}
+                          After: {type: string}
+                          Recovery: {type: string}
               Findings:
                 type: array
                 items:

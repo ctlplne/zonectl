@@ -1,0 +1,77 @@
+#!/bin/sh
+# Install, upgrade, roll back and remove the Debian package beside live DNS and
+# DHCP with a real client. Run after ./lab/run managed, ./lab/execute,
+# ./lab/client printer and ./lab/attest. Finish with ./lab/run clean.
+# usage: lab/replace OLD.deb NEW.deb
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+docker cp "$1" "$server:/run/old.deb"
+docker cp "$2" "$server:/run/new.deb"
+renewals(){ docker exec "$device" sh -c 'grep -c "^RENEW " /run/observations'; }
+before=$(renewals)
+# Ask both DNS servers twice a second until the end.
+docker exec -d "$server" sh -c '
+ : >/run/asked; echo $$ >/run/asking.pid
+ while [ ! -e /run/stop-asking ]; do
+  for port in 5300 53; do
+   a=$(dig +short +tries=1 +time=1 @192.0.2.10 -p $port printer-07.lab.test A)
+   p=$(dig +short +tries=1 +time=1 @192.0.2.10 -p $port -x 192.0.2.50)
+   echo "$(date +%s) $port ${a:-none} ${p:-none}" >>/run/asked
+  done
+  sleep 0.5
+ done'
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+serving(){ sha256sum /run/kea/kea.conf /run/pdns/pdns.conf /run/pdns-recursor/recursor.conf; cat /run/kea.pid /run/authority.pid /run/recursor.pid; for f in kea authority recursor; do cat "/proc/$(cat /run/$f.pid)/comm"; done; }
+state(){ runuser -u postgres -- psql -XAtq -d zonectl -c "SELECT md5(string_agg(e::text,'|' ORDER BY seq)) FROM zonectl.events e"; sha256sum /run/zc/config /run/zc/key /run/zc/netops; }
+# The running program must come from the package that was just installed.
+version(){ pgid >/dev/null; sha256sum /usr/bin/zonectl | cut -c1-64; }
+pgid(){ for p in /proc/[0-9]*; do if [ "$(cat "$p/comm" 2>/dev/null)" = zonectl ] && tr "\\0" " " <"$p/cmdline" | grep -q "^/usr/bin/zonectl serve "; then echo "${p#/proc/}"; return; fi; done; return 1; }
+stop(){ for p in /proc/[0-9]*; do if [ "$(cat "$p/comm" 2>/dev/null)" = zonectl ] && ! grep -qs '^State:.Z' "$p/status"; then kill "${p#/proc/}"; fi; done; sleep 1; }
+start(){
+ runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable' /usr/bin/zonectl serve /run/zc/config >/run/api.log 2>&1 &
+ for i in $(seq 1 10); do if /usr/bin/zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+ /usr/bin/zonectl device printer-07-001 | jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
+ /usr/bin/zonectl changes | jq -e '.[0].State=="verified"' >/dev/null
+}
+dpkg --compare-versions "$(dpkg-deb -f /run/old.deb Version)" lt "$(dpkg-deb -f /run/new.deb Version)"
+stop
+rm /usr/local/bin/zonectl
+serving >/run/serving.before
+state >/run/state.before
+used=
+for step in old new old new; do
+ dpkg -i "/run/$step.deb" >/run/dpkg.log 2>&1
+ (cd / && sha256sum --quiet -c usr/share/zonectl/SHA256SUMS)
+ start
+ now=$(version); used="$used $now"
+ serving | cmp - /run/serving.before
+ stop
+ state | cmp - /run/state.before
+ sleep 3
+done
+set -- $used
+test "$1" = "$3"; test "$2" = "$4"; test "$1" != "$2"
+echo 'PASS installed the older package, upgraded, rolled back and upgraded again. History, credentials and serving processes stayed the same'
+dpkg -r zonectl >/run/dpkg.log 2>&1
+test ! -e /usr/bin/zonectl
+if pgid >/dev/null; then exit 1; fi
+date +%s >/run/removed
+serving | cmp - /run/serving.before
+state | cmp - /run/state.before
+INNER
+removed=$(docker exec "$server" cat /run/removed)
+docker exec "$device" sh -ec '
+ for i in $(seq 1 40); do at=$(grep "^RENEW 192.0.2.50 " /run/observations | tail -1 | cut -d" " -f6); if [ "$at" -gt "$1" ]; then exit 0; fi; sleep 1; done
+ cat /run/observations; exit 1' sh "$removed"
+sleep 5
+docker exec "$server" sh -ec '
+ touch /run/stop-asking; sleep 2
+ total=$(wc -l </run/asked); bad=$(grep -cvE "^[0-9]+ (5300|53) 192.0.2.50 printer-07.lab.test.$" /run/asked || true)
+ test "$total" -gt 40
+ test "$bad" = 0 || { grep -vE " 192.0.2.50 printer-07.lab.test.$" /run/asked | head; exit 1; }
+ echo "PASS removed the package. $total rounds of forward and reverse lookups had no failure"'
+echo "PASS the client renewed $(($(renewals)-before)) times meanwhile, also after the removal at $removed"

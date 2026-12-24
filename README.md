@@ -57,6 +57,10 @@ After a successful `./lab/run`, use `./lab/client discrepancy` and then `./lab/b
 
 The internal Docker bridge uses isolated gateway mode and 198.51.100.0/24. The standard fixture admits only two labelled containers. The routed and redundant fixtures below add a third labelled guest. A point-to-point GRETAP link carries 192.0.2.0/24 Ethernet frames between their private namespaces. NET_ADMIN is scoped to these containers, with no host network, published ports or default routes. No host resolver files are mounted. The client hook configures only ddi0. Stop if the isolation assertions fail. PowerDNS Authoritative listens on 5300, the recursor on 53 and Kea on ddi0. A lab-only read filter logs request verbs and scoped zone paths. The lab is disposable, includes generated tokens and uses a development database. It is not an installation for shared use.
 
+### Repair a discrepancy
+
+**Proposed repairs** lists, for each device that disagrees with the plan, every value to change. There are up to two sides: keep the plan, or keep the address the device uses. Decide with the owner which one is right. Then make all changes of that side at the services and compare again. zonectl does not make these changes, and it proposes nothing while an observation is missing or expired. A side that another device, a declined address or a provider feature rules out says so. `zonectl preview PLAN.csv` returns the same list as `Repairs`. It holds about 100 entries, so repair those first and compare again.
+
 ## Find related records
 
 Use **Search saved inventory** to look up a hostname, complete IP, prefix, owner, MAC, change ID or tag. Press Enter. **Direct** rows match the query. **Related** rows share an exact name, address or device identifier with a direct row. A previous owner of a reused address can appear here. Review the state and timestamps before drawing conclusions. Select a change link to open the proposal and its evidence. Use **Disconnect** to clear the local session.

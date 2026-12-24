@@ -57,6 +57,7 @@ type Server struct {
 type Report struct {
 	Snapshot ddi.Snapshot
 	Findings []ddi.Finding
+	Repairs  []ddi.Repair
 }
 
 // identifier names what a request must supply for the device.
@@ -67,7 +68,10 @@ func identifier(s ddi.Scope) string {
 	return "MAC address"
 }
 
-func report(s ddi.Snapshot) Report { return Report{s, s.Findings(time.Now())} }
+func report(s ddi.Snapshot) Report {
+	now := time.Now()
+	return Report{s, s.Findings(now), s.Repairs(now)}
+}
 func send(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
