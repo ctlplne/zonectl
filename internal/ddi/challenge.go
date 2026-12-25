@@ -37,14 +37,15 @@ const ChallengeTTL = 30
 // An ACME dns-01 value is an unpadded base64url SHA-256 digest (RFC 8555).
 var challengeValue = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
-func (g ChallengeGrant) Validate(s Scope) error {
+// Validate takes the zone of the site and further ones.
+func (g ChallengeGrant) Validate(s Scope, more ...string) error {
 	if g.User == "" || len(g.Names) == 0 || len(g.Names) > 200 || g.Until.IsZero() {
 		return errors.New("a challenge grant needs a user, 1 to 200 host names and an end time")
 	}
 	for _, n := range g.Names {
 		h, err := Host(n)
-		if err != nil || !s.InZone(h) || h != n {
-			return errors.New("a challenge grant names hosts in this zone in full, in lower case and with a final dot")
+		if err != nil || h != n || !s.InZone(h) && !slices.ContainsFunc(more, func(zone string) bool { return h == zone || strings.HasSuffix(h, "."+zone) }) {
+			return errors.New("a challenge grant names hosts in the zones of this site in full, in lower case and with a final dot")
 		}
 	}
 	return nil

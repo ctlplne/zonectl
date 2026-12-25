@@ -156,11 +156,14 @@ func (s *Server) challenge(ctx context.Context, w http.ResponseWriter, r *http.R
 		send(w, 409, "The DNS change is uncertain. Send the same request again. "+err.Error()+".")
 		return
 	}
-	// Report publication only once the authority serves it, or stops serving it.
+	// Report publication only once every authority serves it, or stops serving it.
 	deadline := time.Now().Add(challengeWait)
-	for s.Provider.SeesTXT(ctx, c.Name, c.Value) != add {
+	for {
+		if all, none := s.Provider.SeesTXT(ctx, c.Name, c.Value); add && all || !add && none {
+			break
+		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
-			send(w, 409, "The provider accepted the change but the authority does not show it yet. Send the same request again.")
+			send(w, 409, "The provider accepted the change but an authoritative server does not show it yet. Send the same request again.")
 			return
 		}
 		time.Sleep(500 * time.Millisecond)

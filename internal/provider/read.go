@@ -42,7 +42,9 @@ type Config struct {
 	Policy string `json:",omitempty"`
 	// Access is the API of a PowerDNS Recursor, which tells and changes who may
 	// ask it.
-	Access                                    *ResolverAPI `json:",omitempty"`
+	Access *ResolverAPI `json:",omitempty"`
+	// Zones are further zones at the same DNS provider, such as a public one.
+	Zones                                     []MoreZone `json:",omitempty"`
 	Scope                                     ddi.Scope
 	API, KeyFile, Socket, Authority, Resolver string
 }
@@ -281,6 +283,9 @@ func (c Config) Validate() error {
 			return e
 		}
 	}
+	if e := c.validateZones(); e != nil {
+		return e
+	}
 	observers := []string{c.Authority, c.Resolver}
 	if c.Secondary != "" {
 		observers = append(observers, c.Secondary)
@@ -317,7 +322,7 @@ func (c Config) Secrets() []string {
 
 // holds tells whether this site reads and writes a zone.
 func (c Config) holds(zone string) bool {
-	return zone == c.Scope.Zone || zone == c.Scope.Reverse || c.Policy != "" && zone == c.Policy
+	return zone == c.Scope.Zone || zone == c.Scope.Reverse || c.Policy != "" && zone == c.Policy || c.more(zone) != nil
 }
 
 func endpoints(observers ...string) error {
@@ -345,7 +350,7 @@ func (c Config) powerAt(ctx context.Context, method, zone, below string, body []
 	if err != nil || len(bytes.TrimSpace(key)) == 0 {
 		return nil, secret.Reason(err, "missing API key")
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.API+"/api/v1/servers/localhost/zones/"+zone+below, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.API+"/api/v1/servers/localhost"+zonePath(zone)+below, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -408,11 +413,11 @@ func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error)
 		return r, err
 	}
 	if c.Cloud != nil {
-		z, err := c.Cloud.zone(c.Scope, zone)
+		account, z, err := c.cloudZone(zone)
 		if err != nil {
 			return nil, err
 		}
-		return c.Cloud.read(ctx, z)
+		return account.read(ctx, z)
 	}
 	data, err := c.power(ctx, http.MethodGet, zone, nil)
 	if err != nil {

@@ -150,7 +150,7 @@ func loadSite(path string, atSite bool) (*Server, error) {
 		}
 	}
 	for _, g := range s.Challenges {
-		if err = g.Validate(s.Provider.Scope); err != nil {
+		if err = g.Validate(s.Provider.Scope, s.Provider.MoreNames()...); err != nil {
 			return nil, err
 		}
 		if s.Execution == (provider.Grant{}) || !slices.ContainsFunc(s.Users, func(u User) bool { return u.ID == g.User && u.Role == validatorRole }) {
@@ -219,6 +219,17 @@ func newEstate(servers []*Server) (*Estate, error) {
 			// Two views of one subnet may be observed. Only one may change it.
 			if a.Tenant == b.Tenant && a.Domain == b.Domain && p.Overlaps(netip.MustParsePrefix(b.Prefix)) && s.Execution.Exclusive && other.Execution.Exclusive {
 				return nil, fmt.Errorf("sites %s and %s both change the same addresses", b.Site, a.Site)
+			}
+			// One site looks after a further zone. It could not know what another one
+			// keeps there.
+			if a.Tenant == b.Tenant && a.View == b.View && a.Domain == b.Domain {
+				for _, pair := range [][2]*Server{{s, other.Server}, {other.Server, s}} {
+					for _, zone := range pair[0].Provider.MoreNames() {
+						if pair[1].Provider.Holds(zone) {
+							return nil, fmt.Errorf("sites %s and %s both name the zone %s. Leave it out of Zones at one of them", b.Site, a.Site, strings.TrimSuffix(zone, "."))
+						}
+					}
+				}
 			}
 		}
 		for _, u := range s.Users {

@@ -47,7 +47,7 @@ type signingReport struct {
 const shownKeyChanges = 10
 
 func (s *Server) ownZone(name string) bool {
-	return name == s.Provider.Scope.Zone || name == s.Provider.Scope.Reverse
+	return s.Provider.Holds(name)
 }
 
 // domainsNow asks every side about these domains.

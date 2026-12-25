@@ -118,7 +118,12 @@ for n in 7 9; do jq -e '.State=="awaiting-observation"' /run/r$n >/dev/null; don
 jq -e '.Dhcp4.subnet4|map({key:(.id|tostring),value:([.reservations[]["ip-address"]]|sort)})|from_entries|.["7"]==["192.0.2.46","192.0.2.50"] and .["8"]==["198.18.32.18","198.18.32.255"] and .["9"]==["198.18.64.5"]' /run/kea/kea.conf >/dev/null
 neighbour | cmp /run/neighbour -
 test "$(dig +short @192.0.2.10 -p 5300 -x 198.18.32.255)" = printer-09.lab.test.
-echo 'PASS two approved changes landed together on one Kea server. The other team subnet stayed identical'
+# Both sites hold devices in the same zone. A record change at one leaves those of
+# the other alone.
+printf 'name,type,value\nprinter-09,TXT,x\n' >/run/foreign.csv
+if on "$bench" as developer record check /run/foreign.csv >/run/x 2>&1; then exit 1; fi; grep -q 'belongs to a device of the site annex' /run/x
+if on "$annex" as developer record check /run/foreign.csv >/run/x 2>&1; then exit 1; fi; grep -q 'belongs to the device change printer-09-001' /run/x
+echo 'PASS two approved changes landed together on one Kea server. The other team subnet stayed identical, and neither site may change records of a device of the other'
 INNER
 docker exec -d "$client" sh -c ': >/run/observations1; echo $$ >/run/client1.pid; exec dhclient -4 -d -v -pf /run/dhcp1.pid -lf /run/client1.leases -sf /run/estate-hook ddi1 >/run/client1.log 2>&1'
 docker exec -i "$client" sh -es <<'INNER' >/dev/null || { docker exec "$client" tail -15 /run/client1.log; exit 1; }

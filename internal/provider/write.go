@@ -261,11 +261,11 @@ func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool, ttl
 		return c.BIND.publish(ctx, zone, name, typ, content, ttl, sibling)
 	}
 	if c.Cloud != nil {
-		z, e := c.Cloud.zone(c.Scope, zone)
+		account, z, e := c.cloudZone(zone)
 		if e != nil {
 			return e
 		}
-		return c.Cloud.publish(ctx, z, name, typ, content, ttl)
+		return account.publish(ctx, z, name, typ, content, ttl)
 	}
 	r, e := c.ReadZone(ctx, zone)
 	if e != nil {
@@ -302,11 +302,11 @@ func (c Config) Withdraw(ctx context.Context, m ddi.Removal) error {
 		return c.BIND.withdraw(ctx, m)
 	}
 	if c.Cloud != nil {
-		z, e := c.Cloud.zone(c.Scope, zone)
+		account, z, e := c.cloudZone(zone)
 		if e != nil {
 			return e
 		}
-		return c.Cloud.withdraw(ctx, z, m)
+		return account.withdraw(ctx, z, m)
 	}
 	rr := map[string]any{"name": m.Before.Name, "type": m.Before.Type, "changetype": "DELETE"}
 	if len(m.After) > 0 {

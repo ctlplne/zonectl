@@ -80,6 +80,22 @@ func (s *Server) check(ctx context.Context, out io.Writer) (failed int) {
 			line(fmt.Sprintf("%s %s for %s", server.role, server.address, zone), problem, "")
 		}
 	}
+	further, problems := c.MoreRecords(ctx)
+	for _, r := range further {
+		records[r.Zone]++
+	}
+	for _, zone := range c.MoreNames() {
+		line(c.DNSSystem()+" "+zone, problems[zone], fmt.Sprintf(", %d record sets", records[zone]))
+		for _, x := range c.Servers(zone) {
+			problem := ""
+			if a := c.Reply(ctx, x.Address, zone, "SOA"); a.Problem != "" {
+				problem = a.Problem
+			} else if a.Status != "NOERROR" || len(a.Values) == 0 {
+				problem = "it does not know this zone"
+			}
+			line(fmt.Sprintf("%s%s %s for %s", strings.ToUpper(x.Role[:1]), x.Role[1:], x.Address, zone), problem, "")
+		}
+	}
 	if c.Access != nil {
 		set, zones := c.Settings(ctx), 0
 		for _, r := range set.Records {

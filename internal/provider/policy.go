@@ -256,7 +256,7 @@ func (c Config) Reply(ctx context.Context, server, name, typ string) ddi.Reply {
 	r, err := c.askSet(ctx, server, name, code)
 	if err != nil {
 		out.Problem = ddi.Sentence(err.Error())
-		if server == c.Resolver && strings.Contains(err.Error(), "SERVFAIL") {
+		if c.recurses(server) && strings.Contains(err.Error(), "SERVFAIL") {
 			// The same question without checks tells whether signatures are the reason.
 			m := new(dns.Msg).SetQuestion(name, code)
 			m.CheckingDisabled = true
@@ -286,7 +286,7 @@ func (c Config) Reply(ctx context.Context, server, name, typ string) ddi.Reply {
 			out.TTL = *ttl
 		}
 	}
-	if server == c.Resolver {
+	if c.recurses(server) {
 		m := new(dns.Msg).SetQuestion(name, code)
 		m.SetEdns0(1232, true)
 		if x, e := exchange(ctx, dns.Client{Timeout: 2 * time.Second}, m, server); e == nil && x.AuthenticatedData {

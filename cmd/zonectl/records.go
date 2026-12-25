@@ -88,11 +88,11 @@ func (st recordState) change(id string) (ddi.RecordChange, bool) {
 	return st.changes[i], true
 }
 
-// readRecords reads both zones and the settings now, and what zonectl itself
-// keeps in them.
+// readRecords reads all zones and the settings now, and what zonectl itself keeps
+// in them.
 func (s *Server) readRecords(ctx context.Context) (recordState, error) {
 	p := s.Provider
-	st := recordState{rules: ddi.RecordRules{Policy: p.Policy, Scope: p.Scope, Held: map[string]string{}, Writes: p.WritesRecord, Public: p.Public(), Plain: p.PlainNames(), Resolver: p.Resolver}}
+	st := recordState{rules: ddi.RecordRules{Policy: p.Policy, Scope: p.Scope, Held: map[string]string{}, Writes: p.WritesRecord, Public: p.Public(), Plain: p.PlainNames(), Resolver: p.Resolver, More: p.MoreNames(), Open: p.OpenZones()}}
 	for _, server := range []string{p.Authority, p.Secondary, p.Resolver} {
 		if at, err := netip.ParseAddrPort(server); err == nil {
 			st.rules.Servers = append(st.rules.Servers, at.Addr().String())
@@ -116,6 +116,16 @@ func (s *Server) readRecords(ctx context.Context) (recordState, error) {
 				st.running = append(st.running, j.Plan.ID)
 			}
 		}
+		// Several sites can share a zone, and each one keeps its own devices there.
+		others, e := t.OtherDevices()
+		if e != nil {
+			return e
+		}
+		for _, d := range others {
+			why := "a device of the site " + d.Site
+			st.rules.Held[d.Name] = why
+			st.rules.Held[reverseName(d.Address)] = why
+		}
 		values, e := t.Challenges()
 		if e != nil {
 			return e
@@ -129,15 +139,18 @@ func (s *Server) readRecords(ctx context.Context) (recordState, error) {
 		return e
 	})
 	if err != nil {
-		return st, errors.New("the history cannot be read")
+		return st, historyProblem(err)
 	}
 	var settings provider.Settings
+	var further []ddi.Record
 	var wait sync.WaitGroup
 	wait.Go(func() { settings = p.Settings(ctx) })
+	wait.Go(func() { further, st.rules.Unread = p.MoreRecords(ctx) })
 	st.rules.Records, err = p.RecordZones(ctx)
 	wait.Wait()
-	st.rules.Records = append(st.rules.Records, settings.Records...)
-	st.rules.DHCP, st.rules.Unread, st.rules.Own = settings.DHCP, settings.Problems, ddi.Forwarded(st.changes)
+	st.rules.Records = slices.Concat(st.rules.Records, further, settings.Records)
+	maps.Copy(st.rules.Unread, settings.Problems)
+	st.rules.DHCP, st.rules.Own = settings.DHCP, ddi.Forwarded(st.changes)
 	st.rules.DHCP.Delegated = s.Delegated
 	return st, err
 }
@@ -238,11 +251,15 @@ func (s *Server) records(ctx context.Context, w http.ResponseWriter, r *http.Req
 
 func (s *Server) recordReport(st recordState, q string) recordReport {
 	out := recordReport{Checked: time.Now().UTC(), Zones: []string{s.Provider.Scope.Zone, s.Provider.Scope.Reverse}, Sets: []recordSet{}, Problems: []string{}}
-	if st.rules.Policy != "" {
+	if out.Zones = append(out.Zones, st.rules.More...); st.rules.Policy != "" {
 		out.Zones = append(out.Zones, st.rules.Policy)
 	}
-	for _, typ := range slices.Sorted(maps.Keys(st.rules.Unread)) {
-		out.Problems = append(out.Problems, "Settings of type "+typ+" could not be read. "+sentence(st.rules.Unread[typ]))
+	for _, part := range slices.Sorted(maps.Keys(st.rules.Unread)) {
+		what := "Settings of type " + part
+		if strings.HasSuffix(part, ".") {
+			what = "The zone " + part
+		}
+		out.Problems = append(out.Problems, what+" could not be read. "+sentence(st.rules.Unread[part]))
 	}
 	dynamic := st.rules.Dynamic()
 	term := strings.ToLower(q)
@@ -459,7 +476,7 @@ func (s *Server) askRecords(ctx context.Context, u User, a recordAsk) (out recor
 	if bad != nil {
 		return out, sentence(bad.Error()), nil
 	}
-	c.Views = append(s.besides(c, st.changes), s.disturbed(ctx, st, c.Sets)...)
+	c.Views = slices.Concat(s.besides(c, st.changes), s.disturbed(ctx, st, c.Sets), st.rules.Completed(a.steps))
 	if action == "preview" {
 		c.Proposed = time.Now().UTC()
 		c.Views = append(c.Views, s.otherViews(ctx, namesOf(c))...)
@@ -542,7 +559,7 @@ func (s *Server) fits(ctx context.Context, r ddi.RecordRules, sets []ddi.SetChan
 		if c.Type != "DS" || c.After == nil {
 			continue
 		}
-		hosts, known := r.NameServers(sets, c.Name)
+		hosts, known := r.NameServers(sets, c)
 		ok, err := s.Provider.Resolves(ctx, s.Provider.Hosts(ctx, hosts, known), c.Name, c.After.Values)
 		if err != nil {
 			return errors.New("zonectl cannot tell whether these DS records fit. A wrong one makes the whole domain fail. " + sentence(err.Error()))
@@ -832,7 +849,7 @@ func (s *Server) checkRecords(ctx context.Context, u User, id, revision string) 
 	}
 	answers, waiting := []recordAnswer{}, []string{}
 	ask := func(role, server string, want []ddi.SetChange) {
-		if server == "" && role != dhcpRole || len(want) == 0 {
+		if len(want) == 0 {
 			return
 		}
 		for i, a := range s.Provider.Seen(ctx, want, server) {
@@ -854,16 +871,34 @@ func (s *Server) checkRecords(ctx context.Context, u User, id, revision string) 
 			}
 		}
 	}
+	// Each zone can have servers of its own. The resolver comes last, because it
+	// learns from the others.
 	all := st.rules.Expected(c.Sets)
-	of := func(list []ddi.SetChange, types ...string) []ddi.SetChange {
-		return slices.DeleteFunc(slices.Clone(list), func(x ddi.SetChange) bool {
-			return !slices.Contains(types, cmp.Or(map[bool]string{true: x.Type}[ddi.Setting(x.Type)], "record"))
-		})
+	decided := st.rules.Decide(all, true)
+	for _, role := range []string{"authority", "secondary", "resolver"} {
+		var servers []string
+		parts := map[string][]ddi.SetChange{}
+		for i, x := range all {
+			switch {
+			case x.Type == ddi.DHCPType, role != "resolver" && ddi.Setting(x.Type) && x.Type != ddi.PolicyType, role == "secondary" && x.Type == ddi.PolicyType:
+				continue
+			case role == "resolver":
+				x = decided[i]
+			}
+			for _, server := range s.Provider.Servers(x.Zone) {
+				if server.Role == role {
+					if parts[server.Address] == nil {
+						servers = append(servers, server.Address)
+					}
+					parts[server.Address] = append(parts[server.Address], x)
+				}
+			}
+		}
+		for _, server := range servers {
+			ask(role, server, parts[server])
+		}
 	}
-	ask("authority", s.Provider.Authority, of(all, "record", ddi.PolicyType))
-	ask("secondary", s.Provider.Secondary, of(all, "record"))
-	ask("resolver", s.Provider.Resolver, of(st.rules.Decide(all, true), "record", ddi.PolicyType, ddi.AccessType, ddi.ForwardType))
-	ask(dhcpRole, "", of(all, ddi.DHCPType))
+	ask(dhcpRole, "", slices.DeleteFunc(slices.Clone(all), func(x ddi.SetChange) bool { return x.Type != ddi.DHCPType }))
 	if len(waiting) == 0 && c.State == "published" {
 		err = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			list, e := t.RecordChanges()
@@ -894,6 +929,15 @@ func (s *Server) checkRecords(ctx context.Context, u User, id, revision string) 
 }
 
 const dhcpRole = "DHCP server"
+
+// historyProblem keeps the words of a problem that only an administrator can
+// solve, and nothing else that the database says.
+func historyProblem(err error) error {
+	if errors.Is(err, store.ErrOldRules) {
+		return err
+	}
+	return errors.New("the history cannot be read")
+}
 
 // PowerDNS Recursor repeats a blocked answer for up to a minute from its packet
 // cache, also after it has loaded another policy.

@@ -54,4 +54,23 @@ END $$;
 GRANT SELECT,INSERT,UPDATE ON zonectl.site_lease TO zonectl_runtime;
 GRANT SELECT,INSERT,UPDATE,DELETE ON zonectl.jobs TO zonectl_runtime;
 GRANT SELECT ON zonectl.worker_logins TO zonectl_runtime;
+-- Several sites can share a zone. This function names the devices of the others
+-- there, because a change of records must leave them alone. A caller sees no other
+-- tenant, view or zone, and a worker login only what belongs to its own site.
+DROP POLICY IF EXISTS owner_reads ON zonectl.claims;
+CREATE POLICY owner_reads ON zonectl.claims FOR SELECT TO CURRENT_USER USING (true);
+DROP POLICY IF EXISTS owner_reads ON zonectl.worker_logins;
+CREATE POLICY owner_reads ON zonectl.worker_logins FOR SELECT TO CURRENT_USER USING (true);
+CREATE OR REPLACE FUNCTION zonectl.other_devices() RETURNS TABLE(name text, address text, site text)
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+ WITH here AS (SELECT current_setting('zonectl.tenant',true) AS tenant, current_setting('zonectl.scope',true) AS scope,
+  nullif(current_setting('zonectl.subnet_id',true),'')::bigint AS subnet_id)
+ SELECT c.name, host(c.address), c.scope::jsonb->>0 FROM here h JOIN zonectl.claims c ON c.tenant=h.tenant
+ WHERE (c.scope,c.subnet_id)<>(h.scope,h.subnet_id) AND c.scope::jsonb->>2=h.scope::jsonb->>2
+  AND (c.scope::jsonb->>4=h.scope::jsonb->>4 OR c.scope::jsonb->>5=h.scope::jsonb->>5)
+  AND (session_user='zonectl_runtime' OR EXISTS (SELECT FROM zonectl.worker_logins w
+   WHERE w.login=session_user AND (w.tenant,w.scope,w.subnet_id)=(h.tenant,h.scope,h.subnet_id)))
+$$;
+REVOKE ALL ON FUNCTION zonectl.other_devices() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION zonectl.other_devices() TO zonectl_runtime;
 COMMIT;

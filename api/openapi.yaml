@@ -186,6 +186,7 @@ paths:
                   Signing: {type: boolean, description: 'This site watches domains, so their signatures can be checked'}
                   Tickets: {type: boolean, description: A ticket system is connected}
                   Policy: {type: string, description: Response policy zone of the resolver or an empty string}
+                  Zones: {type: array, items: {type: string}, description: Further zones at the same DNS provider whose records change here}
                   Access: {type: boolean, description: zonectl can change who may ask the resolver}
                   Forwarding: {type: boolean, description: zonectl can change which servers the resolver asks for a zone}
                   DHCP: {type: boolean, description: 'Pools, times and options of the subnet change like records'}
@@ -1382,6 +1383,7 @@ paths:
                   Ownership: {type: array, items: {$ref: '#/components/schemas/Work'}}
                   History: {type: array, items: {$ref: '#/components/schemas/Event'}}
                   Exceptions: {type: array, items: {type: string}}
+                  Zones: {type: array, items: {$ref: '#/components/schemas/RRSet'}, description: Records of further zones}
                   NetworkPlan:
                     type: object
                     description: Only from the site that looks after the network plan

@@ -289,7 +289,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Signing": len(s.Domains) > 0, "Tickets": s.Tickets != nil, "Policy": s.Provider.Policy, "Access": s.Provider.Access != nil, "Forwarding": s.Provider.WritesRecord(ddi.ForwardType), "DHCP": s.Provider.WritesRecord(ddi.DHCPType), "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Signing": len(s.Domains) > 0, "Tickets": s.Tickets != nil, "Policy": s.Provider.Policy, "Zones": s.Provider.MoreNames(), "Access": s.Provider.Access != nil, "Forwarding": s.Provider.WritesRecord(ddi.ForwardType), "DHCP": s.Provider.WritesRecord(ddi.DHCPType), "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = s.allChanges(t); return e })
 	case "GET /v1/device":

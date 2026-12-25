@@ -67,9 +67,16 @@ func (s *Server) explain(ctx context.Context, w http.ResponseWriter, r *http.Req
 			l.RulesError = sentence(err.Error())
 		}
 	})
-	wait.Go(func() { l.Resolver = s.Provider.Reply(ctx, s.Provider.Resolver, full, typ) })
+	servers := s.Provider.Servers(s.Provider.ZoneOf(full))
+	wait.Go(func() {
+		at := s.Provider.Resolver
+		if last := servers[len(servers)-1]; last.Role == "resolver" {
+			at = last.Address
+		}
+		l.Resolver = s.Provider.Reply(ctx, at, full, typ)
+	})
 	if s.ownName(full) {
-		wait.Go(func() { l.Authority = s.Provider.Reply(ctx, s.Provider.Authority, full, typ) })
+		wait.Go(func() { l.Authority = s.Provider.Reply(ctx, servers[0].Address, full, typ) })
 	}
 	wait.Wait()
 	l.Views = s.otherViews(ctx, map[string]bool{full: true})
@@ -83,7 +90,10 @@ func (s *Server) explainDevice(ctx context.Context, w http.ResponseWriter, asked
 	var given, zones error
 	wait.Go(func() { l.Given, given = s.Provider.Given(ctx) })
 	wait.Go(func() { l.Records, zones = s.Provider.RecordZones(ctx) })
+	var further []ddi.Record
+	wait.Go(func() { further, _ = s.Provider.MoreRecords(ctx) })
 	wait.Wait()
+	l.Records = append(l.Records, further...)
 	if given != nil {
 		send(w, 503, "The DHCP server cannot be read. "+sentence(given.Error()))
 		return
@@ -161,7 +171,7 @@ func (s *Server) forget(ctx context.Context, w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) ownName(name string) bool {
-	return strings.HasSuffix("."+name, "."+s.Provider.Scope.Zone) || strings.HasSuffix("."+name, "."+s.Provider.Scope.Reverse)
+	return s.Provider.ZoneOf(name) != ""
 }
 
 // fullName reads a name as people type it. A single label belongs to the

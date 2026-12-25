@@ -55,6 +55,8 @@ view "internal" {
  allow-transfer { key internal-view; };
  zone "lab.test" { type primary; file "forward.zone"; update-policy { grant internal-update zonesub A TXT; grant zone-owner zonesub ANY; }; };
  zone "2.0.192.in-addr.arpa" { type primary; file "reverse.zone"; update-policy { grant internal-update zonesub PTR; grant zone-owner zonesub ANY; }; };
+ zone "example.com" { type primary; file "example.zone"; update-policy { grant internal-update zonesub ANY; }; };
+ zone "_msdcs.corp.example" { type primary; file "msdcs.zone"; update-policy { grant internal-update zonesub ANY; }; };
 };
 END
 chgrp -R bind /etc/bind'
@@ -65,6 +67,8 @@ soa(){ printf "\$TTL 60\n@ IN SOA ns.lab.test. hostmaster.lab.test. 100 3600 600
 { soa; printf "ns 30 IN A 192.0.2.10\nplotter 20 IN A 192.0.2.46\nowner 20 IN TXT \"preserve\"\n"; } >forward.zone
 { soa; printf "45 20 IN PTR unexpected.lab.test.\n"; } >reverse.zone
 { soa; printf "ns IN A 192.0.2.10\nplotter IN A 192.0.2.48\n"; } >guest.zone
+{ soa; printf "www 5 IN A 198.51.100.10\n"; } >example.zone
+{ soa; printf "_ldap._tcp.dc 5 IN SRV 0 100 389 dc1.corp.example.\n"; } >msdcs.zone
 named-checkconf -z /etc/bind/named.conf >/dev/null'
  for k in internal-view internal-update; do
   docker exec "$bind" cat "/etc/bind/$k.key" | docker exec -i "$server" sh -c 'umask 077; cat >"/run/zc/$1.key"; chown zonectl_runtime "/run/zc/$1.key"' sh "$k"

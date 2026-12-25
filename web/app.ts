@@ -1566,9 +1566,10 @@ function dress(user:any){
  el('identifier').textContent=user.Identifier
  policyZone=user.Policy??''
  canForget=!!user.Access
- el('records-hint').hidden=!user.Policy&&!user.Access&&!user.DHCP
+ const zones=(user.Zones??[]) as string[]
+ el('records-hint').hidden=!user.Policy&&!user.Access&&!user.DHCP&&!zones.length
  for(const [id,on] of [['find-dhcp',user.DHCP],['find-forward',user.Access]] as const)el(id).hidden=!on
- el('records-hint').textContent=[user.Policy?'To block or allow a name of others, choose the type POLICY and one of the values block, empty, allow, drop, tcp or redirect ADDRESS.':'',user.Access?'To change who may ask the resolver, choose the name resolver, the type ACCESS and a network as value.':'',
+ el('records-hint').textContent=[zones.length?'This site also looks after '+zones.join(', ')+'. Write names there in full, such as www.'+zones[0]:'',user.Policy?'To block or allow a name of others, choose the type POLICY and one of the values block, empty, allow, drop, tcp or redirect ADDRESS.':'',user.Access?'To change who may ask the resolver, choose the name resolver, the type ACCESS and a network as value.':'',
   user.Forwarding?'To let the resolver ask certain servers for a zone, choose the type FORWARD and values such as authority ADDRESS or resolver ADDRESS.':'',
   user.DHCP?'To change what devices get, find the DHCP settings above and choose Change. A new option has the type DHCP and its name in Kea, such as ntp-servers.':''].filter(Boolean).join(' ')
  for(const [on,type] of [[user.Policy,'POLICY'],[user.Access,'ACCESS'],[user.Forwarding,'FORWARD'],[user.DHCP,'DHCP']] as const){

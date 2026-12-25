@@ -24,9 +24,11 @@ type Move struct {
 	API, KeyFile string `json:",omitempty"`
 	Authority    string
 	// The write grant for the new provider. Without it the move is read-only.
-	Update        string `json:",omitempty"`
-	UpdateKeyFile string `json:",omitempty"`
-	Lock          string `json:",omitempty"`
+	Update string `json:",omitempty"`
+	// Zones are the further zones of the site that move as well.
+	Zones         []MoreZone `json:",omitempty"`
+	UpdateKeyFile string     `json:",omitempty"`
+	Lock          string     `json:",omitempty"`
 }
 
 // Target returns the new provider as if the site already used it.
@@ -42,7 +44,12 @@ func (m Move) Target(site Config) (Config, error) {
 			c.Windows = nil
 		}
 	}
-	c.Secondary, c.Views, c.PeerSocket, c.NetBox, c.External = "", nil, "", nil, nil
+	c.Secondary, c.Views, c.PeerSocket, c.NetBox, c.External, c.Zones = "", nil, "", nil, nil, m.Zones
+	for _, z := range m.Zones {
+		if site.more(z.Name) == nil {
+			return c, errors.New("the new provider names the zone " + z.Name + ", which this site does not have")
+		}
+	}
 	if err := c.Validate(); err != nil {
 		return c, err
 	}
@@ -96,17 +103,18 @@ func (c Config) MoveBatch() int {
 
 func (c Config) ownSets(list []ddi.MoveSet) error {
 	for _, s := range list {
-		if s.Zone != list[0].Zone || s.Zone != c.Scope.Zone && s.Zone != c.Scope.Reverse || !dns.IsSubDomain(s.Zone, s.Name) || len(s.Values) == 0 || !c.Writes(s.Type) {
+		if s.Zone != list[0].Zone || s.Zone == c.Policy || !c.holds(s.Zone) || !dns.IsSubDomain(s.Zone, s.Name) || len(s.Values) == 0 || !c.Writes(s.Type) {
 			return errors.New("outside authorized zone or type")
 		}
 	}
 	return nil
 }
 
-// Zones reads both zones of a site in a form that two providers share.
-func (c Config) Zones(ctx context.Context) ([]ddi.Record, error) {
+// ReadZones reads both zones of a site, and further ones by their name, in a form
+// that two providers share.
+func (c Config) ReadZones(ctx context.Context, more ...string) ([]ddi.Record, error) {
 	var out []ddi.Record
-	for _, zone := range []string{c.Scope.Zone, c.Scope.Reverse} {
+	for _, zone := range append([]string{c.Scope.Zone, c.Scope.Reverse}, more...) {
 		list, err := c.ReadZone(ctx, zone)
 		if err != nil {
 			return nil, errors.New(zone + " at " + c.DNSSystem() + ": " + err.Error())
@@ -161,13 +169,13 @@ func (c Config) CreateSets(ctx context.Context, list []ddi.MoveSet) error {
 	}
 	zone := list[0].Zone
 	if c.Cloud != nil {
-		z, err := c.Cloud.zone(c.Scope, zone)
+		account, z, err := c.cloudZone(zone)
 		if err != nil {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(ctx, cloudBudget)
 		defer cancel()
-		api, err := c.Cloud.open(ctx, true)
+		api, err := account.open(ctx, true)
 		if err != nil {
 			return err
 		}
@@ -259,13 +267,13 @@ func (c Config) RemoveSets(ctx context.Context, list []ddi.MoveSet) error {
 	}
 	zone := list[0].Zone
 	if c.Cloud != nil {
-		z, err := c.Cloud.zone(c.Scope, zone)
+		account, z, err := c.cloudZone(zone)
 		if err != nil {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(ctx, cloudBudget)
 		defer cancel()
-		api, err := c.Cloud.open(ctx, true)
+		api, err := account.open(ctx, true)
 		if err != nil {
 			return err
 		}
@@ -333,7 +341,7 @@ func (c Config) Answers(ctx context.Context, list []ddi.MoveSet, limit int) ([]s
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil && failed == nil && ctx.Err() == nil {
-				failed = errors.New("the authority " + c.Authority + " gave no usable answer for " + s.Name + ". " + err.Error())
+				failed = errors.New("the authority " + c.Servers(s.Zone)[0].Address + " gave no usable answer for " + s.Name + ". " + err.Error())
 				stop()
 			}
 			if err == nil && !ok && len(wrong) < limit {
@@ -350,7 +358,7 @@ func (c Config) Answers(ctx context.Context, list []ddi.MoveSet, limit int) ([]s
 }
 
 func (c Config) answers(ctx context.Context, s ddi.MoveSet) (bool, error) {
-	r, err := askDirect(ctx, c.Authority, s.Name, dns.StringToType[s.Type])
+	r, err := askDirect(ctx, c.Servers(s.Zone)[0].Address, s.Name, dns.StringToType[s.Type])
 	if err != nil {
 		return false, err
 	}

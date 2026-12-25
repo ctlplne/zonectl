@@ -94,6 +94,7 @@ type bench struct {
 	leases  []any
 	keaSets int
 	keaKept int    // how often Kea wrote its configuration to its file
+	more    string // a further zone that the name server knows
 	keaNo   string // a command that Kea refuses
 	tokens  map[string]string
 	dnsDown atomic.Bool
@@ -181,6 +182,9 @@ func (b *bench) serveDNS() {
 		}
 		if strings.HasSuffix(x.Name, "ip6.arpa.") {
 			zone = reverse6
+		}
+		if b.more != "" && dns.IsSubDomain(b.more, x.Name) {
+			zone = b.more
 		}
 		sets, _ := b.zones.List(zone)
 		found := false

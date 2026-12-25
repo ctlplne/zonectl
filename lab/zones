@@ -1,0 +1,136 @@
+#!/bin/sh
+# Further zones at the same DNS server: a public one and one with a name that
+# Windows domains use. One approved change touches several of them, a real client
+# asks, and one zone that is gone stops nothing else. Run after ./lab/run managed
+# and ./lab/client discrepancy, and also after ./lab/bind-managed start for BIND 9.
+# Finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+bind=zonectl-ddi-bind
+powerdns=yes
+if docker inspect --type container "$bind" >/dev/null 2>&1; then powerdns=no; fi
+phase(){
+ { cat; echo "echo $2 >/run/zones-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops -e POWERDNS=$powerdns "$1" sh -es
+ test "$(docker exec "$1" cat /run/zones-phase)" = "$2"
+}
+docker cp lab/. "$server:/lab/"
+phase "$server" setup <<'INNER'
+umask 077
+if [ "$POWERDNS" = yes ]; then
+ z(){ pdnsutil --config-dir=/run/pdns "$@" >/dev/null 2>&1; }
+ for zone in example.com _msdcs.corp.example; do z create-zone $zone ns.lab.test; z set-meta $zone SOA-EDIT-API DEFAULT; z replace-rrset $zone @ SOA 5 "ns.lab.test. hostmaster.lab.test. 1 3600 600 86400 5"; done
+ z add-record example.com www A 5 198.51.100.10
+ z add-record _msdcs.corp.example _ldap._tcp.dc SRV 5 "0 100 389 dc1.corp.example"
+ kill "$(cat /run/authority.pid)"; sleep 1
+ pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >/run/pdns.log 2>&1 &
+ echo $! >/run/authority.pid
+fi
+for i in $(seq 1 30); do if dig +short +tries=1 +time=1 @192.0.2.10 -p 5300 www.example.com A | grep -q '^198'; then break; fi; sleep 1; done
+cat >/run/zones-lib.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+revision(){ zonectl record list | jq -r --arg id "$1" '.Requests[]|select(.ID==$id).Revision'; }
+ask(){ as developer record ask "$@" >/run/asked || { cat /run/asked; exit 1; }; as reviewer record approve "$1" "$(revision "$1")" >/run/approved || { cat /run/approved; exit 1; }; }
+finish(){ zonectl record publish "$1" "$(revision "$1")" >/run/checked || { cat /run/checked; exit 1; }; for i in $(seq 1 60); do if jq -e '.State=="verified"' /run/checked >/dev/null; then return 0; fi; sleep 1; zonectl record verify "$1" "$(revision "$1")" >/run/checked; done; cat /run/checked; exit 1; }
+refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -q "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; cat /run/api.log; return 1; }
+LIB
+. /run/zones-lib.sh
+python3 - <<'PY'
+import json
+c=json.load(open('/run/zc/config'))
+c['Provider']['Zones']=[dict(Name='example.com.',Public=True),dict(Name='_msdcs.corp.example.')]
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/config
+# The check before a start names every zone and server.
+runuser -u zonectl_runtime -- zonectl check /run/zc/config >/run/site-check || { cat /run/site-check; exit 1; }
+grep -q 'ok .* example.com., [0-9]* record sets' /run/site-check && grep -q 'Resolver 192.0.2.10:53 for _msdcs.corp.example.' /run/site-check || { cat /run/site-check; exit 1; }
+restart
+zonectl identity | jq -e '.Zones==["example.com.","_msdcs.corp.example."]' >/dev/null
+zonectl records www.example.com | jq -e '.Sets|length==1 and .[0].Zone=="example.com." and .[0].Keeper==""' >/dev/null
+INNER
+lookup(){ docker exec "$client" dig +short +tries=1 +time=3 @192.0.2.10 "$@" 2>/dev/null | grep -v '^;' | sort || true; }
+is(){ # WANT NAME TYPE
+ want=$1; shift
+ for i in $(seq 1 30); do if [ "$(lookup "$@")" = "$want" ]; then return 0; fi; sleep 1; done
+ lookup "$@"; echo "expected $want for $*"; exit 1
+}
+is 198.51.100.10 www.example.com A
+phase "$server" change <<'INNER'
+. /run/zones-lib.sh
+cat >/run/zones.csv <<'END'
+action,name,type,ttl,value
+set,www.example.com,A,5,198.51.100.20
+set,intranet,CNAME,5,www.example.com
+add,_ldap._tcp.dc._msdcs.corp.example,SRV,5,0 100 389 dc2.corp.example
+END
+as developer record check /run/zones.csv >/run/preview
+jq -e '[.Sets[].Zone]==["example.com.","lab.test.","_msdcs.corp.example."] and .Sets[2].Before.Values==["0 100 389 dc1.corp.example."]' /run/preview >/dev/null || { jq . /run/preview; exit 1; }
+printf 'name,type,value\nold.example.com,A,10.1.2.3\nwww.corp.example,A,192.0.2.9\n' >/run/wrong.csv
+as developer record check /run/wrong.csv >/run/preview
+jq -e 'any(.Notes[]; test("shows the private address 10.1.2.3 in a zone that everyone can read")) and any(.Views[]; test("it became www.corp.example.lab.test. Write a dot at the end"))' /run/preview >/dev/null || { jq . /run/preview; exit 1; }
+printf 'name,type,value\nexample.com,NS,ns9.example.net\n' >/run/wrong.csv
+refused 'the name servers of example.com. itself change at the DNS provider' as developer record check /run/wrong.csv
+ask zone-0001 'New web server' /run/zones.csv
+INNER
+if [ "$powerdns" = yes ]; then phase "$server" interrupted <<'INNER'
+. /run/zones-lib.sh
+# The program dies after the first of three zones took its part.
+: >/run/read-trace; touch /run/interrupt-after-A
+if zonectl record publish zone-0001 "$(revision zone-0001)" >/dev/null 2>&1; then exit 1; fi
+sleep 1; test ! -e /run/interrupt-after-A
+restart
+zonectl record list | jq -e '.Requests[0].State=="publishing"' >/dev/null
+finish zone-0001
+test "$(grep -c '^accepted' /run/read-trace)" = 3
+echo 'PASS a crash after the first of three zones repeated no write, and the change went on in the other two'
+INNER
+else phase "$server" published <<'INNER'
+. /run/zones-lib.sh
+finish zone-0001
+INNER
+fi
+is 198.51.100.20 www.example.com A
+test "$(lookup intranet.lab.test A | xargs)" = '198.51.100.20 www.example.com.'
+test "$(lookup _ldap._tcp.dc._msdcs.corp.example SRV | xargs)" = '0 100 389 dc1.corp.example. 0 100 389 dc2.corp.example.'
+echo 'PASS one approved change reached three zones, and a real client got all of it'
+phase "$server" others <<'INNER'
+. /run/zones-lib.sh
+as client explain www.example.com >/run/explained
+jq -e '.Result=="Clients of this site get: 198.51.100.20." and any(.Steps[]; .Text=="example.com. has 198.51.100.20 for it.")' /run/explained >/dev/null || { jq . /run/explained; exit 1; }
+if [ "$POWERDNS" = yes ]; then
+ # Somebody changes a set of the further zone by hand.
+ printf 'name,type,ttl,value\nwww.example.com,A,5,198.51.100.30\n' >/run/next.csv
+ ask zone-0002 'Again' /run/next.csv
+ pdnsutil --config-dir=/run/pdns replace-rrset example.com www A 5 198.51.100.99 >/dev/null 2>&1
+ refused 'Someone else changed www.example.com. A meanwhile' zonectl record publish zone-0002 "$(revision zone-0002)"
+ test "$(dig +short @192.0.2.10 -p 5300 www.example.com A)" = 198.51.100.99
+ pdnsutil --config-dir=/run/pdns replace-rrset example.com www A 5 198.51.100.20 >/dev/null 2>&1
+ finish zone-0002
+ # The zone disappears. The zone of the site and the other one go on.
+ pdnsutil --config-dir=/run/pdns delete-zone example.com >/dev/null 2>&1
+ kill "$(cat /run/authority.pid)"; sleep 1
+ pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >>/run/pdns.log 2>&1 &
+ echo $! >/run/authority.pid; sleep 2
+ zonectl records | jq -e '.Problems|length==1 and (.[0]|startswith("The zone example.com. could not be read."))' >/dev/null
+ refused 'he zone example.com. cannot be read now' as developer record check /run/next.csv
+ printf 'action,name,type,ttl,value\nset,_ldap._tcp.dc._msdcs.corp.example,SRV,5,0 100 389 dc2.corp.example\nset,shop,A,5,192.0.2.46\n' >/run/rest.csv
+ ask zone-0003 'One server left' /run/rest.csv; finish zone-0003
+ echo 'PASS an edit by somebody else was not overwritten, and a zone that was gone stopped nothing in the others'
+fi
+INNER
+if [ "$powerdns" = yes ]; then is 192.0.2.46 shop.lab.test A; is '0 100 389 dc2.corp.example.' _ldap._tcp.dc._msdcs.corp.example SRV; fi
+phase "$server" back <<'INNER'
+. /run/zones-lib.sh
+if [ "$POWERDNS" = yes ]; then last=zone-0003; else last=zone-0001; fi
+as developer record undo zone-0004 'Back' $last >/dev/null
+as reviewer record approve zone-0004 "$(revision zone-0004)" >/dev/null
+finish zone-0004
+INNER
+is "$(if [ "$powerdns" = yes ]; then printf '0 100 389 dc1.corp.example.\n0 100 389 dc2.corp.example.'; else echo '0 100 389 dc1.corp.example.'; fi)" _ldap._tcp.dc._msdcs.corp.example SRV
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl records | ruby api/response.rb records
+docker exec "$server" cat /run/checked | ruby api/response.rb record
+./lab/run verify

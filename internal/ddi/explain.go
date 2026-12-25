@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/miekg/dns"
 )
 
 // An explanation tells what a client of this site gets for a name, and which of
@@ -78,8 +76,6 @@ func allowed(list []string, ip netip.Addr) (rule string, ok bool) {
 	}
 	return rule, ok
 }
-
-func (l Look) sets(name string) map[string]*Record { return l.Rules.sets()[name] }
 
 // reason tells who set something and why, if a change here did.
 func (l Look) reason(name, typ string) string {
@@ -172,18 +168,15 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 			step("Policy", "%d more rules look at addresses, clients or name servers. They are not part of this explanation.", others)
 		}
 	}
-	own := ""
-	for _, z := range []string{l.Scope.Zone, l.Scope.Reverse} {
-		if dns.IsSubDomain(z, name) {
-			own = z
-		}
-	}
+	own := l.Rules.zoneOf(name, "")
 	z := zoneSets{}
 	if l.RulesError == "" {
-		z = l.Rules.sets()
+		z = l.Rules.in(own).sets()
 	}
 	cut := ""
-	if own != "" && l.RulesError == "" {
+	if why := l.Rules.Unread[own]; own != "" && why != "" {
+		step("Zone", "%s could not be read. %s", own, Sentence(why))
+	} else if own != "" && l.RulesError == "" {
 		cut = z.cut(own, name)
 		if z[name]["NS"] != nil && name != own {
 			cut = name
@@ -209,12 +202,13 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 	if why := l.Rules.Unread[ForwardType]; why != "" {
 		step("Forwarding", "The resolver does not tell which servers it asks. %s", Sentence(why))
 	} else if l.Access && l.RulesError == "" {
-		best := z.forwarder(name)
+		settings := l.Rules.in(l.Scope.Zone).sets()
+		best := settings.forwarder(name)
 		if best == "" {
 			step("Forwarding", "The resolver looks for the responsible servers itself.")
 		} else {
 			var servers []string
-			for _, v := range z[best][ForwardType].Values {
+			for _, v := range settings[best][ForwardType].Values {
 				_, at, _ := strings.Cut(v, " ")
 				servers = append(servers, at)
 			}

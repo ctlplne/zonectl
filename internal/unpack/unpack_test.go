@@ -104,6 +104,23 @@ func TestZoneFiles(t *testing.T) {
 	}
 }
 
+func TestFurtherZonesGetFiles(t *testing.T) {
+	b := sample()
+	soa := "ns.lab.test. h.lab.test. 1 3600 600 86400 20"
+	for _, zone := range []string{"_msdcs.corp.example.", "0/25.3.0.192.in-addr.arpa."} {
+		b.Zones = append(b.Zones, ddi.Record{Zone: zone, Name: zone, Type: "SOA", TTL: 60, Values: []string{soa}}, ddi.Record{Zone: zone, Name: zone, Type: "NS", TTL: 60, Values: []string{"ns.lab.test."}})
+	}
+	b.Zones = append(b.Zones, ddi.Record{Zone: "_msdcs.corp.example.", Name: "_ldap._tcp.dc._msdcs.corp.example.", Type: "SRV", TTL: 60, Values: []string{"0 100 389 dc1.corp.example."}})
+	out := files(t, b)
+	if text := string(out["zones/_msdcs.corp.example.zone"]); !strings.Contains(text, "SRV\t0 100 389 dc1.corp.example.") || len(out["zones/0-25.3.0.192.in-addr.arpa.zone"]) == 0 {
+		t.Fatal(text)
+	}
+	b.Zones[0].Name = "a.other.test."
+	if _, err := Files(b); err == nil {
+		t.Error("a record outside its further zone")
+	}
+}
+
 func TestAliasBesideOthersIsNamed(t *testing.T) {
 	b := sample()
 	b.Inventory.Records = append(b.Inventory.Records, ddi.Record{Zone: "lab.test.", Name: "alias.lab.test.", Type: "TXT", TTL: 60, Values: []string{`"x"`}})

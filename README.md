@@ -804,7 +804,7 @@ Use `BIND`, `Cloud`, or `API` and `KeyFile`, exactly as for a site of that kind.
 {"Action": "propose", "Revision": "THE_REVISION_OF_THE_LIST", "Reason": "Leave the old provider"}
 ```
 
-zonectl does not move SOA and apex NS records, DNSSEC keys, comments, tags or DHCP settings. For a signed zone, remove the DS record at the parent and wait for its TTL before the change. Run `./lab/move` after a fresh `./lab/run managed` to rehearse a move from PowerDNS to BIND and back with a client.
+Further zones move along if `Move` lists them in its own `Zones`, with the `ID` that they have at the new provider. zonectl does not move SOA and apex NS records, DNSSEC keys, comments, tags or DHCP settings. For a signed zone, remove the DS record at the parent and wait for its TTL before the change. Run `./lab/move` after a fresh `./lab/run managed` to rehearse a move from PowerDNS to BIND and back with a client.
 
 ## Change DNS records
 
@@ -839,7 +839,7 @@ zonectl record publish rec-2027-001 REVISION
 zonectl record list
 ```
 
-- **Names** without the zone at their end belong to the forward zone, and `@` is the zone itself. A `PTR` record also takes an address as its name. Names inside values must be complete.
+- **Names** without the zone at their end belong to the forward zone, and `@` is the zone itself. Names in [further zones](#look-after-further-zones) are written in full. A `PTR` record also takes an address as its name. Names inside values must be complete.
 - **International names** such as `bücher.example.com` are stored in their ASCII form, which the check shows.
 - **Services** can carry a name for people, such as `Office-Printer._ipp._tcp`. Only BIND 9 also takes spaces and other characters there. The programming interfaces of PowerDNS and the cloud providers refuse them.
 - **An empty lifetime** keeps the current one, or means 3600 seconds for a new set.
@@ -861,6 +861,30 @@ If the same zone has another view at a second site, the check names the records 
 If a change cannot be finished, for example because someone else changed a set after half of it was published, cancel it. zonectl then lists what is published and stays.
 
 Run `./lab/records` after a fresh `./lab/run managed` and `./lab/client discrepancy` to rehearse this with a real client and a delegated zone. On BIND 9, run `./lab/bind-managed start` before the client.
+
+### Look after further zones
+
+A site has one forward and one reverse zone for its devices. Your organization has more: a public zone, the zones of other services, `_msdcs` zones of a Windows domain. Name those at the same DNS server or cloud account in the site configuration, up to 50:
+
+```json
+"Provider": {"Zones": [
+  {"Name": "example.com."},
+  {"Name": "_msdcs.corp.example.com."}
+]}
+```
+
+Their records then change, appear under **DNS records** and are explained like those of the site. One change can touch several zones. If one of these zones cannot be read, zonectl says so, and the others go on. [Signing keys](#sign-a-zone-and-replace-its-key) and [validation values](#validate-certificates-for-trstctl-or-another-acme-tool) work there too. Devices get names only in the forward zone of the site.
+
+| Setting | Meaning |
+| --- | --- |
+| `ID` | The zone ID, needed at a cloud provider |
+| `Public` | `true` if the internet sees this zone, `false` if not. Without it, the zone is like those of the site. At Azure, Google and Amazon, public and private zones are different things, so say it there if they differ |
+| `Servers` | The name servers that answer for this zone, with their port. Every one is asked before a change counts as verified. Without it, the servers of the site are asked |
+| `Resolver` | Another resolver to ask in place of the one of the site, such as a public one. Write `none` if clients here see another version of the zone |
+
+`zonectl check` tests each zone. Every zone belongs to one site only, so name it once. Several sites can still share a forward zone. zonectl then refuses record changes for devices that another of these sites manages.
+
+The [export](#turn-an-export-into-files-for-other-software) of the site holds these zones too, and a [move to another provider](#move-to-another-dns-provider) can take them along.
 
 ### Let a change end by itself
 

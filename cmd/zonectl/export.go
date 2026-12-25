@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +23,8 @@ type Bundle struct {
 	Ownership  []store.Work
 	History    []store.Event
 	Exceptions []string
+	// Zones holds the records of further zones.
+	Zones []ddi.Record `json:",omitempty"`
 	// NetworkPlan is part of the export of the site that looks after it.
 	NetworkPlan *networkExport `json:",omitempty"`
 }
@@ -113,7 +117,12 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if len(snap.Network.Relays) > 0 || len(snap.Network.Classes) > 0 {
 			bundle.Exceptions = append(bundle.Exceptions, "Relays and client classes require manual migration. Class tests, relay process configuration and option inheritance are not reconstructed.")
 		}
-		for _, r := range snap.Records {
+		var unread map[string]string
+		bundle.Zones, unread = s.Provider.MoreRecords(ctx)
+		for _, zone := range slices.Sorted(maps.Keys(unread)) {
+			bundle.Exceptions = append(bundle.Exceptions, "The zone "+zone+" could not be read and is missing here. "+sentence(unread[zone]))
+		}
+		for _, r := range slices.Concat(snap.Records, bundle.Zones) {
 			if r.HasComments || len(r.Disabled) > 0 {
 				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s has comments or disabled records requiring manual review", r.Name, r.Type))
 			}

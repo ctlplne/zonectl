@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -720,8 +721,20 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 			problems = append(problems, "The resolver did not tell who may ask it. Check its API and try again.")
 		}
 	}
+	if zones := s.Provider.MoreNames(); len(zones) > 0 && s.Remote {
+		notes = append(notes, "These further zones of a remote site were not searched for the old network: "+firstOf(zones)+".")
+	} else if len(zones) > 0 {
+		further, unread := s.Provider.MoreRecords(ctx)
+		in.From.Records = slices.Concat(in.From.Records, further)
+		for _, zone := range slices.Sorted(maps.Keys(unread)) {
+			problems = append(problems, "The zone "+zone+" could not be searched for the old network. "+sentence(unread[zone]))
+		}
+	}
 	planned := false
 	for _, x := range s.tenantSites() {
+		if zones := x.Provider.MoreNames(); len(zones) > 0 && x.Server != s {
+			notes = append(notes, "These further zones of site "+x.Provider.Scope.Site+" were not searched for the old network: "+firstOf(zones)+".")
+		}
 		if x.Networks == "" {
 			continue
 		}

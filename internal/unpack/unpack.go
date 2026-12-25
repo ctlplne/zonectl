@@ -31,6 +31,7 @@ type Bundle struct {
 	Inventory  ddi.Snapshot
 	Ownership  []Change
 	Exceptions []string
+	Zones      []ddi.Record // of further zones
 	// NetworkPlan is there if this site looked after it.
 	NetworkPlan *struct{ Entries []ddi.Block }
 }
@@ -87,7 +88,7 @@ func Files(b Bundle) (map[string][]byte, error) {
 	if err := source(s, out, note); err != nil {
 		return nil, err
 	}
-	if err := zones(s, out, note); err != nil {
+	if err := zones(s, b.Zones, out, note); err != nil {
 		return nil, err
 	}
 	if err := kea(s, out, note); err != nil {
@@ -184,16 +185,16 @@ func table(rows [][]string) ([]byte, error) {
 // rebuilt zone fail validation, so they are never carried over.
 var signing = []uint16{dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeDNSKEY, dns.TypeCDS, dns.TypeCDNSKEY}
 
-func zones(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error {
+func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, note func(string, ...any)) error {
 	type file struct {
 		soa  dns.RR
 		body []dns.RR
 	}
 	files := map[string]*file{}
 	signed := map[string]bool{}
-	for _, r := range s.Records {
-		zone, err := ddi.Host(r.Zone)
-		if err != nil || zone != r.Zone || !dns.IsSubDomain(zone, r.Name) {
+	for _, r := range slices.Concat(s.Records, further) {
+		zone := r.Zone
+		if _, ok := dns.IsDomainName(zone); !ok || zone == "." || zone != ddi.CanonicalName(zone) || strings.ContainsAny(zone, `\* `) || !dns.IsSubDomain(zone, r.Name) {
 			return fmt.Errorf("the export has a record outside its zone: %q", r.Name)
 		}
 		f := files[zone]
@@ -277,7 +278,12 @@ func zones(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) err
 		if signed[zone] {
 			note("%s was signed. Its keys and signatures are left out. Sign the zone again and replace the DS record at the parent.", zone)
 		}
-		out["zones/"+strings.TrimSuffix(zone, ".")+".zone"] = b.Bytes()
+		// Some reverse zones have a slash in their name.
+		path := "zones/" + strings.ReplaceAll(strings.TrimSuffix(zone, "."), "/", "-") + ".zone"
+		if out[path] != nil {
+			return fmt.Errorf("two zones of the export would share the file %s", path)
+		}
+		out[path] = b.Bytes()
 	}
 	return nil
 }

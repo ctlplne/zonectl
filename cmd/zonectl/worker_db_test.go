@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -273,6 +274,38 @@ func TestWorkerLoginReachesOneSite(t *testing.T) {
 	if err := hold(pool, near, "office", "198.18.7.50", "theirs"); err != nil {
 		t.Fatal(err)
 	}
+	// Of devices at other sites it learns only the names in the zone that it shares
+	// with them.
+	hall, guest := near, near
+	hall.Site, hall.Prefix, hall.Zone, hall.Reverse, hall.SubnetID = "hall", "198.18.9.0/24", b.Provider.Scope.Zone, "9.18.198.in-addr.arpa.", 9
+	guest.Site, guest.Prefix, guest.Zone, guest.Reverse, guest.SubnetID, guest.View = "lobby", "198.18.10.0/24", b.Provider.Scope.Zone, "10.18.198.in-addr.arpa.", 10, "guest"
+	if err := errors.Join(hold(pool, hall, "office", "198.18.9.50", "shared"), hold(pool, guest, "office", "198.18.10.50", "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	others := func(p *pgxpool.Pool, s ddi.Scope) (names []string) {
+		if err := (store.DB{Scope: s, Pool: p}).Do(t.Context(), false, func(tx *store.Tx) error {
+			list, err := tx.OtherDevices()
+			for _, d := range list {
+				names = append(names, d.Name+" "+d.Address+" "+d.Site)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return names
+	}
+	for name, x := range map[string]struct {
+		pool *pgxpool.Pool
+		at   ddi.Scope
+		want []string
+	}{
+		"management": {pool, b.Provider.Scope, []string{"shared 198.18.9.50 hall"}}, "its own site": {stolen, b.Provider.Scope, []string{"shared 198.18.9.50 hall"}},
+		"a neighbour": {stolen, near, nil}, "a neighbour in the zone": {stolen, hall, nil}, "another tenant": {stolen, other, nil}, "management at the other zone": {pool, near, nil},
+	} {
+		if got := others(x.pool, x.at); !slices.Equal(got, x.want) {
+			t.Error(name, got)
+		}
+	}
 	for _, x := range [][2]string{{"office", "198.18.7.50"}, {"office", "198.18.7.51"}, {"lab", "192.0.2.51"}} {
 		if err := hold(stolen, b.Provider.Scope, x[0], x[1], "mine"); err == nil || !strings.Contains(err.Error(), "row-level security") {
 			t.Error("a claim outside the site", x, err)
@@ -285,7 +318,7 @@ func TestWorkerLoginReachesOneSite(t *testing.T) {
 	// deleted before the login.
 	admin(t, pool, "CREATE ROLE worker_lost LOGIN NOINHERIT; GRANT zonectl_runtime TO worker_lost")
 	lost := login(t, pool, "worker_lost")
-	if count(lost, "demo") != 0 || count(lost, "rival") != 0 {
+	if count(lost, "demo") != 0 || count(lost, "rival") != 0 || others(lost, b.Provider.Scope) != nil {
 		t.Fatal("a login without a site sees", count(lost, "demo"), count(lost, "rival"))
 	}
 	if err := (store.DB{Scope: other, Pool: lost}).Do(t.Context(), true, secret); err == nil {
@@ -334,7 +367,9 @@ func TestWorkerLoginReachesOneSite(t *testing.T) {
 	// A database without the new tables keeps working for direct sites.
 	admin(t, pool, "DROP TABLE zonectl.jobs, zonectl.site_lease; DROP TABLE zonectl.worker_logins CASCADE")
 	b.do("netops", "changes", nil, 200, nil)
-	admin(t, pool, "DROP POLICY own_space ON zonectl.claims")
+	admin(t, pool, "DROP FUNCTION zonectl.other_devices()")
+	// Nobody changes records while devices of other sites cannot be told apart.
+	contains(t, b.do("netops", "records", nil, 503, nil), "Run zonectl update-sql of this release")
 	if old, err := b.DB.Outdated(t.Context()); err != nil || !old {
 		t.Fatal(old, err)
 	}

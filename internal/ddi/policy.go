@@ -277,7 +277,7 @@ func (r RecordRules) checkPolicy(c SetChange, after []Record, note func(string, 
 	if special(name) {
 		return errors.New("rules about addresses, clients or name servers change at the DNS provider")
 	}
-	for _, own := range []string{r.Scope.Zone, r.Scope.Reverse} {
+	for _, own := range append(r.zones(), r.left...) {
 		if rule != "" && rule != "allow" && (dns.IsSubDomain(own, base) || wide && dns.IsSubDomain(base, own)) {
 			return errors.New("this rule would hide names of your own zone " + own + ". Change the records there instead")
 		}

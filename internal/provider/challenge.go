@@ -7,34 +7,37 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
 )
 
-// ChangeTXT adds or removes one validation value in the forward zone. Where the
+// ChangeTXT adds or removes one validation value in a zone of this site. Where the
 // provider supports it, the write fails if the set changed after this read.
 func (c Config) ChangeTXT(ctx context.Context, name, value string, add bool) error {
-	if !dns.IsSubDomain(c.Scope.Zone, name) || !ddi.ValidChallenge(value) {
+	zone := c.named(name)
+	if zone == "" || !ddi.ValidChallenge(value) {
 		return errors.New("outside authorized zone")
 	}
-	records, err := c.ReadZone(ctx, c.Scope.Zone)
+	records, err := c.ReadZone(ctx, zone)
 	if err != nil {
 		return err
 	}
-	before, after, done, err := ddi.EditTXT(records, c.Scope.Zone, name, value, add)
+	before, after, done, err := ddi.EditTXT(records, zone, name, value, add)
 	if err != nil || done {
 		return err
 	}
 	switch {
 	case c.BIND != nil:
-		return c.BIND.changeTXT(ctx, c.Scope.Zone, name, value, after.TTL, add)
+		return c.BIND.changeTXT(ctx, zone, name, value, after.TTL, add)
 	case c.Cloud != nil:
-		z, err := c.Cloud.zone(c.Scope, c.Scope.Zone)
+		account, z, err := c.cloudZone(zone)
 		if err != nil {
 			return err
 		}
-		return c.Cloud.changeTXT(ctx, z, before, after)
+		return account.changeTXT(ctx, z, before, after)
 	}
 	rr := map[string]any{"name": name, "type": "TXT", "changetype": "DELETE"}
 	if len(after.Values) > 0 {
@@ -48,7 +51,7 @@ func (c Config) ChangeTXT(ctx context.Context, name, value string, add bool) err
 	if err != nil {
 		return err
 	}
-	_, err = c.power(ctx, http.MethodPatch, c.Scope.Zone, body)
+	_, err = c.power(ctx, http.MethodPatch, zone, body)
 	return err
 }
 
@@ -84,13 +87,24 @@ func (c Cloud) changeTXT(ctx context.Context, z cloudZone, before, after ddi.Rec
 	return api.replace(ctx, z, before, after)
 }
 
-// SeesTXT asks the authority whether it serves this value.
-func (c Config) SeesTXT(ctx context.Context, name, value string) bool {
-	a := c.Lookup(ctx, true, name, dns.TypeTXT)
-	for _, v := range a.Values {
-		if v == value {
-			return true
+// SeesTXT asks every authoritative server of the zone whether it serves this
+// value. Whoever validates can ask any of them. all tells that each one does, and
+// none that no one does.
+func (c Config) SeesTXT(ctx context.Context, name, value string) (all, none bool) {
+	all, none = true, true
+	for _, s := range c.Servers(c.named(name)) {
+		if s.Role == "resolver" {
+			continue
 		}
+		r, err := c.askSet(ctx, s.Address, name, dns.TypeTXT)
+		if err != nil {
+			return false, false
+		}
+		there := slices.ContainsFunc(r.Answer, func(x dns.RR) bool {
+			t, ok := x.(*dns.TXT)
+			return ok && strings.Join(t.Txt, "") == value
+		})
+		all, none = all && there, none && !there
 	}
-	return false
+	return all, none
 }

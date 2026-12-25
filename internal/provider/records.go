@@ -24,7 +24,7 @@ func (c Config) Public() bool { return c.Cloud != nil && !c.Cloud.Private }
 // RecordZones reads the zones of this site in the spelling in which record
 // changes are compared.
 func (c Config) RecordZones(ctx context.Context) ([]ddi.Record, error) {
-	list, err := c.Zones(ctx)
+	list, err := c.ReadZones(ctx)
 	if err == nil && c.Policy != "" {
 		var rules []ddi.Record
 		if rules, err = c.ReadZone(ctx, c.Policy); err != nil {
@@ -117,13 +117,13 @@ func (c Config) ChangeSets(ctx context.Context, list []ddi.SetChange) error {
 		list = sets
 	}
 	if c.Cloud != nil {
-		z, err := c.Cloud.zone(c.Scope, zone)
+		account, z, err := c.cloudZone(zone)
 		if err != nil {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(ctx, cloudBudget)
 		defer cancel()
-		api, err := c.Cloud.open(ctx, true)
+		api, err := account.open(ctx, true)
 		if err != nil {
 			return err
 		}
@@ -344,7 +344,7 @@ func (c Config) seen(ctx context.Context, s ddi.SetChange, server string) SetAns
 	out.Values, out.State = ddi.SameSpelling([]ddi.Record{got})[0].Values, "other"
 	// A cache counts down, so a resolver shows a lifetime up to the stored one.
 	is := func(want *ddi.SetState) bool {
-		return want != nil && slices.Equal(out.Values, want.Values) && (out.TTL == want.TTL || server == c.Resolver && out.TTL < want.TTL)
+		return want != nil && slices.Equal(out.Values, want.Values) && (out.TTL == want.TTL || c.recurses(server) && out.TTL < want.TTL)
 	}
 	switch {
 	case is(s.After):
@@ -357,7 +357,7 @@ func (c Config) seen(ctx context.Context, s ddi.SetChange, server string) SetAns
 
 func (c Config) askSet(ctx context.Context, server, name string, typ uint16) (*dns.Msg, error) {
 	m := new(dns.Msg).SetQuestion(name, typ)
-	m.RecursionDesired = server == c.Resolver
+	m.RecursionDesired = c.recurses(server)
 	client := dns.Client{Timeout: 2 * time.Second}
 	sign := func() {}
 	if server == c.Authority && c.BIND != nil {
@@ -381,7 +381,7 @@ func (c Config) askSet(ctx context.Context, server, name string, typ uint16) (*d
 		return nil, errors.New("no usable answer")
 	case r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError:
 		return nil, errors.New("it answered " + dns.RcodeToString[r.Rcode])
-	case server != c.Resolver && !r.Authoritative && len(r.Ns) == 0:
+	case !c.recurses(server) && !r.Authoritative && len(r.Ns) == 0:
 		return nil, errors.New("it does not serve this zone")
 	}
 	return r, nil

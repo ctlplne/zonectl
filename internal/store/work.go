@@ -84,6 +84,27 @@ func (t *Tx) RequireClaim(p ddi.Plan) error {
 	return nil
 }
 
+// OtherDevice is a device that another site keeps in a zone of this one.
+type OtherDevice struct{ Name, Address, Site string }
+
+// ErrOldRules means that zonectl update-sql has not run since the last upgrade.
+var ErrOldRules = errors.New("the database has the rules of an earlier release. Run zonectl update-sql of this release as the database administrator")
+
+// OtherDevices lists them. A database that lacks the function has the rules of an
+// earlier release.
+func (t *Tx) OtherDevices() ([]OtherDevice, error) {
+	rows, e := t.Query(t.ctx, "SELECT name,address,site FROM zonectl.other_devices()")
+	var list []OtherDevice
+	if e == nil {
+		list, e = pgx.CollectRows(rows, pgx.RowToStructByPos[OtherDevice])
+	}
+	var bad *pgconn.PgError
+	if errors.As(e, &bad) && bad.Code == "42883" {
+		return nil, ErrOldRules
+	}
+	return list, e
+}
+
 func (t *Tx) Claims(except string) ([]ddi.Assignment, error) {
 	rows, e := t.Query(t.ctx, "SELECT host(address),name,device,'' FROM zonectl.claims WHERE change_id<>$1", except)
 	if e != nil {

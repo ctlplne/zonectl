@@ -101,7 +101,7 @@ func (db DB) Registered(ctx context.Context) error {
 // Outdated tells whether this database still has the rules of an earlier
 // release, which zonectl update-sql replaces.
 func (db DB) Outdated(ctx context.Context) (old bool, err error) {
-	err = db.Pool.QueryRow(ctx, "SELECT NOT EXISTS (SELECT FROM pg_policies WHERE schemaname='zonectl' AND tablename='claims' AND policyname='own_space')").Scan(&old)
+	err = db.Pool.QueryRow(ctx, "SELECT to_regprocedure('zonectl.other_devices()') IS NULL").Scan(&old)
 	return old, err
 }
 

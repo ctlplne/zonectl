@@ -398,7 +398,7 @@ async function run(){
   })
 
   const settings=server('requester')
-  Object.assign(settings.user,{Access:true,Forwarding:true,DHCP:true})
+  Object.assign(settings.user,{Access:true,Forwarding:true,DHCP:true,Zones:['example.com.','example.net.']})
   settings.answers.records=body=>body?{ID:'',Revision:'',Reason:'',State:'preview',Requester:'ann',Approver:'',Proposed:at(),Sets:[{Zone:'dhcp.',Name:'pool.dhcp.',Type:'DHCP',Before:{TTL:0,Values:['a']},After:{TTL:0,Values:['b']}}],Notes:['A note.'],Views:['One device has an address that leaves the pools now.'],May:[],Next:'',Answers:[]}
    :{Checked:at(),Zones:[],Total:9,Matches:3,Problems:['Settings of type FORWARD could not be read. The resolver is silent.'],Sets:[['pool.dhcp.','DHCP','pool','192.0.2.100 - 192.0.2.149',false],['lease-time.dhcp.','DHCP','lease-time','3600',true],['resolver.','ACCESS','resolver','192.0.2.0/24',false]].map(([Name,Type,Shown,value,General])=>({Zone:'',Name,Type,Shown,TTL:0,Values:[value],Keeper:'',General}))}
   await test('settings of servers have no lifetime and change from the list',settings,async(page,{message},s)=>{
@@ -417,7 +417,7 @@ async function run(){
    await message(/This is what would change/)
    assert.match(await page.locator('#records-preview').innerText(),/One device has an address that leaves the pools now\.\s+Record\s+Now\s+After the change\s+pool\s+DHCP\s+a\s+b/)
    assert.equal(s.calls.filter(c=>c.name==='records').at(-1).body.Rows,'action,name,type,ttl,value\n"set","pool","DHCP","","192.0.2.100 - 192.0.2.149"')
-   assert.match(await page.locator('#records-hint').innerText(),/the type ACCESS[\s\S]*the type FORWARD[\s\S]*the DHCP settings/)
+   assert.match(await page.locator('#records-hint').innerText(),/looks after example\.com\., example\.net\.\. Write names there in full, such as www\.example\.com\.[\s\S]*the type ACCESS[\s\S]*the type FORWARD[\s\S]*the DHCP settings/)
   })
 
   const wide=server('approver')

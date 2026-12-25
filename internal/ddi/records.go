@@ -320,7 +320,7 @@ func (r RecordRules) owner(text, typ string) (zone, name string, err error) {
 	}
 	bare := strings.ToLower(strings.TrimSuffix(text, "."))
 	full := strings.HasSuffix(text, ".")
-	for _, z := range []string{s.Zone, s.Reverse} {
+	for _, z := range r.zones() {
 		z = strings.TrimSuffix(z, ".")
 		full = full || bare == z || strings.HasSuffix(bare, "."+z)
 	}
@@ -334,12 +334,32 @@ func (r RecordRules) owner(text, typ string) (zone, name string, err error) {
 	if name, err = domainName(text, host); err != nil {
 		return "", "", err
 	}
-	for _, z := range []string{s.Zone, s.Reverse} {
-		if dns.IsSubDomain(z, name) {
-			return z, name, nil
+	if zone = r.zoneOf(name, typ); zone == "" {
+		return "", "", errors.New(name + " is not in a zone of this site")
+	}
+	return zone, name, nil
+}
+
+// Completed tells about names that look complete but got the zone of the site at
+// their end. Whoever forgot a dot sees it here.
+func (r RecordRules) Completed(steps []RecordStep) []string {
+	var out []string
+	for _, s := range steps {
+		if _, err := netip.ParseAddr(s.Name); err == nil || Setting(s.Type) || strings.HasSuffix(s.Name, ".") {
+			continue
+		}
+		zone, name, err := r.owner(s.Name, s.Type)
+		typed, e := domainName(s.Name, false)
+		parts := labels(strings.TrimSuffix(strings.TrimPrefix(typed, "*."), "."))
+		// The names of services, such as _ldap._tcp, are usually written like this.
+		if err != nil || e != nil || zone != r.Scope.Zone || name != typed+r.Scope.Zone || len(parts) < 2 || strings.HasPrefix(parts[len(parts)-1], "_") {
+			continue
+		}
+		if text := oneDot(strings.TrimSuffix(s.Name, ".") + " is in no zone of this site, so it became " + Readable(name) + ". Write a dot at the end of a complete name."); !slices.Contains(out, text) {
+			out = append(out, text)
 		}
 	}
-	return "", "", errors.New(name + " is not in a zone of this site")
+	return out
 }
 
 // target reads a name inside a value. A short name is refused, because zone
@@ -505,12 +525,14 @@ func escapeText(s string) string {
 // RecordRules is what decides about a record change besides the change itself.
 type RecordRules struct {
 	Scope   Scope
-	Records []Record          // both zones as they are now, in the same spelling
+	Records []Record          // every zone as it is now, in the same spelling
+	More    []string          // further zones besides the two of the site
 	Held    map[string]string // names that something else in zonectl publishes, and what that is
 	Writes  func(typ string) bool
-	Public  bool   // the zone is visible on the internet
-	Policy  string // the response policy zone of the site's resolver, if it has one
-	Plain   bool   // the DNS provider takes no spaces or other special characters in names
+	Public  bool            // the zones of the site are visible on the internet
+	Open    map[string]bool // the same for further zones
+	Policy  string          // the response policy zone of the site's resolver, if it has one
+	Plain   bool            // the DNS provider takes no spaces or other special characters in names
 	// Resolver is the address and port that the devices of this site ask. Servers
 	// are the addresses of all DNS servers of the site.
 	Resolver string
@@ -518,9 +540,12 @@ type RecordRules struct {
 	// Own lists the forwarded zones that a change here has set.
 	Own  map[string]bool
 	DHCP DHCPServer
-	// Unread says for a type why its present state is unknown. Nothing of this type
-	// can change then.
+	// Unread says for a type of setting or a further zone why its present state is
+	// unknown. Nothing there can change then.
 	Unread map[string]string
+	// in has reduced these rules to one further zone, or to all but these.
+	only string
+	left []string
 }
 
 // Known fails if a change needs a state that could not be read.
@@ -529,8 +554,77 @@ func (r RecordRules) Known(changes []SetChange) error {
 		if why := r.Unread[c.Type]; why != "" {
 			return errors.New("the present settings of type " + c.Type + " are unknown: " + why)
 		}
+		if why := r.Unread[c.Zone]; why != "" {
+			return errors.New("the zone " + c.Zone + " cannot be read now: " + why)
+		}
 	}
 	return nil
+}
+
+// zones lists the zones that these rules are about.
+func (r RecordRules) zones() []string {
+	if r.only != "" {
+		return []string{r.only}
+	}
+	return append([]string{r.Scope.Zone, r.Scope.Reverse}, r.More...)
+}
+
+// zoneOf returns the closest zone that holds a name, or an empty text. The set
+// that makes a zone below another one belongs to the upper one.
+func (r RecordRules) zoneOf(name, typ string) string {
+	best := ""
+	for _, z := range r.zones() {
+		if !dns.IsSubDomain(z, name) || dns.CountLabel(z) < dns.CountLabel(best) {
+			continue
+		}
+		if z == name && (typ == "NS" || typ == "DS") && slices.ContainsFunc(r.zones(), func(up string) bool { return up != z && dns.IsSubDomain(up, z) }) {
+			continue
+		}
+		best = z
+	}
+	return best
+}
+
+// in reduces the rules to what decides about one zone. The two zones of the site
+// stay together with all settings. Two zones can hold sets of the same name, such
+// as the name servers of a zone below another one, so a further zone stands alone.
+func (r RecordRules) in(zone string) RecordRules {
+	further := slices.Contains(r.More, zone)
+	if !further && len(r.More) == 0 {
+		return r
+	}
+	r.Records = slices.DeleteFunc(slices.Clone(r.Records), func(x Record) bool {
+		if further {
+			return x.Zone != zone
+		}
+		return slices.Contains(r.More, x.Zone)
+	})
+	if further {
+		r.only, r.Public = zone, r.Open[zone]
+	} else {
+		r.left, r.More = r.More, nil
+	}
+	return r
+}
+
+// parts splits a change by the rules that decide about it, in the order in which
+// a person wrote it.
+func (r RecordRules) parts(changes []SetChange) (out [][]SetChange) {
+	at := map[string]int{}
+	for _, c := range changes {
+		key := ""
+		if slices.Contains(r.More, c.Zone) {
+			key = c.Zone
+		}
+		i, known := at[key]
+		if !known {
+			i = len(out)
+			at[key] = i
+			out = append(out, nil)
+		}
+		out[i] = append(out[i], c)
+	}
+	return out
 }
 
 type zoneSets map[string]map[string]*Record
@@ -567,7 +661,13 @@ var ErrNoChange = errors.New("this sheet changes nothing")
 
 // Changes works out which sets a sheet changes and checks the result.
 func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) {
-	now := r.sets()
+	read := map[string]zoneSets{}
+	now := func(zone string) zoneSets {
+		if read[zone] == nil {
+			read[zone] = r.in(zone).sets()
+		}
+		return read[zone]
+	}
 	type wish struct {
 		SetChange
 		line    int
@@ -599,7 +699,7 @@ func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) 
 			}
 			return nil, nil, fail(errors.New(why))
 		}
-		if err = r.Known([]SetChange{{Type: s.Type}}); err != nil {
+		if err = r.Known([]SetChange{{Zone: zone, Type: s.Type}}); err != nil {
 			return nil, nil, fail(err)
 		}
 		if r.Plain && strings.Contains(name, `\`) {
@@ -637,7 +737,7 @@ func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) 
 	var out []SetChange
 	for _, key := range order {
 		w := wishes[key]
-		old := now[w.Name][w.Type]
+		old := now(w.Zone)[w.Name][w.Type]
 		c := w.SetChange
 		if old != nil {
 			c.Before = &SetState{old.TTL, slices.Clone(old.Values)}
@@ -772,6 +872,46 @@ func (r RecordRules) Check(changes []SetChange) ([]string, error) {
 	if len(changes) > MaxRecordSets {
 		return nil, fmt.Errorf("one change holds up to %d record sets", MaxRecordSets)
 	}
+	notes := []string{}
+	leads := r.leads(changes)
+	for _, part := range r.parts(changes) {
+		more, err := r.in(part[0].Zone).check(part, leads)
+		if err != nil {
+			return nil, err
+		}
+		for _, text := range more {
+			if !slices.Contains(notes, text) {
+				notes = append(notes, text)
+			}
+		}
+	}
+	return notes, nil
+}
+
+// leads maps each name to the sets of any zone that lead to it after a change.
+func (r RecordRules) leads(changes []SetChange) map[string][]string {
+	out := map[string][]string{}
+	add := func(z zoneSets) {
+		for name, sets := range z {
+			for _, set := range sets {
+				for _, t := range points(set) {
+					out[t] = append(out[t], name+" "+set.Type)
+				}
+			}
+		}
+	}
+	add(r.in(r.Scope.Zone).after(changes))
+	for _, zone := range r.More {
+		add(r.in(zone).after(changes))
+	}
+	for t, list := range out {
+		slices.Sort(list) // The same change always gets the same answer.
+		out[t] = slices.Compact(list)
+	}
+	return out
+}
+
+func (r RecordRules) check(changes []SetChange, pointed map[string][]string) ([]string, error) {
 	changes, others := slices.Clone(changes), slices.DeleteFunc(slices.Clone(changes), func(c SetChange) bool { return !Setting(c.Type) })
 	changes = slices.DeleteFunc(changes, func(c SetChange) bool { return Setting(c.Type) })
 	before, z := r.sets(), r.sets()
@@ -807,17 +947,6 @@ func (r RecordRules) Check(changes []SetChange) ([]string, error) {
 		if shown := Readable(c.Name); shown != c.Name {
 			note("%s is stored as %s.", shown, c.Name)
 		}
-	}
-	pointed := map[string][]string{} // name to the sets that lead to it
-	for name, sets := range z {
-		for _, set := range sets {
-			for _, t := range points(set) {
-				pointed[t] = append(pointed[t], name+" "+set.Type)
-			}
-		}
-	}
-	for _, list := range pointed {
-		slices.Sort(list) // The same change always gets the same answer.
 	}
 	for _, c := range changes {
 		if err := r.checkSet(c, z, note); err != nil {
@@ -954,10 +1083,7 @@ func wildcard(z zoneSets, zone, name string) string {
 }
 
 func (r RecordRules) checkName(name string, before, z zoneSets, pointed map[string][]string, note func(string, ...any)) error {
-	zone := r.Scope.Zone
-	if dns.IsSubDomain(r.Scope.Reverse, name) {
-		zone = r.Scope.Reverse
-	}
+	zone := r.zoneOf(name, "")
 	var types []string
 	for t := range z[name] {
 		if !slices.Contains(signerTypes, t) {
@@ -1065,9 +1191,14 @@ func (r RecordRules) checkName(name string, before, z zoneSets, pointed map[stri
 // Remaining compares the zones with an approved change. It returns the sets
 // that are still as before. A set in any third state stops the change.
 func Remaining(changes []SetChange, records []Record) ([]SetChange, error) {
-	z := RecordRules{Records: records}.sets()
+	read := map[string]zoneSets{}
 	left := []SetChange{}
 	for _, c := range changes {
+		z := read[c.Zone]
+		if z == nil {
+			z = RecordRules{Records: slices.DeleteFunc(slices.Clone(records), func(x Record) bool { return x.Zone != c.Zone })}.sets()
+			read[c.Zone] = z
+		}
 		set := z[c.Name][c.Type]
 		is := func(want *SetState) bool {
 			if want == nil || set == nil {
@@ -1097,12 +1228,12 @@ func Arrived(changes []SetChange, records []Record) []string {
 	return out
 }
 
-// NameServers lists the hosts to which a zone is delegated after a change, with
-// the addresses that these zones know.
-func (r RecordRules) NameServers(changes []SetChange, zone string) (hosts []string, known map[string][]string) {
-	z := r.after(changes)
+// NameServers lists the hosts to which the zone of a DS set is delegated after a
+// change, with the addresses that the zone above it knows.
+func (r RecordRules) NameServers(changes []SetChange, ds SetChange) (hosts []string, known map[string][]string) {
+	z := r.in(ds.Zone).after(changes)
 	known = map[string][]string{}
-	for _, h := range points(z[zone]["NS"]) {
+	for _, h := range points(z[ds.Name]["NS"]) {
 		hosts = append(hosts, h)
 		for _, typ := range []string{"A", "AAAA"} {
 			if set := z[h][typ]; set != nil {
@@ -1117,9 +1248,11 @@ func (r RecordRules) NameServers(changes []SetChange, zone string) (hosts []stri
 func (r RecordRules) after(changes []SetChange) zoneSets {
 	z := r.sets()
 	for _, c := range changes {
-		if c.After == nil {
+		switch {
+		case r.only != "" && c.Zone != r.only, slices.Contains(r.left, c.Zone):
+		case c.After == nil:
 			z.drop(c)
-		} else {
+		default:
 			z.put(&Record{Zone: c.Zone, Name: c.Name, Type: c.Type, TTL: c.After.TTL, Values: c.After.Values})
 		}
 	}
@@ -1129,11 +1262,16 @@ func (r RecordRules) after(changes []SetChange) zoneSets {
 // Expected returns the changes as a server answers them. A removed set can
 // still have an answer from a wildcard.
 func (r RecordRules) Expected(changes []SetChange) []SetChange {
-	z := r.after(changes)
+	read := map[string]zoneSets{}
 	out := slices.Clone(changes)
 	for i, c := range out {
 		if c.After != nil {
 			continue
+		}
+		z := read[c.Zone]
+		if z == nil {
+			z = r.in(c.Zone).after(changes)
+			read[c.Zone] = z
 		}
 		if set := z[wildcard(z, c.Zone, c.Name)][c.Type]; set != nil {
 			out[i].After = &SetState{set.TTL, set.Values}

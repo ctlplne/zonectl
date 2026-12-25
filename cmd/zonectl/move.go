@@ -47,10 +47,10 @@ func (s *Server) compare(ctx context.Context) (from, to provider.Config, rows []
 		return
 	}
 	var a, b []ddi.Record
-	if a, err = from.Zones(ctx); err != nil {
+	if a, err = from.ReadZones(ctx, to.MoreNames()...); err != nil {
 		return
 	}
-	if b, err = to.Zones(ctx); err != nil {
+	if b, err = to.ReadZones(ctx, to.MoreNames()...); err != nil {
 		return
 	}
 	return from, to, ddi.CompareZones(a, b, to.Writes), nil

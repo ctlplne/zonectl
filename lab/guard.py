@@ -11,7 +11,8 @@ import signal
 
 REVERSE6='0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.'
 SIX='yes' in (os.getenv('DUAL'),os.getenv('RELAY'))
-ZONES=('lab.test.','2.0.192.in-addr.arpa.',REVERSE6,'policy.test.')
+# The last two are further zones, one of them with a letter that PowerDNS writes as a number.
+ZONES=('lab.test.','2.0.192.in-addr.arpa.',REVERSE6,'policy.test.','example.com.','=5Fmsdcs.corp.example.')
 
 def trace(value):
     with open('/run/read-trace','a') as out:

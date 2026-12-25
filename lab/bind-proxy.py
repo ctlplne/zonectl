@@ -49,7 +49,7 @@ class Update(socketserver.BaseRequestHandler):
         if opcode != 5:
             trace('DENIED')
             return
-        typ = {'lab.test': 'A', '2.0.192.in-addr.arpa': 'PTR'}[zone(query)]
+        typ = {'lab.test': 'A', '2.0.192.in-addr.arpa': 'PTR'}.get(zone(query), 'further zone')
         if typ == 'PTR' and Path('/run/fail-ptr').exists():
             return
         race = Path('/run/race-A')
