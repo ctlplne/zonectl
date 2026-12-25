@@ -17,6 +17,8 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -72,9 +74,60 @@ func verify(data, sig, key []byte) (summary, error) {
 	return checked, nil
 }
 
+// fields are the names that this program reads, in lower case.
+var fields = strings.Fields("format created inventory ownership history exceptions seq actor kind request body occurred scope plan state revision inventorysha256 readback snapshot id tenant site domain view prefix zone reverse subnetid")
+
+// once refuses a document that names a field twice in one object. Programs
+// disagree about which of the two counts. This one also takes a known field in
+// another letter case. All other names are data, and people can choose them.
+func once(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	var value func() error
+	value = func() error {
+		t, err := d.Token()
+		open, nested := t.(json.Delim)
+		if err != nil || !nested {
+			return err
+		}
+		seen := map[string]bool{}
+		for d.More() {
+			if open == '{' {
+				key, err := d.Token()
+				if err != nil {
+					return err
+				}
+				name := key.(string)
+				if low := strings.ToLower(name); slices.Contains(fields, low) {
+					name = low
+				}
+				if seen[name] {
+					return errors.New("the file names a field twice in one object")
+				}
+				seen[name] = true
+			}
+			if err := value(); err != nil {
+				return err
+			}
+		}
+		_, err = d.Token()
+		return err
+	}
+	if err := value(); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return errors.New("the file goes on after its end")
+	}
+	return nil
+}
+
 func inspect(data []byte) (summary, error) {
 	var x export
 	var result summary
+	if err := once(data); err != nil {
+		return result, err
+	}
 	bundle := len(data) > 0 && data[0] == '{'
 	if bundle {
 		if json.Unmarshal(data, &x) != nil || x.Format != "zonectl.local/v1" || x.Created.IsZero() || len(x.Exceptions) == 0 || x.Ownership == nil {

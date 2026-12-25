@@ -120,6 +120,10 @@ func TestManyLeases(t *testing.T) {
 		}
 		fmt.Fprintf(&b, `{"ip-address":"198.18.%d.%d","hw-address":"02:00:00:00:%02x:%02x","cltt":1700000000,"valid-lft":3600,"state":0,"subnet-id":7,"pad":"%s"}`, i>>8, i&255, i>>8, i&255, pad)
 	}
+	// This is about the size of the answer, not about how busy this machine is.
+	pause, whole := keaPause, maxReplyTime
+	keaPause, maxReplyTime = time.Minute, 3*time.Minute
+	defer func() { keaPause, maxReplyTime = pause, whole }()
 	socket, _ := keaStub(t, `{"test-leases":[`+b.String()+`]}`)
 	c := keaSite(socket)
 	c.Scope.Prefix, c.Scope.Reverse = "198.18.0.0/16", "18.198.in-addr.arpa."

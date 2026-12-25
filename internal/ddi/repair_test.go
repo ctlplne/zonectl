@@ -3,6 +3,7 @@
 package ddi
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -113,5 +114,67 @@ func TestRepairs(t *testing.T) {
 	s.Sources[3].Problem = "offline"
 	if got := s.Repairs(now); len(got) != 0 {
 		t.Fatal("proposed without leases", got)
+	}
+}
+
+// Keeping the address that a device uses must not take a name or an address
+// from somebody else.
+func TestRepairsRespectOthers(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	const mac = "02:00:00:00:00:45"
+	leased := func(records ...Record) Snapshot {
+		s := Snapshot{Scope: scope, Plan: []Assignment{{Address: "192.0.2.45", Name: "plotter.lab.test.", Device: mac, Owner: "Facilities"}},
+			Network: DHCP{Prefix: scope.Prefix, Pools: []string{"192.0.2.100 - 192.0.2.149"}, Leases: []Lease{{Address: "192.0.2.120", Device: mac, End: now.Unix() + 30}}}, Records: records}
+		for _, src := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
+			s.Sources = append(s.Sources, Source{src, "lab/internal", now, now.Add(time.Minute), ""})
+		}
+		return s
+	}
+	// Without a reservation, the pool would give the address to the next device.
+	list := leased().Repairs(now)
+	if len(list) != 2 || list[1].Blocked != "" || len(list[1].Steps) != 4 || list[1].Steps[1] != (Step{"Kea", mac, "absent", "192.0.2.120 plotter.lab.test", "Remove it again."}) {
+		t.Fatalf("%+v", list)
+	}
+	for why, r := range map[string]Record{
+		"the reverse name of 192.0.2.120 belongs to someone.lab.test.": {Name: "120.2.0.192.in-addr.arpa.", Type: "PTR", TTL: 20, Values: []string{"someone.lab.test."}},
+		"someone.lab.test. also has the address 192.0.2.120":           {Name: "someone.lab.test.", Type: "A", TTL: 20, Values: []string{"192.0.2.120"}},
+	} {
+		list := leased(r).Repairs(now)
+		if len(list) != 2 || list[0].Blocked != "" || list[1].Blocked != why {
+			t.Errorf("%s: %+v", why, list)
+		}
+	}
+	s := leased(Record{Name: "plotter.lab.test.", Type: "CNAME", TTL: 20, Values: []string{"new.lab.test."}})
+	list = s.Repairs(now)
+	if len(list) != 2 || !strings.Contains(list[0].Blocked, "is an alias (CNAME) of new.lab.test.") || !strings.Contains(list[1].Blocked, "is an alias") {
+		t.Errorf("%+v", list)
+	}
+	if !slices.ContainsFunc(s.Findings(now), func(f Finding) bool { return f.Problem == "plotter.lab.test. is an alias (CNAME) of new.lab.test." }) {
+		t.Error("no finding names the alias", s.Findings(now))
+	}
+}
+
+// A /16 can have 65,000 devices. Comparing them must not take minutes.
+func TestLargePlanIsComparedQuickly(t *testing.T) {
+	now := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	s := Snapshot{Scope: scope, Network: DHCP{Prefix: scope.Prefix, Leases: []Lease{}}}
+	for _, src := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
+		s.Sources = append(s.Sources, Source{src, "lab/internal", now, now.Add(time.Minute), ""})
+	}
+	for i := range 65000 {
+		a := Assignment{Address: fmt.Sprintf("198.18.%d.%d", i>>8, i&255), Name: fmt.Sprintf("h%d.lab.test.", i), Device: fmt.Sprintf("02:00:00:00:%02x:%02x", i>>8, i&255), Owner: "x"}
+		s.Plan = append(s.Plan, a)
+		s.Network.Reservations = append(s.Network.Reservations, a)
+		s.Network.Leases = append(s.Network.Leases, Lease{Address: a.Address, Device: a.Device, End: now.Unix() + 60})
+		s.Records = append(s.Records, Record{Name: a.Name, Zone: scope.Zone, Type: "A", TTL: 20, Values: []string{a.Address}, ManagedType: true},
+			Record{Name: fmt.Sprintf("%d.%d.18.198.in-addr.arpa.", i&255, i>>8), Zone: scope.Reverse, Type: "PTR", TTL: 20, Values: []string{a.Name}, ManagedType: true})
+	}
+	s.Records[7].Values = []string{"other.lab.test."}
+	start := used(t)
+	findings, repairs := s.Findings(now), s.Repairs(now)
+	took := used(t) - start
+	t.Log("65000 devices:", took)
+	if len(findings) != 1 || len(repairs) != 1 || took > patience*5*time.Second {
+		t.Fatal(len(findings), len(repairs), took)
 	}
 }

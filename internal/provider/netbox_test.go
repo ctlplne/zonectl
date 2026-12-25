@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -256,6 +258,80 @@ func TestNetBoxPagesAndPartialReads(t *testing.T) {
 		if err == nil || got.Source.Problem == "" || len(got.Rows)+len(got.Occupied) != 0 || got.Revision != "" {
 			t.Fatal("accepted", name, err)
 		}
+	}
+}
+
+// While one page follows the other, somebody deletes an address and somebody
+// else adds one. The total stays the same, and one live address is on no page.
+func TestNetBoxEditsBetweenPages(t *testing.T) {
+	fresh := func() (*netboxStub, Config) {
+		stub := newStub()
+		stub.objects["ipam/ip-addresses/"] = nil
+		for i := 1; i <= 200; i++ {
+			stub.objects["ipam/ip-addresses/"] = append(stub.objects["ipam/ip-addresses/"], ipRecord(i, fmt.Sprintf("192.0.2.%d/24", i), fmt.Sprintf("h%d.lab.test", i), nil, map[string]any{"last_updated": "2026-01-01T00:00:00Z"}))
+		}
+		srv := httptest.NewServer(stub)
+		t.Cleanup(srv.Close)
+		return stub, netboxSite(t, srv.URL)
+	}
+	for name, edit := range map[string]func(*netboxStub){
+		"one goes and one comes": func(s *netboxStub) {
+			all := s.objects["ipam/ip-addresses/"]
+			s.objects["ipam/ip-addresses/"] = append(append(all[:4:4], all[5:]...), ipRecord(201, "192.0.2.201/24", "new.lab.test", nil, nil))
+		},
+		"an address moves": func(s *netboxStub) {
+			all := slices.Clone(s.objects["ipam/ip-addresses/"])
+			all[0] = maps.Clone(all[0])
+			all[0]["address"], all[0]["last_updated"] = "192.0.2.240/24", "2026-01-01T00:00:05Z"
+			s.objects["ipam/ip-addresses/"] = all
+		},
+	} {
+		stub, c := fresh()
+		done := false
+		stub.tamper = func(path string, offset int, _ map[string]any) {
+			if path == "ipam/ip-addresses/" && offset == 0 && !done {
+				done = true
+				edit(stub) // after this page was put together
+			}
+		}
+		if _, err := c.ReadPlan(context.Background(), ddi.Range{}); err == nil || err.Error() != "NetBox changed during the read" {
+			t.Fatal(name, err)
+		}
+		if got, err := c.ReadPlan(context.Background(), ddi.Range{}); err != nil || len(got.Occupied) != 200 {
+			t.Fatal(name, "the next read", err)
+		}
+	}
+}
+
+// NetBox lists a range below a prefix only if both of its ends lie inside.
+func TestNetBoxRangesAcrossTheBorder(t *testing.T) {
+	stub := newStub()
+	span := func(id int, from, to string) map[string]any {
+		return map[string]any{"id": id, "start_address": from, "end_address": to, "vrf": nil, "status": map[string]any{"value": "active"}}
+	}
+	stub.objects["ipam/ip-ranges/"] = []map[string]any{span(1, "192.0.1.250/16", "192.0.2.5/16"), span(2, "192.0.2.250/16", "192.0.3.9/16"), span(3, "198.18.0.1/24", "198.18.0.9/24"), span(4, "192.0.2.100/24", "192.0.2.149/24")}
+	iface := port(1, "02:00:00:00:00:45")
+	iface["mac_addresses"] = []any{ref(1, "a"), ref(2, "b")}
+	stub.objects["dcim/interfaces/"] = []map[string]any{iface}
+	stub.objects["ipam/ip-addresses/"][0]["custom_fields"] = map[string]any{"serial": json.Number("9007199254740993")}
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+	c := netboxSite(t, srv.URL)
+	c.NetBox.Keep = []string{"cf_serial"}
+	got, err := c.ReadPlan(context.Background(), ddi.Range{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := map[string]string{}
+	for _, o := range got.Occupied {
+		held[o.Object] = o.First + "-" + o.Last + " " + o.Reason
+	}
+	if len(held) != 3 || !strings.HasPrefix(held["ip-range/1"], "192.0.2.0-192.0.2.5 ") || !strings.Contains(held["ip-range/1"], "It goes from 192.0.1.250 to 192.0.2.5.") ||
+		!strings.HasPrefix(held["ip-range/2"], "192.0.2.250-192.0.2.255 ") || !strings.HasPrefix(held["ip-range/4"], "192.0.2.100-192.0.2.149 ") {
+		t.Fatal(held)
+	}
+	if r := got.Rows[0]; r.Kept["cf_serial"] != "9007199254740993" || !strings.Contains(strings.Join(r.Unmapped, ","), "other MAC addresses of its interface") {
+		t.Fatal("a number was rounded, or an address left out", r)
 	}
 }
 

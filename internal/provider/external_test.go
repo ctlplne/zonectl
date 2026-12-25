@@ -19,7 +19,7 @@ func newExternal(t *testing.T, product string) (Config, *standin.Plan) {
 	p := &standin.Plan{Product: product, User: "reader", Password: "synthetic", Space: "Lab Space", Network: "192.0.2.0/24",
 		Pools: [][2]string{{"192.0.2.100", "192.0.2.149"}, {"192.0.2.50", "192.0.2.59"}},
 		Addresses: []standin.Address{
-			{IP: "192.0.2.45", Name: "Plotter.lab.test", MAC: "02:00:00:00:00:45", Owner: "Facilities", Extra: "R1"},
+			{IP: "192.0.2.45", Name: "Plotter.lab.test", MAC: "02:00:00:00:00:45", Owner: "Facilities", Extra: "R1", Fields: map[string]string{"Floor": "2", "Asset": "A-7", "Building": "West", "Contract": "none"}},
 			{IP: "192.0.2.51", Name: "spare.lab.test", MAC: "", Owner: "Facilities", State: other},
 			{IP: "192.0.2.52", Name: "odd.lab.test", MAC: "02:00:00:00:00:52", Owner: "Facilities", State: odd},
 			{IP: "192.0.2.53", Name: "noowner.lab.test", MAC: "02:00:00:00:00:53"},
@@ -57,8 +57,14 @@ func TestExternalPlans(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got.Rows) != 1 || got.Rows[0].Name != "plotter.lab.test." || got.Rows[0].Device != "02:00:00:00:00:45" || got.Rows[0].Owner != "Facilities" || got.Rows[0].Ref == "" || len(got.Rows[0].Unmapped) != 1 {
+			if len(got.Rows) != 1 || got.Rows[0].Name != "plotter.lab.test." || got.Rows[0].Device != "02:00:00:00:00:45" || got.Rows[0].Owner != "Facilities" || got.Rows[0].Ref == "" || len(got.Rows[0].Unmapped) != 5 {
 				t.Fatal("rows", got.Rows)
+			}
+			// Attributes come without an order. That is no change of the plan.
+			for range 10 {
+				if again, err := c.ReadPlan(ctx, own); err != nil || again.Revision != got.Revision {
+					t.Fatal(err)
+				}
 			}
 			held := map[string]string{}
 			for _, o := range got.Occupied {
@@ -77,7 +83,7 @@ func TestExternalPlans(t *testing.T) {
 				t.Fatal("unstable revision", err)
 			}
 			for m := range p.Methods {
-				if m != "GET" && !(product == "bluecat" && m == "POST" && p.Methods[m] == 2) {
+				if m != "GET" && !(product == "bluecat" && m == "POST" && p.Methods[m] == 12) { // one sign-in for each read
 					t.Fatal("wrote", p.Methods)
 				}
 			}

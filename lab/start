@@ -10,7 +10,7 @@ echo "listen_addresses = ''" >>/etc/postgresql/15/main/postgresql.conf
 pg_ctlcluster 15 main start
 runuser -u postgres -- createdb zonectl
 zonectl schema | runuser -u postgres -- env PGOPTIONS="-c client_min_messages=warning" psql -qX -v ON_ERROR_STOP=1 -d zonectl
-runuser -u postgres -- psql -qX -v ON_ERROR_STOP=1 -d zonectl </lab/isolation.sql
+runuser -u zonectl_runtime -- psql -qX -v ON_ERROR_STOP=1 -h /var/run/postgresql -d zonectl </lab/isolation.sql
 python3 - <<'PY'
 import os,json,secrets,hashlib
 s={"Tenant":"demo","Site":"bench","Domain":"office","View":"internal","Prefix":"192.0.2.0/24","Zone":"lab.test.","Reverse":"2.0.192.in-addr.arpa.","SubnetID":7}

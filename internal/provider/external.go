@@ -227,6 +227,7 @@ func (a wapiAttrs) others(name string) []string {
 			out = append(out, "attribute "+k)
 		}
 	}
+	slices.Sort(out) // Two reads are compared, and a map has no order.
 	return out
 }
 
@@ -491,6 +492,7 @@ func (x External) bluecat(ctx context.Context, r *remote, scope ddi.Scope) (fore
 				a.unmapped = append(a.unmapped, "field "+k)
 			}
 		}
+		slices.Sort(a.unmapped)
 		if v.MAC != nil {
 			a.mac = strings.ReplaceAll(v.MAC.Address, "-", ":")
 		}
@@ -581,6 +583,7 @@ func (x External) efficientip(ctx context.Context, r *remote, scope ddi.Scope) (
 				a.unmapped = append(a.unmapped, "parameter "+k)
 			}
 		}
+		slices.Sort(a.unmapped)
 		if v.Type != "ip" {
 			a.hold = "Its type is " + v.Type + "."
 		}

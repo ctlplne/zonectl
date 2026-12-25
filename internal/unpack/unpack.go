@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -254,8 +255,18 @@ func zones(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) err
 		if !slices.ContainsFunc(f.body, func(r dns.RR) bool { return r.Header().Rrtype == dns.TypeNS && r.Header().Name == zone }) {
 			note("%s has no NS record in the export. Add one before you load its file.", zone)
 		}
+		types := map[string][]string{}
 		for _, rr := range f.body {
 			fmt.Fprintln(&b, rr)
+			h := rr.Header()
+			if typ := dns.Type(h.Rrtype).String(); !slices.Contains(types[h.Name], typ) {
+				types[h.Name] = append(types[h.Name], typ)
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(types)) {
+			if list := types[name]; len(list) > 1 && slices.Contains(list, "CNAME") {
+				note("%s has a CNAME beside %s. Most servers refuse a zone with that. Keep one of them.", name, strings.Join(slices.DeleteFunc(list, func(t string) bool { return t == "CNAME" }), ", "))
+			}
 		}
 		if soa, ok := f.soa.(*dns.SOA); ok && !slices.ContainsFunc(f.body, func(r dns.RR) bool {
 			ns, ok := r.(*dns.NS)
@@ -303,6 +314,10 @@ func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error
 	slices.SortFunc(options, func(a, b map[string]string) int { return strings.Compare(a["name"], b["name"]) })
 	pools := []map[string]string{}
 	for _, p := range n.Pools {
+		if slices.Contains(n.Delegated, p) {
+			note("%s is a pool of prefixes for routers. It is not in %s.", p, name)
+			continue
+		}
 		pools = append(pools, map[string]string{"pool": p})
 	}
 	reservations := []map[string]any{}
@@ -337,6 +352,12 @@ func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error
 	}
 	out[name] = append(raw, '\n')
 	note("%s holds one subnet. Add the interfaces, lease database, control socket and hooks of your server.", name)
+	if n.Lifetime == 0 {
+		note("The export has no lease time, so %s uses the default of Kea.", name)
+	}
+	for _, x := range n.Unread {
+		note("The DHCP server also had this, and it is not in %s: %s", name, x)
+	}
 	if len(n.Leases) > 0 {
 		note("%d leases were seen at the time of the export. They are not in %s. An address without a lease there can still be in use.", len(n.Leases), name)
 	}
@@ -488,7 +509,7 @@ func netbox(s ddi.Snapshot, extra []ddi.Assignment, out map[string][]byte, note 
 	if slices.ContainsFunc(kept, func(k string) bool { return strings.HasPrefix(k, "cf_") }) {
 		note("Create the custom fields of the cf_ columns in NetBox before you import the addresses.")
 	}
-	note("NetBox needs a site, role and type for each device, and the export has none. The files use %q for them.", unknown)
+	note("NetBox needs a site, role and type for each device, and the export has none. The files use %q for them. A virtual machine becomes a device too.", unknown)
 	plain := [][]string{{"name", "slug"}, {unknown, "zonectl-import"}}
 	files := []struct {
 		name string

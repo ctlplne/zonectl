@@ -2,26 +2,28 @@
 BEGIN;
 SET LOCAL ROLE zonectl_runtime;
 DO $$
-DECLARE s text;
+DECLARE
+ s text;
+ here text := '["bench","default","internal","192.0.2.0/24","lab.test.","2.0.192.in-addr.arpa."]';
 BEGIN
- PERFORM set_config('zonectl.scope','lab',true);
+ PERFORM set_config('zonectl.scope',here,true);
  PERFORM set_config('zonectl.subnet_id','7',true);
  FOREACH s IN ARRAY ARRAY['red','blue'] LOOP
   PERFORM set_config('zonectl.tenant',s,true);
   INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body)
-  VALUES(s,'lab','operator','refresh','same','{}');
-  INSERT INTO zonectl.claims VALUES(s,'default','lab','192.0.2.42','same.lab.test.','same','change');
-  INSERT INTO zonectl.work VALUES(s,'lab','same','r','proposed','{}');
+  VALUES(s,here,'operator','refresh','same','{}');
+  INSERT INTO zonectl.claims VALUES(s,'default',here,'192.0.2.42','same.lab.test.','same','change');
+  INSERT INTO zonectl.work VALUES(s,here,'same','r','proposed','{}');
   IF (SELECT count(*) FROM zonectl.events)<>1 OR (SELECT count(*) FROM zonectl.claims)<>1
      OR (SELECT count(*) FROM zonectl.work)<>1 THEN RAISE EXCEPTION 'cross-tenant read'; END IF;
  END LOOP;
  BEGIN
-  INSERT INTO zonectl.claims VALUES('red','default','lab','192.0.2.43','other.lab.test.','other','other');
+  INSERT INTO zonectl.claims VALUES('red','default',here,'192.0.2.43','other.lab.test.','other','other');
   RAISE EXCEPTION 'cross-tenant insert accepted';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;
  BEGIN
-  INSERT INTO zonectl.claims VALUES('blue','default','lab','192.0.2.42','other.lab.test.','other','other');
+  INSERT INTO zonectl.claims VALUES('blue','default',here,'192.0.2.42','other.lab.test.','other','other');
   RAISE EXCEPTION 'duplicate address accepted';
  EXCEPTION WHEN unique_violation THEN NULL;
  END;
@@ -33,7 +35,7 @@ BEGIN
  PERFORM set_config('zonectl.subnet_id','8',true);
  IF EXISTS(SELECT FROM zonectl.events) OR EXISTS(SELECT FROM zonectl.claims) OR EXISTS(SELECT FROM zonectl.work) THEN RAISE EXCEPTION 'subnet leak'; END IF;
  BEGIN
-  INSERT INTO zonectl.work VALUES('blue','lab','fake','r','proposed','{}',7);
+  INSERT INTO zonectl.work VALUES('blue',here,'fake','r','proposed','{}',7);
   RAISE EXCEPTION 'cross-subnet insert accepted';
  EXCEPTION WHEN insufficient_privilege THEN NULL;
  END;

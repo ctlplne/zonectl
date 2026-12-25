@@ -273,7 +273,7 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 			if !slices.ContainsFunc(s.Records, func(r Record) bool {
 				return r.Name == m.Before.Name && r.Type == m.Before.Type && r.holds(v)
 			}) {
-				h.Notes = append(h.Notes, m.Before.Name+" "+m.Before.Type+" also had the value "+v+" of someone else. It is gone too, and zonectl did not remove it. Ask its owner.")
+				h.Notes = append(h.Notes, m.Before.Name+" "+m.Before.Type+" also had the value "+v+" of someone else, which is gone too. Ask its owner whether that is intended.")
 			}
 		}
 	}

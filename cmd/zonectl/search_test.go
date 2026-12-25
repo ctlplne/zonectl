@@ -45,6 +45,9 @@ func TestSearchRelationships(t *testing.T) {
 	}
 	// A MAC query directly matches both the intended and leased addresses.
 	// An owner query matches only the former, so the latter's A is two hops away.
+	if plain, dashed := query("020000000045"), query("02-00-00-00-00-45"); plain.Matches == 0 || plain.Matches != dashed.Matches {
+		t.Fatal("a MAC address without separators is not found", plain.Matches, dashed.Matches)
+	}
 	result := query("02-00-00-00-00-45")
 	var directLease, relatedA bool
 	for _, e := range result.Entries {

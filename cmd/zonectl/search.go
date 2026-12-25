@@ -56,7 +56,15 @@ func matcher(query string) func(inventoryEntry) bool {
 	if mac, e := ddi.MAC(q); e == nil {
 		return func(r inventoryEntry) bool { return r.Device == mac }
 	}
+	// Labels and scanners write a MAC address without separators.
+	bare := ""
+	if len(q) == 12 && strings.Trim(q, "0123456789abcdef") == "" {
+		bare = strings.Join([]string{q[:2], q[2:4], q[4:6], q[6:8], q[8:10], q[10:]}, ":")
+	}
 	return func(r inventoryEntry) bool {
+		if bare != "" && r.Device == bare {
+			return true
+		}
 		for _, v := range []string{r.Address, r.Name, r.Device, r.Owner, r.Tags, r.ChangeID} {
 			if strings.Contains(strings.ToLower(v), q) {
 				return true

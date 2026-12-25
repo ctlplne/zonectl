@@ -59,7 +59,9 @@ type Zone struct {
 	}
 }
 type option4 struct {
-	Name, Data string
+	Name, Data, Space string
+	Code              int
+	Format            *bool `json:"csv-format"`
 	// Classes limits the option to some clients, from Kea 3 on.
 	Classes []string `json:"client-classes"`
 	// Never keeps the option from every client, whatever another level says.
@@ -101,6 +103,14 @@ func (g guards) names() []string {
 	return g.Many
 }
 
+// timers4 are the lease times in seconds. The most specific level that sets one
+// decides.
+type timers4 struct {
+	Lifetime int `json:"valid-lifetime"`
+	Renew    int `json:"renew-timer"`
+	Rebind   int `json:"rebind-timer"`
+}
+
 // class4 keeps the names of the keys that zonectl does not know.
 type class4 struct {
 	Name    string
@@ -130,6 +140,7 @@ func (c *class4) UnmarshalJSON(b []byte) error {
 type network4 struct {
 	hostRules
 	guards
+	timers4
 	Name    string
 	Options []option4 `json:"option-data"`
 	Relay   relay4
@@ -138,9 +149,7 @@ type network4 struct {
 type subnet4 struct {
 	hostRules
 	guards
-	Lifetime     int       `json:"valid-lifetime"`
-	Renew        int       `json:"renew-timer"`
-	Rebind       int       `json:"rebind-timer"`
+	timers4
 	Options      []option4 `json:"option-data"`
 	Relay        relay4
 	ID           int
@@ -170,6 +179,7 @@ type Config4 struct {
 		} `json:"dhcp-ddns"`
 		Hooks []hook4 `json:"hooks-libraries"`
 		hostRules
+		timers4
 		Identifiers []string   `json:"host-reservation-identifiers"`
 		Classes     []class4   `json:"client-classes"`
 		Subnets     []subnet4  `json:"subnet4"`
@@ -457,10 +467,11 @@ func plainValue(typ, value string) string {
 
 // A large subnet or zone gives a long answer. A silent server is given up soon,
 // and one that keeps sending may take longer.
-const (
-	maxServerReply = 64 << 20
-	keaPause       = 4 * time.Second
-	maxReplyTime   = 15 * time.Second
+const maxServerReply = 64 << 20
+
+var (
+	keaPause     = 4 * time.Second
+	maxReplyTime = 15 * time.Second
 )
 
 // patient reads until the server pauses too long, sends too much or takes too
@@ -643,6 +654,7 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 	for _, v := range res {
 		digests = append(digests, ddi.Fingerprint(v))
 	}
+	d.Unread = unread(subMap, res)
 	delete(subMap, "reservations")
 	d.SettingsDigest = ddi.Fingerprint(siteView(raw, c.Scope))
 	if len(conf.Dhcp4.Global) != 0 {
@@ -679,7 +691,24 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 		return ddi.DHCP{}, err
 	}
 	d.Prefix = sub.Subnet
-	d.Lifetime, d.Renew, d.Rebind = sub.Lifetime, sub.Renew, sub.Rebind
+	for _, level := range []timers4{sub.timers4, in.timers4, conf.Dhcp4.timers4} {
+		d.Lifetime, d.Renew, d.Rebind = cmp.Or(d.Lifetime, level.Lifetime), cmp.Or(d.Renew, level.Renew), cmp.Or(d.Rebind, level.Rebind)
+	}
+	for _, o := range slices.Concat(conf.Dhcp4.Options, in.Options, sub.Options) {
+		if o.shown() && len(o.Classes) == 0 || o.Never {
+			continue
+		}
+		name := cmp.Or(o.Name, fmt.Sprintf("number %d", o.Code))
+		if o.Space != "" && o.Space != "dhcp4" && o.Space != "dhcp6" {
+			name += " of " + o.Space
+		}
+		if len(o.Classes) > 0 {
+			name += " for class " + strings.Join(o.Classes, " or ")
+		}
+		if text := "option " + name; !slices.Contains(d.Unread, text) {
+			d.Unread = append(d.Unread, text)
+		}
+	}
 	status, err := c.haStatus(ctx, conf.Dhcp4.Hooks)
 	if err != nil {
 		return ddi.DHCP{}, err
@@ -705,6 +734,7 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 		}
 		if x := netip.PrefixFrom(ip, p.Length); x.IsValid() && x.Overlaps(netip.MustParsePrefix(c.Scope.Prefix)) {
 			d.Pools = append(d.Pools, x.String())
+			d.Delegated = append(d.Delegated, x.String())
 		}
 	}
 	if len(digests) != len(sub.Reservations) {
@@ -729,18 +759,88 @@ func (conf Config4) updatePolicy(d *ddi.DHCP) error {
 	return nil
 }
 
-// Surface only the documented option subset. Classification expressions
-// can contain client identifiers and are covered by the settings digest.
+// shown tells whether an option belongs to the documented subset, and whether
+// its text means the same elsewhere. Another space can hold an option of the
+// same name, and raw bytes are no text.
+func (o option4) shown() bool {
+	if o.Space != "" && o.Space != "dhcp4" && o.Space != "dhcp6" || o.Format != nil && !*o.Format {
+		return false
+	}
+	switch o.Name {
+	case "domain-name", "domain-name-servers", "routers", "ntp-servers", "dns-servers", "domain-search", "dhcp-server-identifier":
+		return true
+	}
+	return false
+}
+
+// options4 surfaces only that subset. Classification expressions can contain
+// client identifiers and are covered by the settings digest.
 func options4(opts []option4) map[string]string {
 	out := map[string]string{}
 	for _, opt := range opts {
-		if len(opt.Classes) > 0 {
-			continue // Not every client gets it.
-		}
-		switch opt.Name {
-		case "domain-name", "domain-name-servers", "routers", "ntp-servers", "dns-servers", "domain-search", "dhcp-server-identifier":
+		if len(opt.Classes) == 0 && opt.shown() { // Otherwise not every client gets it.
 			out[opt.Name] = opt.Data
 		}
+	}
+	return out
+}
+
+// unread names what a subnet and its reservations hold besides the parts that
+// zonectl shows. Kea lists many settings that are empty.
+func unread(sub map[string]any, reservations []any) (out []string) {
+	empty := func(v any) bool {
+		switch x := v.(type) {
+		case string:
+			return x == "" || x == "0.0.0.0" || x == "::"
+		case []any:
+			return len(x) == 0
+		case map[string]any:
+			return len(x) == 0
+		}
+		return v == nil
+	}
+	extra := func(v any, known ...string) string {
+		m, _ := v.(map[string]any)
+		var names []string
+		for _, k := range slices.Sorted(maps.Keys(m)) {
+			if !slices.Contains(known, k) && !empty(m[k]) {
+				names = append(names, k)
+			}
+		}
+		return strings.Join(names, ", ")
+	}
+	for _, k := range []string{"next-server", "server-hostname", "boot-file-name", "interface", "interface-id", "user-context", "comment"} {
+		if !empty(sub[k]) {
+			out = append(out, "subnet setting "+k)
+		}
+	}
+	pools, _ := sub["pools"].([]any)
+	for _, p := range pools {
+		if names := extra(p, "pool"); names != "" {
+			out = append(out, fmt.Sprintf("pool %v: %s", p.(map[string]any)["pool"], names))
+		}
+	}
+	left := 0
+	for _, r := range reservations {
+		names := extra(r, "ip-address", "ip-addresses", "hw-address", "duid", "hostname")
+		if names == "" {
+			continue
+		}
+		if left++; left > 100 {
+			continue
+		}
+		m := r.(map[string]any)
+		at := m["ip-address"]
+		if list, ok := m["ip-addresses"].([]any); ok && len(list) > 0 {
+			at = list[0]
+		}
+		if at == nil {
+			at = "without an address"
+		}
+		out = append(out, fmt.Sprintf("reservation %v: %s", at, names))
+	}
+	if left > 100 {
+		out = append(out, fmt.Sprintf("%d more reservations with other settings", left-100))
 	}
 	return out
 }

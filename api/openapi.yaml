@@ -1472,6 +1472,8 @@ components:
         ReservationDigests: {$ref: '#/components/schemas/Strings'}
         Prefix: {type: string}
         Pools: {$ref: '#/components/schemas/Strings'}
+        Delegated: {type: array, items: {type: string}, description: Those of the pools that hold prefixes for routers}
+        Unread: {type: array, items: {type: string}, description: Names of settings whose values zonectl neither shows nor exports}
         Reservations: {type: [array, 'null'], items: {$ref: '#/components/schemas/Assignment'}}
         Leases:
           type: [array, 'null']

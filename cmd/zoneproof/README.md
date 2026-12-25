@@ -23,7 +23,7 @@ Transfer the verifier, export and signature. Supply the trusted public key separ
 zoneproof trusted-public.pem export.sig export.json
 ```
 
-The exit status is zero only after verification. Compare the reported tenant, network, view and subnet with the intended site. Retain the digest, signed file and sequence range for later comparison. A different trusted key, a byte edit, a repeated request ID, non-increasing sequence, incompatible scope or inconsistent projection causes failure. For an independent signature-only check, use the command below.
+The exit status is zero only after verification. Compare the reported tenant, network, view and subnet with the intended site. Retain the digest, signed file and sequence range for later comparison. A different trusted key, a byte edit, a repeated request ID, non-increasing sequence, incompatible scope, inconsistent projection or a field that one object names twice causes failure. For an independent signature-only check, use the command below.
 
 ```sh
 openssl pkeyutl -verify -pubin -inkey trusted-public.pem -rawin -in export.json -sigfile export.sig

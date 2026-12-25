@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"strings"
 	"testing"
 	"time"
 )
@@ -67,6 +68,22 @@ func TestSignedExport(t *testing.T) {
 		if _, e = verify(append(data, '\n'), signature, trusted); e == nil {
 			t.Fatal("changed bytes accepted")
 		}
+	}
+	// Programs disagree about a field that stands there twice.
+	good := string(marshal(original()))
+	for _, twice := range []string{
+		strings.Replace(good, `"Seq":3,`, `"Seq":3,"Seq":3,`, 1), strings.Replace(good, `"Tenant":"demo"`, `"Tenant":"demo","tenant":"other"`, 1),
+		strings.Replace(good, `"Scope":{`, `"scope":{"Site":"other"},"Scope":{`, 1), strings.Replace(good, `"Revision":"example"`, `"Revision":"example","Extra":{"a":[{"b":1,"b":2}]}`, 1), good + "{}",
+	} {
+		if twice == good {
+			t.Fatal("the example has changed")
+		}
+		if _, err := verify([]byte(twice), ed25519.Sign(key, []byte(twice)), trusted); err == nil {
+			t.Error("accepted", twice[:80])
+		}
+	}
+	if err := once([]byte(`{"Fields":{"Room":"1","room":"2"}}`)); err != nil {
+		t.Error("two names that people chose:", err)
 	}
 	// Even an authentic signature cannot reconcile an inconsistent projection.
 	for name, alter := range map[string]func(*export){

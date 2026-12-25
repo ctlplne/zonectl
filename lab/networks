@@ -129,7 +129,7 @@ docker exec "$browser" node /tmp/networks.cjs plan
 phase "$server" plan <<'INNER'
 . /run/networks-lib.sh
 old netops networks >/run/networks
-jq -e '([.Entries[]|select(.Domain=="office" and .Name=="Cameras" and .Prefix=="198.18.0.0/26")]|length)==1 and ([.Entries[]|select(.Prefix=="192.0.2.0/24" and .Domain=="office")][0].Sites[0]|.Site=="bench" and .Devices>=3) and (.Requests|length)==2' /run/networks >/dev/null || { cat /run/networks; exit 1; }
+jq -e '([.Entries[]|select(.Domain=="office" and .Name=="Cameras" and .Prefix=="198.18.0.0/26")]|length)==1 and ([.Entries[]|select(.Prefix=="192.0.2.0/24" and .Domain=="office")][0].Sites[0]|.Site=="bench" and .Devices>=3) and (.Requests|map(.State)|sort)==["approved","approved","withdrawn"]' /run/networks >/dev/null || { cat /run/networks; exit 1; }
 # A live device on the border of two halves stops the split, before the request
 # and again before the approval.
 printf 'action,domain,prefix,length\nsplit,office,192.0.2.0/24,25\n' >/run/split.csv

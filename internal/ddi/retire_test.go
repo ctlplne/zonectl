@@ -180,7 +180,7 @@ func TestOthersBesideARetiredDevice(t *testing.T) {
 	s.Records = nil
 	is(3)
 	answer(nil, nil)
-	if h, free = p.UpdateHold(past, s, now); !free || len(h.Notes) != 2 || !strings.Contains(h.Notes[0], "printer.lab.test. A also had the value 192.0.2.89 of someone else. It is gone too") {
+	if h, free = p.UpdateHold(past, s, now); !free || len(h.Notes) != 2 || !strings.Contains(h.Notes[0], "printer.lab.test. A also had the value 192.0.2.89 of someone else, which is gone too.") {
 		t.Fatal(free, h)
 	}
 	s.Records = []Record{{Zone: scope.Reverse, Name: reverse, Type: "PTR", Disabled: []string{a.Name}}}

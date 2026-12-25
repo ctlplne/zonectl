@@ -79,8 +79,13 @@ type DHCP struct {
 	ReservationDigests           []string
 	Prefix                       string
 	Pools                        []string
-	Reservations                 []Assignment
-	Leases                       []Lease
+	// Delegated lists the pools that hold prefixes for routers, not addresses.
+	Delegated []string `json:",omitempty"`
+	// Unread names settings of this subnet that zonectl does not show. An export
+	// says that it lacks them.
+	Unread       []string `json:",omitempty"`
+	Reservations []Assignment
+	Leases       []Lease
 }
 type Answer struct {
 	NegativeTTL        *uint32 `json:",omitempty"`
@@ -373,6 +378,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		decline("Kea peer", s.Peer.Network.Leases, "Only the peer knows this. Keep the address on hold until both servers show it.")
 	}
 	seen := map[string]bool{}
+	x := s.index()
 	for _, a := range s.Plan {
 		for _, k := range []string{a.Address, a.Name, a.Device} {
 			if seen[k] {
@@ -383,21 +389,20 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		rev, _ := dns.ReverseAddr(a.Address)
 		for _, pair := range []struct{ name, typ, want string }{{a.Name, AddressType(a.Address), a.Address}, {rev, "PTR", a.Name}} {
 			found := false
-			for _, r := range s.Records {
-				if r.Name == pair.name && r.Type == pair.typ {
+			for _, r := range x.names[pair.name] {
+				if r.Type == pair.typ {
 					found = true
 					if len(r.Values) != 1 || r.Values[0] != pair.want {
 						add(a, s.ZoneSource(), pair.typ+" differs: "+strings.Join(r.Values, ", "), "Review "+pair.name+" and intended "+pair.want+" with the zone owner.")
 					}
 				}
 			}
-			if !found {
+			if to := x.alias(pair.name); to != "" {
+				add(a, s.ZoneSource(), pair.name+" is an alias (CNAME) of "+to, "An address cannot stand beside it. Remove the alias or choose another name with its owner.")
+			} else if !found {
 				add(a, s.ZoneSource(), "No "+pair.typ+" observed", "Confirm coverage before proposing "+pair.want+".")
 			}
-			for _, ans := range s.Answers {
-				if ans.Name != pair.name || ans.Type != pair.typ {
-					continue
-				}
+			for _, ans := range x.answers[[2]string{pair.name, pair.typ}] {
 				if !ans.Source.Fresh(now) {
 					add(a, ans.Server, "Answer unavailable or expired", "Repeat the lookup from "+ans.Source.Location+".")
 				} else if problem, action := s.cacheAdvice(ans, now); problem != "" {
@@ -408,8 +413,8 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 			}
 		}
 		live := false
-		for _, l := range s.Network.Leases {
-			if (l.Address == a.Address || l.Device == a.Device) && (l.End > now.Unix() || l.State == 1) {
+		for _, l := range x.about(a) {
+			if l.End > now.Unix() || l.State == 1 {
 				live = true
 				if l.State == 1 {
 					continue // Declines are reported once per lease, even outside the plan.
@@ -425,8 +430,8 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		if !live {
 			add(a, s.DHCPSource(), "No current lease observed", "Check client connectivity. Absence does not prove availability.")
 		}
-		for _, r := range s.Network.Reservations {
-			if (r.Address == a.Address || r.Device == a.Device) && (r.Address != a.Address || r.Device != a.Device) {
+		for _, r := range slices.Concat(x.reservedAt[a.Address], x.kept[a.Device]) {
+			if r.Address != a.Address || r.Device != a.Device {
 				add(a, s.DHCPSource(), "Reservation differs at "+r.Address, "Review the identifier with the subnet owner.")
 			}
 		}

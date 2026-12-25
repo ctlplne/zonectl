@@ -137,10 +137,27 @@ q(){ PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=work
 test "$(q 'SELECT count(*) FROM zonectl.worker_logins')" = 1
 test "$(q "SELECT set_config('zonectl.tenant','red',false); SELECT count(*) FROM zonectl.events" | tail -1)" = 0
 if q 'DROP TABLE zonectl.events' >/dev/null; then exit 1; fi
+q "SELECT format('SELECT set_config(''zonectl.tenant'',%L,false),set_config(''zonectl.scope'',%L,false),set_config(''zonectl.subnet_id'',%L,false); ',tenant,scope,subnet_id::text) FROM zonectl.worker_logins" >/run/own-scope
+test "$(q "$(cat /run/own-scope) SELECT count(*)>0 FROM zonectl.events" | tail -1)" = t
+if q "$(cat /run/own-scope) INSERT INTO zonectl.claims (tenant,domain,scope,address,name,device,change_id) SELECT tenant,scope::jsonb->>1,scope,'198.18.7.50','x','x','x' FROM zonectl.worker_logins" >/run/x; then echo 'claimed an address of another site'; exit 1; fi
+grep -q 'row-level security' /run/x
+# The worker keeps a note of the last change on its own machine.
+test -s "$(ls /run/zc/*.lock-*-seen)"
 if PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=disable' -c 'select 1' >/dev/null 2>&1; then echo 'accepted a connection without TLS'; exit 1; fi
 if grep -q -f /run/zc/netops /run/worker.log || grep -q 'printer-07\.lab\|192\.0\.2\.' /run/worker.log; then echo 'secret or inventory value in the worker log'; exit 1; fi
 kill "$(cat /run/api.pid)"
 echo 'PASS the branch login reaches only its own site and only over verified TLS'
+INNER
+# Its row goes first and the login stays. That must take the access away.
+docker exec "$office" runuser -u postgres -- psql -qXAt -d zonectl -c "DELETE FROM zonectl.worker_logins WHERE login='worker_bench'"
+docker exec -i "$branch" sh -es <<'INNER'
+q(){ PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt' -qXAt -v ON_ERROR_STOP=1 -c 'SET ROLE zonectl_runtime' -c "$1" 2>&1; }
+test "$(q "$(cat /run/own-scope) SELECT count(*) FROM zonectl.events" | tail -1)" = 0
+: >/run/worker.log
+sh /run/worker.sh
+for i in $(seq 1 20); do if grep -q 'does not belong to this site' /run/worker.log; then break; fi; sleep 1; done
+grep -q 'does not belong to this site' /run/worker.log
+echo 'PASS a branch login without its row reads nothing, and a worker with it does not start'
 INNER
 docker rm -f "$office" >/dev/null
 ./lab/run verify

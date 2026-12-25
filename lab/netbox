@@ -131,7 +131,8 @@ zonectl history | cmp /run/nb-h0 -
 jq -e '
  .Plan.Version=="4.4.5" and .Plan.Routing=="global" and .Plan.Source.Problem=="" and
  ([.Plan.Rows[]|[.Address,.Name,.Device,.Owner,.Node,.Interface]]==[["192.0.2.45","plotter.lab.test.","02:00:00:00:00:45","Facilities","plotter","eth0"]]) and
- (.Plan.Rows[0].Unmapped==["description"]) and (.Plan.Occupied|length)==109 and
+ (.Plan.Rows[0].Unmapped==["description"]) and (.Plan.Occupied|length)==110 and
+ any(.Plan.Occupied[]; .First=="192.0.2.0" and .Last=="192.0.2.5" and (.Reason|contains("It goes from 192.0.1.250 to 192.0.2.5"))) and
  any(.Plan.Occupied[]; .First=="192.0.2.50" and (.Reason|contains("MAC"))) and
  any(.Plan.Occupied[]; .First=="192.0.2.51" and (.Reason|contains("status is reserved"))) and
  any(.Plan.Occupied[]; .First=="192.0.2.52" and .Last=="192.0.2.53") and
@@ -141,7 +142,7 @@ echo '{"Revision":"0000000000000000000000000000000000000000000000000000000000000
 refused 'after your review' zonectl plan /run/nb-wrong
 zonectl history | cmp /run/nb-h0 -
 save
-jq -e '.Snapshot.IPAM.Occupied|length==109' /run/nb-saved >/dev/null
+jq -e '.Snapshot.IPAM.Occupied|length==110' /run/nb-saved >/dev/null
 jq -e 'any(.Findings[]; .Source=="NetBox" and .Address=="192.0.2.52 - 192.0.2.53")' /run/nb-saved >/dev/null
 zonectl search camera | jq -e 'any(.Entries[]; .Kind=="NetBox" and (.Detail|startswith("Held")))' >/dev/null
 echo '{"Block":"site","Bits":32,"Used":"","Excluded":"","Target":"","TargetUsed":""}' | zonectl capacity - >/run/nb-capacity
@@ -292,7 +293,7 @@ jq -es '
  def rows: [.Rows[]|[.Address,.Name,.Device,.Owner,.Tags,.Node,.Interface,.Kept]]|sort;
  def held: [.Occupied[]|[.First,.Last,.Name,(.Kept//{})]]|sort;
  .[0].Inventory.IPAM as $old | .[1].Plan as $new |
- $new.Source.Problem=="" and (($old|rows)-($new|rows))==[] and (($new|rows)-($old|rows)|map(.[0:4]))==[["192.0.2.54","printer-07.lab.test.","02:00:00:00:00:07","Facilities"]] and ($old|held)==($new|held) and ($new.Occupied|length)>=109' /run/leave.json /run/nb-rebuilt >/dev/null || {
+ $new.Source.Problem=="" and (($old|rows)-($new|rows))==[] and (($new|rows)-($old|rows)|map(.[0:4]))==[["192.0.2.54","printer-07.lab.test.","02:00:00:00:00:07","Facilities"]] and ($old|held)==($new|held) and ($new.Occupied|length)>=110' /run/leave.json /run/nb-rebuilt >/dev/null || {
  jq -c '.Inventory.IPAM|[.Rows,(.Occupied|length)]' /run/leave.json; jq -c '.Plan|[.Source.Problem,.Rows,(.Occupied|length)]' /run/nb-rebuilt; exit 1; }
 echo "PASS an empty NetBox rebuilt from the export gives the same $(jq '.Plan.Rows|length' /run/nb-rebuilt) devices, the one that zonectl added, kept values and $(jq '.Plan.Occupied|length' /run/nb-rebuilt) held records"
 INNER

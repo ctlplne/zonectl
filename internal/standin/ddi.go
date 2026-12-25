@@ -16,7 +16,10 @@ import (
 
 // Address is one row of an imitated address plan. State is empty for a normal
 // device, or the product's own word for any other use.
-type Address struct{ IP, Name, MAC, Owner, State, Extra string }
+type Address struct {
+	IP, Name, MAC, Owner, State, Extra string
+	Fields                             map[string]string // further attributes
+}
 
 // Plan imitates the read side of a commercial DDI product. Its field names are
 // those the adapter expects, so it cannot confirm them.
@@ -96,6 +99,9 @@ func (p *Plan) wapi(w http.ResponseWriter, object string, q url.Values) {
 		if a.Extra != "" {
 			out["Rack"] = map[string]any{"value": a.Extra}
 		}
+		for k, v := range a.Fields {
+			out[k] = map[string]any{"value": v}
+		}
 		return out
 	}
 	if object != "record:host" && q.Get("network") != p.Network {
@@ -167,7 +173,11 @@ func (p *Plan) bam(w http.ResponseWriter, path string, q url.Values) {
 			if state == "" {
 				state = "STATIC"
 			}
-			o := map[string]any{"id": 100 + i, "type": "IPv4Address", "address": a.IP, "name": a.Name, "state": state, "userDefinedFields": map[string]any{"Owner": a.Owner, "Rack": a.Extra}, "macAddress": nil}
+			fields := map[string]any{"Owner": a.Owner, "Rack": a.Extra}
+			for k, v := range a.Fields {
+				fields[k] = v
+			}
+			o := map[string]any{"id": 100 + i, "type": "IPv4Address", "address": a.IP, "name": a.Name, "state": state, "userDefinedFields": fields, "macAddress": nil}
 			if a.MAC != "" {
 				o["macAddress"] = map[string]any{"id": 900 + i, "address": strings.ToUpper(strings.ReplaceAll(a.MAC, ":", "-"))}
 			}
@@ -204,7 +214,11 @@ func (p *Plan) solid(w http.ResponseWriter, service string, q url.Values) {
 			if mac == "" {
 				mac = "EIP:c0000232"
 			}
-			all = append(all, map[string]any{"ip_id": strconv.Itoa(i + 1), "hostaddr": a.IP, "mac_addr": mac, "name": a.Name, "type": typ, "ip_class_parameters": url.Values{"Owner": {a.Owner}, "Rack": {a.Extra}}.Encode()})
+			params := url.Values{"Owner": {a.Owner}, "Rack": {a.Extra}}
+			for k, v := range a.Fields {
+				params.Set(k, v)
+			}
+			all = append(all, map[string]any{"ip_id": strconv.Itoa(i + 1), "hostaddr": a.IP, "mac_addr": mac, "name": a.Name, "type": typ, "ip_class_parameters": params.Encode()})
 		}
 	default:
 		answer(w, 400, nil)

@@ -104,6 +104,14 @@ func TestZoneFiles(t *testing.T) {
 	}
 }
 
+func TestAliasBesideOthersIsNamed(t *testing.T) {
+	b := sample()
+	b.Inventory.Records = append(b.Inventory.Records, ddi.Record{Zone: "lab.test.", Name: "alias.lab.test.", Type: "TXT", TTL: 60, Values: []string{`"x"`}})
+	if text := string(files(t, b)["REVIEW.txt"]); !strings.Contains(text, "alias.lab.test. has a CNAME beside TXT.") {
+		t.Fatal(text)
+	}
+}
+
 func TestUnpackRefuses(t *testing.T) {
 	for name, edit := range map[string]func(*Bundle){
 		"other format":   func(b *Bundle) { b.Format = "x" },
@@ -198,7 +206,17 @@ func TestIPv6Files(t *testing.T) {
 			s.Records[i] = ddi.Record{Zone: s.Scope.Reverse, Name: s.Scope.Reverse, Type: "NS", TTL: 60, Values: []string{"ns.lab.test."}}
 		}
 	}
+	s.Network.Pools, s.Network.Delegated = []string{"2001:db8:7::100/120", "2001:db8:7:0:8000::/80"}, []string{"2001:db8:7:0:8000::/80"}
+	s.Network.Unread = []string{"reservation 2001:db8:7::46: option-data"}
 	out := files(t, b)
+	if raw := string(out["kea-dhcp6.json"]); strings.Contains(raw, "8000::") || !strings.Contains(raw, "::100/120") {
+		t.Error("a pool of prefixes became one of addresses", raw)
+	}
+	for _, want := range []string{"2001:db8:7:0:8000::/80 is a pool of prefixes for routers.", "is not in kea-dhcp6.json: reservation 2001:db8:7::46: option-data"} {
+		if !strings.Contains(string(out["REVIEW.txt"]), want) {
+			t.Error("the review does not name", want)
+		}
+	}
 	if raw := string(out["kea-dhcp6.json"]); !strings.Contains(raw, `"duid": "00:03:00:01:02:00:00:00:00:45"`) || !strings.Contains(raw, `"subnet6"`) || out["netbox/12-ip-ranges.csv"] != nil || out["netbox/13-ip-addresses.csv"] != nil {
 		t.Fatal(raw)
 	}

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -97,6 +98,33 @@ func keaSite(socket string) Config {
 	return Config{Socket: socket, Scope: ddi.Scope{Tenant: "t", Site: "s", Domain: "d", View: "v", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 7}}
 }
 
+// Most servers set the lease times once for all subnets. Kea also holds much
+// that zonectl does not show, and an export has to say so.
+func TestTimersAndSettingsThatAreNotShown(t *testing.T) {
+	socket, _ := keaStub(t, `{"Dhcp4":{"dhcp-ddns":{"enable-updates":false},"valid-lifetime":7200,"renew-timer":900,"rebind-timer":1800,
+ "option-data":[{"name":"routers","data":"192.0.2.1"},{"name":"boot-file-name","data":"x","space":"dhcp4","code":67,"csv-format":true},{"code":224,"data":"01ff","csv-format":false,"name":""}],
+ "shared-networks":[{"name":"floor","renew-timer":600,"subnet4":[{"id":7,"subnet":"192.0.2.0/24","rebind-timer":1500,"next-server":"192.0.2.9","boot-file-name":"","interface":"",
+  "pools":[{"pool":"192.0.2.100-192.0.2.149","option-data":[]},{"pool":"192.0.2.160-192.0.2.169","client-class":"phones"}],
+  "option-data":[{"name":"domain-name","data":"0a0b","csv-format":false},{"name":"routers","data":"192.0.2.2","space":"vendor-4491"},{"name":"ntp-servers","data":"192.0.2.3","client-classes":["lab"]}],
+  "reservations":[{"hw-address":"02:00:00:00:00:45","ip-address":"192.0.2.45","hostname":"plotter","option-data":[],"client-classes":[],"next-server":"0.0.0.0","server-hostname":"","boot-file-name":""},
+   {"hw-address":"02:00:00:00:00:46","ip-address":"192.0.2.46","option-data":[{"name":"routers","data":"192.0.2.3"}],"user-context":{"desk":7}},{"client-id":"01:02:03","ip-address":"192.0.2.47"}]}]}]}}`)
+	d, err := keaSite(socket).Network(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Lifetime != 7200 || d.Renew != 600 || d.Rebind != 1500 {
+		t.Error("the most specific level decides about each timer", d.Lifetime, d.Renew, d.Rebind)
+	}
+	if len(d.Options) != 1 || d.Options["routers"] != "192.0.2.1" {
+		t.Error("an option of another space, for one class or without a text is shown", d.Options)
+	}
+	want := []string{"subnet setting next-server", "pool 192.0.2.160-192.0.2.169: client-class", "reservation 192.0.2.46: option-data, user-context", "reservation 192.0.2.47: client-id",
+		"option boot-file-name", "option number 224", "option domain-name", "option routers of vendor-4491", "option ntp-servers for class lab"}
+	if !slices.Equal(d.Unread, want) {
+		t.Errorf("%q", d.Unread)
+	}
+}
+
 func TestHiddenPasswordStopsWrites(t *testing.T) {
 	hidden := strings.Replace(sharedKea, `{"Dhcp4":{`, `{"Dhcp4":{"lease-database":{"type":"postgresql","password":"*****"},`, 1)
 	socket, live := keaStub(t, hidden)
@@ -123,8 +151,8 @@ func TestOneSubnetOnASharedKeaServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.Prefix != "192.0.2.0/24" || len(before.Reservations) != 1 || len(before.Pools) != 1 || before.Options["domain-name"] != "lab.test" || before.Options["domain-name-servers"] != "192.0.2.10" {
-		t.Fatal("wrong subnet or option inheritance", before)
+	if before.Prefix != "192.0.2.0/24" || len(before.Reservations) != 1 || len(before.Pools) != 1 || before.Options["domain-name"] != "lab.test" || before.Options["domain-name-servers"] != "192.0.2.10" || before.Lifetime != 4000 || len(before.Unread) != 0 {
+		t.Fatal("wrong subnet or inheritance", before)
 	}
 	a := ddi.Assignment{Address: "192.0.2.50", Device: "02:00:00:00:00:07", Name: "printer-07.lab.test."}
 	if err := c.Reserve(ctx, a, before.ConfigDigest); err != nil {

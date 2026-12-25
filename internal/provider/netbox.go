@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -68,6 +69,15 @@ func (n NetBox) validate() error {
 type netboxReader struct {
 	base, auth string
 	client     http.Client
+	read       []netboxListing
+}
+
+// netboxListing remembers what one listing returned and when each object was
+// last changed.
+type netboxListing struct {
+	path    string
+	query   url.Values
+	changed map[int64]string
 }
 
 func (n NetBox) open() (*netboxReader, error) {
@@ -91,7 +101,7 @@ func (n NetBox) open() (*netboxReader, error) {
 	}
 	return &netboxReader{base: strings.TrimSuffix(n.URL, "/") + "/api/", auth: scheme + token, client: http.Client{
 		// No proxy, so the token only reaches the configured server.
-		Transport:     &http.Transport{TLSClientConfig: conf, DisableKeepAlives: true},
+		Transport:     &http.Transport{TLSClientConfig: conf},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
@@ -127,17 +137,23 @@ func (r *netboxReader) get(ctx context.Context, path string, query url.Values, o
 		return fmt.Errorf("NetBox HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20+1))
-	if err != nil || len(body) > 8<<20 || json.NewDecoder(bytes.NewReader(body)).Decode(out) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber() // A custom field can hold a number that a float would round.
+	if err != nil || len(body) > 8<<20 || decoder.Decode(out) != nil {
 		return errors.New("invalid NetBox response")
 	}
 	return nil
 }
 
+var errNetBoxMoved = errors.New("NetBox changed during the read")
+
 // list reads every page. The server's next links are never followed. A total
 // that moves, a repeated object or a short page means the read is incomplete.
+// Call unchanged after the last list, because an object that came and one that
+// went can also cancel each other out between two pages.
 func list[T any](ctx context.Context, r *netboxReader, path string, query url.Values, id func(T) int64) ([]T, error) {
 	var out []T
-	seen := map[int64]bool{}
+	seen := map[int64]string{}
 	total := -1
 	for {
 		q := url.Values{"limit": {strconv.Itoa(netboxPage)}, "offset": {strconv.Itoa(len(out))}, "ordering": {"id"}}
@@ -146,32 +162,61 @@ func list[T any](ctx context.Context, r *netboxReader, path string, query url.Va
 		}
 		var page struct {
 			Count   *int
-			Results []T
+			Results []json.RawMessage
 		}
 		if err := r.get(ctx, path, q, &page); err != nil {
 			return nil, err
 		}
 		if page.Count == nil || *page.Count < 0 || (total >= 0 && *page.Count != total) {
-			return nil, errors.New("NetBox changed during the read")
+			return nil, errNetBoxMoved
 		}
 		total = *page.Count
 		if total > maxNetBoxObjects {
 			return nil, errors.New("NetBox result exceeds the read limit")
 		}
-		for _, x := range page.Results {
-			if id(x) <= 0 || seen[id(x)] {
-				return nil, errors.New("NetBox changed during the read")
+		for _, raw := range page.Results {
+			var x T
+			var mark struct {
+				Changed string `json:"last_updated"`
 			}
-			seen[id(x)] = true
+			decoder := json.NewDecoder(bytes.NewReader(raw))
+			decoder.UseNumber()
+			if decoder.Decode(&x) != nil || json.Unmarshal(raw, &mark) != nil {
+				return nil, errors.New("invalid NetBox response")
+			}
+			if _, known := seen[id(x)]; known || id(x) <= 0 {
+				return nil, errNetBoxMoved
+			}
+			seen[id(x)] = mark.Changed
 			out = append(out, x)
 		}
 		if len(out) == total {
+			r.read = append(r.read, netboxListing{path, query, seen})
 			return out, nil
 		}
 		if len(out) > total || len(page.Results) == 0 {
-			return nil, errors.New("NetBox changed during the read")
+			return nil, errNetBoxMoved
 		}
 	}
+}
+
+// unchanged lists everything once more, but only with the time of the last
+// change. If nothing differs, all lists show the same moment.
+func (r *netboxReader) unchanged(ctx context.Context) error {
+	type stamp struct{ ID int64 }
+	before := r.read
+	r.read = nil
+	for _, l := range before {
+		query := maps.Clone(l.query)
+		query.Set("fields", "id,last_updated")
+		if _, err := list(ctx, r, l.path, query, func(s stamp) int64 { return s.ID }); err != nil {
+			return err
+		}
+		if !maps.Equal(r.read[len(r.read)-1].changed, l.changed) {
+			return errNetBoxMoved
+		}
+	}
+	return nil
 }
 
 type netboxRef struct {
@@ -220,12 +265,17 @@ type netboxIP struct {
 	Tags        []struct{ Slug string }
 	Custom      map[string]any `json:"custom_fields"`
 }
+
+// netboxIPFields leaves out what NetBox would only compute for nothing.
+const netboxIPFields = "id,address,vrf,tenant,status,role,description,comments,assigned_object_type,assigned_object_id,nat_inside,dns_name,tags,custom_fields,last_updated"
+
 type netboxInterface struct {
 	ID      int64
 	Name    string
 	Device  *netboxRef
-	VM      *netboxRef `json:"virtual_machine"`
-	MAC     *string    `json:"mac_address"`
+	VM      *netboxRef        `json:"virtual_machine"`
+	MACs    []json.RawMessage `json:"mac_addresses"`
+	MAC     *string           `json:"mac_address"`
 	Primary *struct {
 		MAC string `json:"mac_address"`
 	} `json:"primary_mac_address"`
@@ -257,6 +307,7 @@ func (n NetBox) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) 
 	if err != nil {
 		return out, err
 	}
+	defer r.client.CloseIdleConnections()
 	var status struct {
 		Version string `json:"netbox-version"`
 	}
@@ -318,22 +369,38 @@ func (n NetBox) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) 
 			hold(p.Addr(), lastAddress(p), object, "", "", "A child prefix covers these addresses.", nil)
 		}
 	}
-	ranges, err := list(ctx, r, "ipam/ip-ranges/", url.Values{"parent": {scope.Prefix}, "vrf_id": {table}}, func(v netboxRange) int64 { return v.ID })
+	// NetBox finds a range by its parent only if both ends lie inside. One that
+	// begins or ends elsewhere still covers addresses here.
+	ranges, err := list(ctx, r, "ipam/ip-ranges/", url.Values{"family": {"4"}, "vrf_id": {table}, "fields": {"id,start_address,end_address,vrf,status,last_updated"}}, func(v netboxRange) int64 { return v.ID })
 	if err != nil {
 		return out, err
 	}
 	for _, v := range ranges {
 		lo, e1 := netip.ParsePrefix(v.Start)
 		hi, e2 := netip.ParsePrefix(v.End)
-		if e1 != nil || e2 != nil || !here(v.VRF) || !site.Contains(lo.Addr()) || !site.Contains(hi.Addr()) || hi.Addr().Less(lo.Addr()) {
+		if e1 != nil || e2 != nil || !here(v.VRF) || hi.Addr().Less(lo.Addr()) {
 			return out, foreign
 		}
-		object := fmt.Sprintf("ip-range/%d", v.ID)
-		if !own(lo.Addr(), hi.Addr(), object) {
-			hold(lo.Addr(), hi.Addr(), object, "", "", "A NetBox range with status "+v.Status.Value+" covers these addresses.", nil)
+		if hi.Addr().Less(site.Addr()) || lastAddress(site).Less(lo.Addr()) {
+			continue
 		}
+		object := fmt.Sprintf("ip-range/%d", v.ID)
+		if own(lo.Addr(), hi.Addr(), object) {
+			continue
+		}
+		first, last, why := lo.Addr(), hi.Addr(), "A NetBox range with status "+v.Status.Value+" covers these addresses."
+		if !site.Contains(first) || !site.Contains(last) {
+			why += " It goes from " + first.String() + " to " + last.String() + "."
+			if first.Less(site.Addr()) {
+				first = site.Addr()
+			}
+			if lastAddress(site).Less(last) {
+				last = lastAddress(site)
+			}
+		}
+		hold(first, last, object, "", "", why, nil)
 	}
-	ips, err := list(ctx, r, "ipam/ip-addresses/", url.Values{"parent": {scope.Prefix}, "vrf_id": {table}}, func(v netboxIP) int64 { return v.ID })
+	ips, err := list(ctx, r, "ipam/ip-addresses/", url.Values{"parent": {scope.Prefix}, "vrf_id": {table}, "fields": {netboxIPFields}}, func(v netboxIP) int64 { return v.ID })
 	if err != nil {
 		return out, err
 	}
@@ -343,6 +410,9 @@ func (n NetBox) read(ctx context.Context, scope ddi.Scope, delegated ddi.Range) 
 	}
 	machines, err := r.interfaces(ctx, "virtualization/interfaces/", ips, "virtualization.vminterface")
 	if err != nil {
+		return out, err
+	}
+	if err := r.unchanged(ctx); err != nil {
 		return out, err
 	}
 	// An address, name or device listed twice cannot be one device's intent.
@@ -459,6 +529,9 @@ func (n NetBox) assignment(scope ddi.Scope, site netip.Prefix, v netboxIP, devic
 		}
 		if mac, err := ddi.MAC(raw); err == nil {
 			row.Device = mac
+		}
+		if len(port.MACs) > 1 {
+			row.Unmapped = append(row.Unmapped, "other MAC addresses of its interface")
 		}
 	}
 	if row.Device == "" {

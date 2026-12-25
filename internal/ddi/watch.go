@@ -34,11 +34,14 @@ const maxProblems = 200
 // that this check could judge. Without an answer from every source, nothing is
 // known about devices. The snapshot may hold lookups for a part of the plan
 // only, so answers are not compared here.
+//
+// judged holds kinds, or the IDs of single alerts.
 func (s Snapshot) Problems(plan []Assignment, changes []Managed, now time.Time) (out []SiteAlert, judged []string) {
+	sources := []string{"source"}
 	defer func() {
 		// Sources come first. If the list was cut off, a missing device proves nothing.
 		if len(out) >= maxProblems {
-			judged = []string{"source"}
+			judged = sources
 		}
 	}()
 	add := func(a SiteAlert) {
@@ -62,9 +65,16 @@ func (s Snapshot) Problems(plan []Assignment, changes []Managed, now time.Time) 
 		if p := s.ReplicaProblem(now); p != "" {
 			source("secondary", "Secondary name server", p+".")
 		}
+	} else {
+		// A pair cannot be compared while one side is silent, so nothing is known
+		// about it, and an open alert about the pair stays open.
+		sources = nil
+		for _, id := range ids {
+			sources = append(sources, "source/"+id)
+		}
 	}
 	complete := s.Complete(now)
-	judged = []string{"source", "due"}
+	judged = append(slices.Clone(sources), "due")
 	for _, c := range changes {
 		a, id := c.Plan.Claim, c.Plan.ID
 		if next, ok := c.Plan.Next(c.State, now); ok && c.State == "verified" {
@@ -92,7 +102,7 @@ func (s Snapshot) Problems(plan []Assignment, changes []Managed, now time.Time) 
 	full.Plan, full.Replication, full.Peer, full.Network.HA = plan, nil, nil, nil
 	seen := map[string]bool{}
 	repairs := full.Repairs(now)
-	if len(repairs) < maxRepairs {
+	if len(repairs) < maxRepairs && len(plan) > 0 {
 		judged = append(judged, "plan")
 	}
 	for _, r := range repairs {
@@ -150,7 +160,7 @@ func SiteAlertChanges(stored, found []SiteAlert, judged []string) []SiteAlert {
 	}
 	for _, id := range slices.Sorted(maps.Keys(open)) {
 		a := open[id]
-		if !slices.Contains(judged, a.Kind) {
+		if !slices.Contains(judged, a.Kind) && !slices.Contains(judged, id) {
 			continue
 		}
 		a.State, a.Fixed = "fixed", nil

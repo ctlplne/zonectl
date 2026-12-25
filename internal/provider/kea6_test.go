@@ -44,7 +44,7 @@ func TestDHCPv6Subnet(t *testing.T) {
 	if !slices.Equal(got, want) || len(n.ReservationDigests) != len(n.Reservations) {
 		t.Fatal(got)
 	}
-	if n.Lifetime != 60 || n.Options["dns-servers"] != "2001:db8:7::10" || n.Options["domain-search"] != "lab.test" || !slices.Equal(n.Pools, []string{"2001:db8:7::100/120", "2001:db8:7:0:8000::/80"}) {
+	if n.Lifetime != 60 || n.Options["dns-servers"] != "2001:db8:7::10" || n.Options["domain-search"] != "lab.test" || !slices.Equal(n.Pools, []string{"2001:db8:7::100/120", "2001:db8:7:0:8000::/80"}) || !slices.Equal(n.Delegated, []string{"2001:db8:7:0:8000::/80"}) {
 		t.Fatalf("%+v", n)
 	}
 	// An entry with several addresses is never mistaken for one of ours.

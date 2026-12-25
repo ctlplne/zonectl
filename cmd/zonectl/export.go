@@ -107,6 +107,9 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if snap.Network.Shared != "" {
 			bundle.Exceptions = append(bundle.Exceptions, "This subnet belongs to the shared network "+snap.Network.Shared+". The network and its other subnets are not reconstructed.")
 		}
+		for _, x := range snap.Network.Unread {
+			bundle.Exceptions = append(bundle.Exceptions, snap.DHCPSource()+" has a setting whose value is not exported: "+x)
+		}
 		if len(snap.Network.Relays) > 0 || len(snap.Network.Classes) > 0 {
 			bundle.Exceptions = append(bundle.Exceptions, "Relays and client classes require manual migration. Class tests, relay process configuration and option inheritance are not reconstructed.")
 		}

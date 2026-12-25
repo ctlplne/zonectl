@@ -32,6 +32,8 @@ IPAddress.objects.create(address='192.0.2.50/24', tenant=owner, dns_name='camera
 IPAddress.objects.create(address='192.0.2.51/24', tenant=owner, dns_name='spare.lab.test', status='reserved')
 IPRange.objects.create(start_address=IPNetwork('192.0.2.52/24'), end_address=IPNetwork('192.0.2.53/24'), status='reserved')
 IPRange.objects.create(start_address=IPNetwork('192.0.2.100/24'), end_address=IPNetwork('192.0.2.149/24'), status='active')
+# NetBox does not list this one below the prefix, because it begins outside.
+IPRange.objects.create(start_address=IPNetwork('192.0.1.250/16'), end_address=IPNetwork('192.0.2.5/16'), status='active')
 # The same addresses in another VRF are a different network.
 IPAddress.objects.create(address='192.0.2.54/24', vrf=other, dns_name='printer-07.lab.test', status='active')
 # Enough records for a second result page.

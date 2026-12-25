@@ -4,6 +4,7 @@ package ddi
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 )
@@ -58,7 +59,37 @@ func TestProblemsAreCut(t *testing.T) {
 		changes = append(changes, Managed{State: "verified", Plan: Plan{ID: "x", RetireOn: "2001-01-01"}})
 	}
 	found, judged := Snapshot{}.Problems(nil, changes, now)
-	if len(found) != maxProblems || len(judged) != 1 {
+	if len(found) != maxProblems || slices.Contains(judged, "due") || slices.Contains(judged, "device") {
 		t.Fatal(len(found), judged)
+	}
+}
+
+// While a server is silent, nobody knows whether its pair agrees again.
+func TestAnOutageRepairsNothing(t *testing.T) {
+	now := time.Now()
+	s := Snapshot{Scope: scope, Network: DHCP{Prefix: scope.Prefix, Leases: []Lease{}}}
+	for _, src := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
+		s.Sources = append(s.Sources, Source{src, "lab/internal", now, now.Add(time.Minute), ""})
+	}
+	open := []SiteAlert{{ID: "source/dhcp-peer", Kind: "source", Level: "urgent", State: "open"}, {ID: "source/forward-zone", Kind: "source", Level: "urgent", State: "open"}, {ID: "plan/x", Kind: "plan", Level: "notice", State: "open"}}
+	fixed := func(s Snapshot, plan []Assignment) (out []string) {
+		found, judged := s.Problems(plan, nil, now)
+		for _, a := range SiteAlertChanges(open, found, judged) {
+			if a.State == "fixed" {
+				out = append(out, a.ID)
+			}
+		}
+		return
+	}
+	plan := []Assignment{{Address: "192.0.2.45", Name: "plotter.lab.test.", Device: "02:00:00:00:00:45"}}
+	if got := fixed(s, plan); !slices.Equal(got, []string{"plan/x", "source/dhcp-peer", "source/forward-zone"}) && !slices.Equal(got, []string{"source/dhcp-peer", "source/forward-zone"}) {
+		t.Fatal(got)
+	}
+	if got := fixed(s, nil); slices.Contains(got, "plan/x") {
+		t.Fatal("judged without a saved plan", got)
+	}
+	s.Sources[2].Problem = "HTTP 500"
+	if got := fixed(s, plan); !slices.Equal(got, []string{"source/forward-zone"}) {
+		t.Fatal("an outage of another server closed the alert about the pair", got)
 	}
 }
