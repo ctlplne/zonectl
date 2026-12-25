@@ -194,8 +194,10 @@ secret(){ # NAME
 }
 values(){ printf 'image: {repository: docker.io/library/zonectl, digest: "%s"}\nsiteSecret: %s\npostgresInstance: bench-db\nfiles: [login-ca.crt, login-secret]\ndestinations: [{cidr: %s/32, port: 8443}]\nhosts: [{name: id.example.test, address: %s}]\n' "$1" "$2" "$address" "$address" >"$work/values.yaml"; }
 labels=app.kubernetes.io/name=zonectl,app.kubernetes.io/instance=bench
-pod(){ k get pods -l "$labels" --field-selector=status.phase=Running -o name | head -1; }
-where(){ k get pods -l "$labels" --field-selector=status.phase=Running -o jsonpath='{.items[0].spec.nodeName}'; }
+# A pod on a lost node stays in the list as running, but it is marked for removal.
+living(){ k get pods -l "$labels" --field-selector=status.phase=Running -o go-template="{{range .items}}{{if not .metadata.deletionTimestamp}}$1{{\"\\n\"}}{{end}}{{end}}" | head -1; }
+pod(){ living 'pod/{{.metadata.name}}'; }
+where(){ living '{{.spec.nodeName}}'; }
 running(){ k get pods -l "$labels" -o jsonpath='{.items[*].spec.containers[0].image}'; }
 # z PERSON [< FILE] COMMAND... runs one command in the management pod.
 z(){ who=$1; shift; in=/dev/null; if [ "$1" = "<" ]; then in=$2; shift 2; fi; cat "$work/$who" "$in" | k exec -i "$(pod)" -- /usr/bin/zonectl --token-stdin "$@"; }
@@ -311,13 +313,35 @@ helm install bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 5
 await
 same $kept
 z netops device printer-08-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
+
+# The node under management fails without a warning. The database is on another.
+if [ "$(where)" = "$data" ]; then
+ kubectl cordon "$data" >/dev/null
+ k delete "$(pod)" --wait=true >/dev/null
+ k rollout status deployment/bench-zonectl --timeout=300s >/dev/null
+ kubectl uncordon "$data" >/dev/null
+fi
+test "$(where)" = "$other"
+await
+kept=$(history)
+begin=$(date +%s)
+docker kill "$other" >/dev/null
+for i in $(seq 1 600); do if [ "$(where)" = "$data" ] && z netops ready 2>/dev/null | grep -qx '"ready"'; then break; fi; sleep 1; done
+test "$(where)" = "$data"
+took=$(( $(date +%s)-begin ))
+await
+same $kept
+z netops device printer-08-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
+test "$took" -le 240 || { echo "management was away for $took s, more than 240"; exit 1; }
+echo "PASS the node under management was switched off. Management worked on another node after $took s with the same history"
+
 docker exec "$device" touch /run/watch-stop
 sleep 3
 now=$(renewals)
 docker exec "$device" sh -ec 'n=$(grep -c ^ok /run/watch); if grep ^bad /run/watch; then exit 1; fi; test "$n" -gt 200; test "$(cat /proc/$(cat /run/client.pid)/comm)" = dhclient; echo "$n" >/run/watched'
 test "$((now-since))" -ge 8
 if docker exec "$device" grep -q '^BOUND' /run/observations && [ "$(docker exec "$device" grep -c '^BOUND' /run/observations)" != 1 ]; then echo 'the client lost its lease'; exit 1; fi
-echo "PASS management was removed for longer than a lease and installed again with its history. Through all of this, $(docker exec "$device" cat /run/watched) lookups had no failure and the client renewed $((now-since)) times without losing its lease"
+echo "PASS management was removed for longer than a lease and installed again with its history. Through all of this and the loss of a node, $(docker exec "$device" cat /run/watched) lookups had no failure and the client renewed $((now-since)) times without losing its lease"
 docker exec "$branch" sh -c 'kill "$(cat /run/worker.pid)"'
 docker network disconnect "$ddi" "$data"
 : >"$work/passed"

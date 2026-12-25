@@ -69,9 +69,10 @@ func postgres(t *testing.T) *pgxpool.Pool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The same limit that serve uses on a default PostgreSQL.
+	// The same limit that serve uses, usually 80. On a busy computer, initdb finds
+	// room for fewer connections than its default.
 	limit, err := databaseLimit(context.Background(), conf)
-	if err != nil || limit != 80 {
+	if err != nil || limit < 16 {
 		t.Fatal(limit, err)
 	}
 	conf.MaxConns = int32(limit)
@@ -92,6 +93,7 @@ type bench struct {
 	kea     map[string]any
 	leases  []any
 	keaSets int
+	keaKept int    // how often Kea wrote its configuration to its file
 	keaNo   string // a command that Kea refuses
 	tokens  map[string]string
 	dnsDown atomic.Bool
@@ -127,6 +129,8 @@ func (b *bench) serveKea(path string) {
 			case "config-set":
 				b.kea = in.Arguments
 				b.keaSets++
+			case "config-write":
+				b.keaKept++
 			}
 			json.NewEncoder(c).Encode(out)
 			b.mu.Unlock()

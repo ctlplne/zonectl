@@ -146,23 +146,26 @@
 <p>Copying never changes a record that already exists at the new provider. Clients keep using the current provider until you change the delegation or forwarding.</p>
 </section>
 <section id="explain" aria-labelledby="explain-title">
-<h2 id="explain-title">Explain a name</h2>
-<p>What a client of this site gets for a name now, and which part decides: access, policy, zone, forwarding, signatures or a cache.</p>
+<h2 id="explain-title">Explain a name or a device</h2>
+<p>What a client of this site gets for a name now, and which part decides: access, policy, zone, forwarding, signatures or a cache. Or which address and options a device gets from DHCP, and why.</p>
 <form id="explain-form">
-<label>Name to explain <input name="name" required maxlength="253" autocomplete="off" placeholder="www.example.com, or an address"></label>
-<label>Record type to explain <select name="type"><option>A<option>AAAA<option>CNAME<option>MX<option>TXT<option>SRV<option>PTR<option>NS<option>CAA</select></label>
+<label>Name to explain <input name="name" required maxlength="253" autocomplete="off" placeholder="www.example.com, an address, or 02:00:00:00:00:07"></label>
+<label>Record type to explain <select name="type"><option>A<option>AAAA<option>CNAME<option>MX<option>TXT<option>SRV<option>PTR<option>NS<option>CAA<option value="DHCP">DHCP, for a device</select></label>
 <label>Client address, if you know it <input name="from" autocomplete="off" placeholder="192.0.2.46"></label>
 <button>Explain this name</button></form>
 <p id="explain-result" role="status"></p>
 <div id="explain-steps"></div>
+<div id="explain-forget" class="action"></div>
 </section>
 <section id="records" aria-labelledby="records-title">
 <h2 id="records-title">DNS records</h2>
-<p>Aliases, mail, services, text and other records of this site's zones. Names of devices belong to the device changes below.</p>
+<p>Aliases, mail, services, text and other records of this site's zones, and a few settings of its servers. Names of devices belong to the device changes below.</p>
 <p id="records-next" role="status"></p>
 <div id="records-requests"></div>
 <form id="records-find"><label for="records-term">Find records</label>
-<input type="search" id="records-term" maxlength="256" autocomplete="off" placeholder="Name, type or value. Empty for all"><button>Read the zones</button></form>
+<input type="search" id="records-term" maxlength="256" autocomplete="off" placeholder="Name, type or value. Empty for all"><button>Read the zones</button>
+<button type="button" id="find-dhcp" hidden>Show DHCP settings</button>
+<button type="button" id="find-forward" hidden>Show forwarding</button></form>
 <p id="records-status" role="status"></p>
 <div id="records-list"></div>
 <details id="records-panel" hidden><summary>Ask for a record change</summary>

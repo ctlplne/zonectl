@@ -230,7 +230,8 @@ func TestExplainName(t *testing.T) {
 	none := Reply{Status: "NXDOMAIN", TTL: 30, Values: []string{}}
 	base := func() Look {
 		r := policyRules()
-		return Look{Scope: r.Scope, Rules: r, Access: true, Forwards: map[string][]string{"lab.test.": {"192.0.2.10:5300"}, "2.0.192.in-addr.arpa.": {"192.0.2.10:5300"}},
+		r.Records = append(r.Records, setting(ForwardType, "lab.test.", "authority 192.0.2.10:5300"), setting(ForwardType, "2.0.192.in-addr.arpa.", "authority 192.0.2.10:5300"))
+		return Look{Scope: r.Scope, Rules: r, Access: true,
 			Changes: []RecordChange{{ID: "rec-0001", State: "verified", Requester: "anna", Approver: "ben", Reason: "Phishing", Until: &until, Sets: []SetChange{{Name: "*.ads.example." + policyZone, Type: PolicyType, After: &SetState{60, []string{"block"}}}}}}}
 	}
 	for name, tc := range map[string]struct {
@@ -258,7 +259,20 @@ func TestExplainName(t *testing.T) {
 		"positive cache":       {"absent.lab.test.", "A", "", func(l *Look) { l.Resolver, l.Authority = good("192.0.2.80"), none }, "get: 192.0.2.80. The authoritative server already says no such name.", []string{"lab.test. has no record for it."}},
 		"delegated":            {"www.child.lab.test.", "A", "", func(l *Look) { l.Resolver, l.Authority = good("192.0.2.77"), Reply{Status: "NOERROR"} }, "get: 192.0.2.77", []string{"child.lab.test. is delegated from lab.test. to ns.child.lab.test."}},
 		"alias":                {"www.lab.test.", "A", "", func(l *Look) { l.Resolver, l.Authority = good("192.0.2.80"), good("192.0.2.80") }, "get: 192.0.2.80", []string{"it is an alias of web.lab.test."}},
-		"forwarded by default": {"www.example.", "A", "", func(l *Look) { l.Forwards["."] = []string{"192.0.2.53:53"}; l.Resolver = good("198.51.100.7") }, "get: 198.51.100.7", []string{"The resolver asks 192.0.2.53:53 for this name, as for every name without another rule."}},
+		"forwarded by default": {"www.example.", "A", "", func(l *Look) {
+			l.Rules.Records = append(l.Rules.Records, setting(ForwardType, ".", "resolver 192.0.2.53:53"))
+			l.Resolver = good("198.51.100.7")
+		}, "get: 198.51.100.7", []string{"The resolver asks 192.0.2.53:53 for this name, as for every name without another rule."}},
+		"forwarded by a change": {"x.corp.example.", "A", "", func(l *Look) {
+			l.Rules.Records = append(l.Rules.Records, setting(ForwardType, "corp.example.", "authority 198.51.100.53:53"))
+			l.Rules.Own = map[string]bool{"corp.example.": true}
+			l.Changes = append(l.Changes, RecordChange{ID: "rec-0002", State: "verified", Requester: "carl", Approver: "ben", Reason: "Merger", Sets: []SetChange{{Name: "corp.example.", Type: ForwardType, After: &SetState{Values: []string{"authority 198.51.100.53:53"}}}}})
+			l.Resolver = good("198.51.100.9")
+		}, "get: 198.51.100.9", []string{"For names below corp.example. the resolver asks 198.51.100.53:53. carl asked for it and ben approved it: Merger."}},
+		"silent interface": {"web.lab.test.", "A", "192.0.2.46", func(l *Look) {
+			l.Rules.Unread = map[string]string{AccessType: "PowerDNS Recursor unavailable", ForwardType: "PowerDNS Recursor unavailable"}
+			l.Resolver, l.Authority = good("192.0.2.80"), good("192.0.2.80")
+		}, "The client 192.0.2.46 gets: 192.0.2.80.", []string{"The resolver does not tell who may ask it. PowerDNS Recursor unavailable.", "does not tell which servers it asks"}},
 		"other type": {"web.lab.test.", "MX", "", func(l *Look) {
 			l.Resolver, l.Authority = Reply{Status: "NOERROR", TTL: 9}, Reply{Status: "NOERROR", TTL: 9}
 		}, "get: no record of this type.", []string{"has this name, but no MX record"}},

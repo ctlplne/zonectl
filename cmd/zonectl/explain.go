@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -16,13 +17,13 @@ import (
 	"zonectl/internal/store"
 )
 
-// explained are the types that people ask about.
-var explained = []string{"A", "AAAA", "CNAME", "MX", "TXT", "SRV", "PTR", "NS", "CAA"}
+// explained are the types that people ask about. DHCP asks about a device.
+var explained = []string{"A", "AAAA", "CNAME", "MX", "TXT", "SRV", "PTR", "NS", "CAA", ddi.DHCPType}
 
-// explain tells what a client of this site gets for a name, and why. It only
-// reads.
+// explain tells what a client of this site gets for a name, and why, or which
+// address and options a device gets. It only reads.
 func (s *Server) explain(ctx context.Context, w http.ResponseWriter, r *http.Request) {
-	const usage = "Supply a name, and if you like a record type (A, AAAA, CNAME, MX, TXT, SRV, PTR, NS or CAA) and the address of a client."
+	const usage = "Supply a name, and if you like a record type (A, AAAA, CNAME, MX, TXT, SRV, PTR, NS or CAA) and the address of a client. For a device, supply its identifier, or its address or name with the type DHCP."
 	values, err := url.ParseQuery(r.URL.RawQuery)
 	one := func(key string) string {
 		if len(values[key]) == 1 {
@@ -36,6 +37,11 @@ func (s *Server) explain(ctx context.Context, w http.ResponseWriter, r *http.Req
 			err = url.InvalidHostError(key)
 		}
 	}
+	_, noDevice := s.Provider.Scope.Identifier(name)
+	if err == nil && name != "" && from == "" && (typ == ddi.DHCPType || typ == "" && noDevice == nil && strings.Contains(name, ":")) {
+		s.explainDevice(ctx, w, name)
+		return
+	}
 	if ip, e := netip.ParseAddr(name); e == nil {
 		name, typ = reverseName(ip.String()), "PTR"
 	}
@@ -48,7 +54,7 @@ func (s *Server) explain(ctx context.Context, w http.ResponseWriter, r *http.Req
 			err = e
 		}
 	}
-	if err != nil || nameErr != nil || !slices.Contains(explained, typ) {
+	if err != nil || nameErr != nil || !slices.Contains(explained, typ) || typ == ddi.DHCPType {
 		send(w, 400, usage)
 		return
 	}
@@ -65,12 +71,93 @@ func (s *Server) explain(ctx context.Context, w http.ResponseWriter, r *http.Req
 	if s.ownName(full) {
 		wait.Go(func() { l.Authority = s.Provider.Reply(ctx, s.Provider.Authority, full, typ) })
 	}
-	if s.Provider.Access != nil {
-		wait.Go(func() { l.Forwards, _ = s.Provider.Access.Forwards(ctx) })
-	}
 	wait.Wait()
 	l.Views = s.otherViews(ctx, map[string]bool{full: true})
 	send(w, 200, l.Explain(full, typ, from, time.Now()))
+}
+
+// explainDevice tells which address, times and options a device gets, and why.
+func (s *Server) explainDevice(ctx context.Context, w http.ResponseWriter, asked string) {
+	l := ddi.DeviceLook{Scope: s.Provider.Scope}
+	var wait sync.WaitGroup
+	var given, zones error
+	wait.Go(func() { l.Given, given = s.Provider.Given(ctx) })
+	wait.Go(func() { l.Records, zones = s.Provider.RecordZones(ctx) })
+	wait.Wait()
+	if given != nil {
+		send(w, 503, "The DHCP server cannot be read. "+sentence(given.Error()))
+		return
+	}
+	if zones != nil {
+		l.Unread = sentence(zones.Error())
+	}
+	device, _, err := l.Find(asked)
+	if err != nil {
+		send(w, 404, sentence(err.Error()))
+		return
+	}
+	err = s.DB.Do(ctx, false, func(t *store.Tx) error {
+		work, e := s.work(t)
+		if e != nil {
+			return e
+		}
+		for _, j := range work.jobs {
+			if device != "" && j.Plan.Claim.Device == device && (ddi.Managed{Plan: j.Plan, State: j.State}).Open() {
+				full, e := t.Work(j.Plan.ID)
+				if e != nil {
+					return e
+				}
+				l.Job = &full.Plan
+			}
+		}
+		l.Changes, e = t.RecordChanges()
+		return e
+	})
+	if err != nil {
+		send(w, 503, "The history cannot be read. Check the database.")
+		return
+	}
+	out, err := l.Explain(asked, time.Now())
+	if err != nil {
+		send(w, 404, sentence(err.Error()))
+		return
+	}
+	send(w, 200, out)
+}
+
+// forget takes a name and everything below it out of the cache of the resolver,
+// so that clients get the present answer at once. No record changes.
+func (s *Server) forget(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
+	var name string
+	if u.Role != "operator" {
+		send(w, 403, "Only an operator can clear a name from the cache.")
+		return
+	}
+	if !readInput(r.Body, fields{"Name": &name}) {
+		send(w, 400, "Supply only a Name.")
+		return
+	}
+	full, err := s.fullName(name)
+	if err != nil {
+		send(w, 400, sentence(err.Error()))
+		return
+	}
+	if _, err = s.Provider.Writer(s.Execution); err != nil || s.Provider.Access == nil {
+		send(w, 409, "zonectl may not use the interface of this site's resolver. Clear the name there.")
+		return
+	}
+	n, err := s.Provider.Access.Forget(ctx, full)
+	if err != nil {
+		send(w, 503, "The resolver did not clear the name. "+sentence(err.Error()))
+		return
+	}
+	if s.DB.Do(ctx, true, func(t *store.Tx) error {
+		return t.Append(u.ID, "cache-cleared", rand.Text(), map[string]any{"Name": full, "Entries": n})
+	}) != nil {
+		send(w, 503, "The resolver cleared the name, but that could not be stored in the history.")
+		return
+	}
+	send(w, 200, map[string]any{"Name": full, "Entries": n, "Next": "The resolver forgot this name and everything below it. Devices can still keep an older answer until its lifetime ends."})
 }
 
 func (s *Server) ownName(name string) bool {

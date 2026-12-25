@@ -92,7 +92,9 @@ at_office <<'INNER'
 begin=$(date +%s)
 for i in $(seq 1 60); do if zonectl apply /run/approve >/run/x 2>&1; then break; fi; sleep 1; done
 jq -e '.State=="awaiting-observation"' /run/x >/dev/null
-echo "The replacement worker finished the change $(( $(date +%s)-begin )) seconds later"
+took=$(( $(date +%s)-begin ))
+test "$took" -le 60 || { echo "the replacement worker needed $took s, more than 60"; exit 1; }
+echo "PASS the replacement worker finished the change $took s after its start"
 INNER
 test "$(docker exec "$branch" grep -cx 'accepted A' /run/read-trace)" = 1
 test "$(docker exec "$branch" grep -cx 'accepted PTR' /run/read-trace)" = 1
@@ -113,8 +115,12 @@ INNER
 echo 'PASS with the line cut, a client got and renewed its lease and resolved names. The office still read its history and refused live work'
 docker network connect --ip 198.51.100.20 "$net" "$office"
 at_office <<'INNER'
+begin=$(date +%s)
 for i in $(seq 1 60); do if zonectl overview | jq -e '.[0].Worker=="connected"' >/dev/null; then break; fi; sleep 1; done
 zonectl device printer-07-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
+took=$(( $(date +%s)-begin ))
+test "$took" -le 60 || { echo "the worker was back only after $took s, more than 60"; exit 1; }
+echo "PASS the worker worked again $took s after the line was back"
 INNER
 sleep 9 # at least one more renewal
 docker exec "$device" sh -ec '

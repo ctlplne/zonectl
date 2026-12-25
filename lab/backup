@@ -21,12 +21,16 @@ pid=$(cat /run/api.pid)
 for child in $(cat "/proc/$pid/task/$pid/children"); do test "$(cat /proc/$child/comm)" = zonectl; kill "$child"; done
 sleep 1
 cd /tmp
+begin=$(date +%s)
 runuser -u postgres -- dropdb zonectl
 runuser -u postgres -- createdb zonectl
 runuser -u postgres -- pg_restore --exit-on-error -d zonectl </run/old.dump
 sh /lab/api
 for i in $(seq 1 10); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
 zonectl changes | jq -e 'length==1 and .[0].State=="verified"' >/dev/null
+took=$(( $(date +%s)-begin ))
+test "$took" -le 60 || { echo "the restored database was usable only after $took s, more than 60"; exit 1; }
+echo "PASS the database was removed, restored from the backup and in use again after $took s"
 wrote=$(wc -l </run/read-trace)
 serial=$(sha256sum /run/kea/kea.conf)
 # Work goes on for a while before anyone notices.

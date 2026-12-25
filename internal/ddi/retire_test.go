@@ -136,8 +136,10 @@ func TestOthersBesideARetiredDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := Plan{ID: "printer-1", Scope: scope, Claim: a, Retirement: &Retirement{HoldSeconds: 5, ReservationDigest: "ours", Forward: f, Reverse: r}}
-	s := Snapshot{Scope: scope, Network: DHCP{Prefix: scope.Prefix, Leases: []Lease{}, Reservations: []Assignment{a}, ReservationDigests: []string{"ours"}},
+	p := Plan{ID: "printer-1", Scope: scope, Claim: a, Retirement: &Retirement{HoldSeconds: 5, ReservationDigest: "ours", SettingsDigest: "as approved", Forward: f, Reverse: r}}
+	// Somebody gave the subnet another option since the approval. That must not
+	// keep the address on hold for ever.
+	s := Snapshot{Scope: scope, Network: DHCP{Prefix: scope.Prefix, SettingsDigest: "another option", Leases: []Lease{}, Reservations: []Assignment{a}, ReservationDigests: []string{"ours"}},
 		Sources: []Source{src("PowerDNS " + scope.Zone), src("PowerDNS " + scope.Reverse), src("Kea subnet"), src("Kea leases")}, Records: []Record{back, forward}}
 	is := func(want int) {
 		t.Helper()

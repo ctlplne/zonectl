@@ -1,0 +1,204 @@
+#!/bin/sh
+# SPDX-License-Identifier: BUSL-1.1
+# The DNS and DHCP server of one site, as `zonectl stack` described it.
+#
+#   ./server setup                  set up this new Debian 12 server
+#   zonectl-server backup FILE      save names, signing keys, leases, settings and
+#                                   the history of zonectl in one private file
+#   ./server restore FILE           set up this new server from such a file
+#
+# setup and restore first check everything and change nothing if a check fails.
+# They never touch a server on which one of these services already has data.
+set -eu
+umask 077
+export LC_ALL=C
+zones=/var/lib/powerdns/zonectl.sqlite3
+resolver=/etc/powerdns/recursor.d
+stop(){ echo "$*" >&2; echo "${changed:-Nothing was changed.}" >&2; exit 1; }
+as(){ user=$1; shift; runuser -u "$user" -- "$@"; }
+services(){ echo pdns pdns-recursor kea-dhcp4-server; if [ -n "$ADDRESS6" ]; then echo kea-dhcp6-server; fi; }
+
+# new makes sure that this server is empty and has what it needs.
+new(){
+ [ "$(id -u)" = 0 ] || stop 'Run this script as root.'
+ packages='pdns-server pdns-backend-sqlite3 pdns-recursor kea-dhcp4-server sqlite3 zonectl'
+ if [ -n "$ADDRESS6" ]; then packages="$packages kea-dhcp6-server"; fi
+ missing=
+ for p in $packages; do if [ "$(dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null)" != installed ]; then missing="$missing $p"; fi; done
+ [ -z "$missing" ] || stop "Install these packages first:$missing"
+ for a in $ADDRESS $ADDRESS6; do
+  ip -o address show dev "$INTERFACE" 2>/dev/null | grep -qF " $a/" || stop "The network card $INTERFACE does not have the address $a. Give this server its fixed address first."
+ done
+ hooks=$(find /usr/lib -name libdhcp_lease_cmds.so 2>/dev/null | head -1)
+ [ -n "$hooks" ] || stop 'The hook library libdhcp_lease_cmds.so of Kea is missing.'
+ hooks=${hooks%/*}
+ for path in "$zones" "/etc/zonectl/sites/$SITE.json" /etc/zonectl/server; do
+  [ ! -e "$path" ] || stop "$path exists already. This script is only for a new server."
+ done
+ # Debian starts Kea right after its installation, so the first line is there.
+ for path in /var/lib/kea/kea-leases4.csv /var/lib/kea/kea-leases6.csv; do
+  if [ -f "$path" ] && [ "$(wc -l <"$path")" -gt 1 ]; then stop "Kea has given out addresses already, as $path shows. This script is only for a new server."; fi
+ done
+ for f in 4 6; do
+  path=/etc/kea/kea-dhcp$f.conf
+  want=$(dpkg-query -W -f '${Conffiles}\n' "kea-dhcp$f-server" 2>/dev/null | awk -v p="$path" '$1==p{print $2}')
+  if [ -e "$path" ] && [ "$(md5sum <"$path" | cut -d' ' -f1)" != "$want" ]; then stop "Someone has changed $path. This script is only for a new server."; fi
+ done
+ other=$(ss -Hlunp 'sport = :53' 2>/dev/null | grep -v 'pdns_recursor\|pdns_server' | grep -F -e "$ADDRESS:53" -e '0.0.0.0:53' -e '*:53' || true)
+ [ -z "$other" ] || stop "Another program answers DNS queries at this address: $other"
+ [ -z "$(cd / && as postgres psql -XqtAc "SELECT 1 FROM pg_database WHERE datname='zonectl'" 2>/dev/null)" ] || stop 'PostgreSQL has a database named zonectl already.'
+ (cd / && as postgres psql -XqtAc 'SELECT 1' >/dev/null 2>&1) || stop 'PostgreSQL does not answer. Install the package postgresql, or start it.'
+}
+
+# place puts the files below a folder where they belong, as its list says.
+place(){
+ while read -r mode user group path; do
+  install -d -m 0755 "$(dirname "/$path")"
+  install -m "$mode" -o "$user" -g "$group" "$1/$path" "/$path"
+ done <"$2"
+ chown root:zonectl_runtime /etc/zonectl /etc/zonectl/sites; chmod 0750 /etc/zonectl /etc/zonectl/sites
+ # The resolver keeps there what zonectl changes.
+ chown root:pdns "$resolver"; chmod 0775 "$resolver"
+ # Kea saves a new reservation in its own file. Debian does not allow that.
+ for f in 4 6; do
+  profile=/etc/apparmor.d/usr.sbin.kea-dhcp$f
+  if [ -f "$profile" ] && ! grep -q "^  /etc/kea/kea-dhcp$f.conf w,$" "$profile"; then sed -i "\$s|^}|  /etc/kea/kea-dhcp$f.conf w,\n}|" "$profile"; fi
+  if [ -f "$profile" ] && [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = Y ]; then apparmor_parser -r "$profile"; fi
+ done
+}
+
+run(){
+ systemctl daemon-reload
+ for s in $(services); do systemctl enable -q "$s"; systemctl restart "$s" || { journalctl -u "$s" -n 20 --no-pager >&2; stop "$s does not start."; }; done
+ for i in 1 2 3 4 5 6 7 8 9 10; do
+  if runuser -u zonectl_runtime -g zonectl_runtime -G _kea -- zonectl check /etc/zonectl/sites >"$work/check" 2>&1; then break; fi
+  sleep 2
+ done
+ cat "$work/check"
+ grep -q FAILED "$work/check" && stop 'The services run, but the check above failed.'
+ systemctl enable -q zonectl
+ systemctl restart zonectl
+ for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do if zonectl ready >/dev/null 2>&1; then return; fi; sleep 1; done
+ journalctl -u zonectl -n 20 --no-pager >&2
+ stop 'zonectl does not start.'
+}
+
+setup(){
+ cd "$(dirname "$0")"
+ . ./settings
+ new
+ cp -R files files.list "$work/"
+ sed -i "s|@HOOKS@|$hooks|" "$work"/files/etc/kea/*.conf
+ for f in 4 6; do
+  if [ -f "$work/files/etc/kea/kea-dhcp$f.conf" ]; then "kea-dhcp$f" -t "$work/files/etc/kea/kea-dhcp$f.conf" >"$work/log" 2>&1 || { cat "$work/log" >&2; stop 'Kea refuses this configuration.'; }; fi
+ done
+ changed='The setup is not complete. Read the message above.'
+ systemctl stop $(services)
+ place "$work/files" "$work/files.list"
+ install -d -m 0750 /etc/zonectl/server
+ install -m 0640 settings files.list /etc/zonectl/server/
+ install -m 0755 server /usr/local/sbin/zonectl-server
+ cd /
+ schema=$(find /usr/share -name schema.sqlite3.sql -path '*pdns*' | head -1)
+ as pdns sqlite3 "$zones" <"$schema"
+ for zone in "$ZONE" "$REVERSE" $REVERSE6; do
+  as pdns pdnsutil create-zone "$zone" "ns.$ZONE" >/dev/null 2>&1
+  # Other servers notice a change by the number of the zone.
+  as pdns pdnsutil set-meta "$zone" SOA-EDIT-API DEFAULT >/dev/null 2>&1
+ done
+ as pdns pdnsutil replace-rrset "$ZONE" ns A 3600 "$ADDRESS" >/dev/null 2>&1
+ if [ -n "$ADDRESS6" ]; then as pdns pdnsutil replace-rrset "$ZONE" ns AAAA 3600 "$ADDRESS6" >/dev/null 2>&1; fi
+ as postgres createdb zonectl
+ zonectl schema | as postgres env PGOPTIONS='-c client_min_messages=warning' psql -Xq -v ON_ERROR_STOP=1 -d zonectl >/dev/null
+ run
+ echo "This server answers DNS queries at $ADDRESS and gives out addresses. zonectl is ready."
+ echo 'Give each token in the folder tokens to one person, and then delete that folder.'
+}
+
+backup(){
+ [ "$(id -u)" = 0 ] || stop 'Run this script as root.'
+ [ -n "${1:-}" ] || stop 'Name the file for the backup.'
+ [ ! -e "$1" ] || stop "$1 exists already."
+ case "$1" in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
+ . /etc/zonectl/server/settings
+ mkdir -p "$work/state/kea" "$work/state/zonectl"
+ cp /etc/zonectl/server/settings "$work/state/"
+ # The note of the last change goes first and the history last. If a change comes
+ # in between, zonectl knows after a restore that something is missing.
+ cp -p /var/lib/zonectl/. "$work/state/zonectl/" -R
+ sqlite3 "$zones" ".backup '$work/state/zones.sqlite3'"
+ # Kea moves leases from the first of these files to the next, so nothing can slip
+ # through in this order. The last line may be half written.
+ for part in '' .1 .completed .2; do for f in 4 6; do
+  if [ -f "/var/lib/kea/kea-leases$f.csv$part" ]; then
+   cp "/var/lib/kea/kea-leases$f.csv$part" "$work/state/kea/" 2>/dev/null || continue
+   if [ -n "$(tail -c1 "$work/state/kea/kea-leases$f.csv$part")" ]; then sed -i '$d' "$work/state/kea/kea-leases$f.csv$part"; fi
+  fi
+ done; done
+ # IPv6 devices know the server by this number.
+ if [ -f /var/lib/kea/kea-dhcp6-serverid ]; then cp /var/lib/kea/kea-dhcp6-serverid "$work/state/kea/"; fi
+ # The files of this script, and those that the resolver wrote beside them.
+ { awk '{print $4}' /etc/zonectl/server/files.list; for path in "$resolver"/*.conf; do echo "${path#/}"; done; } | sort -u >"$work/names"
+ tar -C / -cf "$work/state/files.tar" -T "$work/names" etc/zonectl
+ (cd / && as postgres pg_dump -Fc zonectl) >"$work/state/zonectl.dump"
+ (cd "$work/state" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + >SHA256SUMS)
+ tar -C "$work" -cf "$work/backup.tar" state
+ mv "$work/backup.tar" "$out"
+ echo "Saved $out. It holds credentials and signing keys, so keep it as safe as the server, and on another computer."
+}
+
+restore(){
+ [ -f "${1:-}" ] || stop 'Name the file with the backup.'
+ tar -C "$work" -xf "$1" state 2>/dev/null || stop "$1 is not a backup of this script."
+ (cd "$work/state" && sha256sum -c --quiet SHA256SUMS) || stop 'The backup is damaged.'
+ . "$work/state/settings"
+ new
+ mkdir "$work/files"
+ tar -C "$work/files" -xpf "$work/state/files.tar"
+ # The processor of this server can be another one.
+ for f in 4 6; do
+  conf=$work/files/etc/kea/kea-dhcp$f.conf
+  if [ -f "$conf" ]; then
+   sed -i "s|\"[^\"]*/libdhcp_lease_cmds.so\"|\"$hooks/libdhcp_lease_cmds.so\"|" "$conf"
+   "kea-dhcp$f" -t "$conf" >"$work/log" 2>&1 || { cat "$work/log" >&2; stop 'Kea refuses the saved configuration.'; }
+  fi
+ done
+ changed='The restore is not complete. Read the message above.'
+ systemctl stop $(services)
+ place "$work/files" "$work/files/etc/zonectl/server/files.list"
+ for path in "$work/files$resolver"/*.conf; do
+  if [ ! -e "$resolver/${path##*/}" ]; then install -m 0644 -o pdns -g pdns "$path" "$resolver/"; fi
+ done
+ (cd "$work/files" && find etc/zonectl -type f) >"$work/names"
+ while read -r path; do install -d -m 0750 -g zonectl_runtime "$(dirname "/$path")"; cp -p "$work/files/$path" "/$path"; done <"$work/names"
+ chgrp -R zonectl_runtime /etc/zonectl; chown root:root /etc/zonectl/database
+ install -m 0755 "$0" /usr/local/sbin/zonectl-server
+ install -m 0600 -o pdns -g pdns "$work/state/zones.sqlite3" "$zones"
+ install -d -m 0750 -o _kea -g _kea /var/lib/kea
+ for path in "$work"/state/kea/*; do if [ -f "$path" ]; then install -m 0640 -o _kea -g _kea "$path" /var/lib/kea/; fi; done
+ install -d -m 0700 -o zonectl_runtime -g zonectl_runtime /var/lib/zonectl
+ cp -R "$work/state/zonectl/." /var/lib/zonectl/; chown -R zonectl_runtime:zonectl_runtime /var/lib/zonectl
+ cd /
+ as postgres createdb zonectl
+ as postgres psql -Xq -v ON_ERROR_STOP=1 -d zonectl >/dev/null <<'SQL'
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='zonectl_runtime') THEN
+  CREATE ROLE zonectl_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT;
+ END IF;
+END $$;
+SQL
+ as postgres pg_restore --exit-on-error -d zonectl <"$work/state/zonectl.dump"
+ run
+ echo "This server answers DNS queries at $ADDRESS and knows the leases of the backup. zonectl is ready."
+ echo 'Leases, names and changes since the backup are missing. Compare them now: sign in and open "Restored database", or use zonectl restore.'
+}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+case "${1:-}" in
+ setup) setup ;;
+ backup) backup "${2:-}" ;;
+ restore) restore "${2:-}" ;;
+ *) sed -n '4,12s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

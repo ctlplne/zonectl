@@ -56,8 +56,7 @@ type Look struct {
 	Changes    []RecordChange
 	Access     bool // the resolver tells who may ask it
 	Resolver   Reply
-	Authority  Reply               // only for names in this site's zones
-	Forwards   map[string][]string // nil if the resolver does not tell
+	Authority  Reply // only for names in this site's zones
 	Views      []string
 }
 
@@ -82,6 +81,20 @@ func allowed(list []string, ip netip.Addr) (rule string, ok bool) {
 
 func (l Look) sets(name string) map[string]*Record { return l.Rules.sets()[name] }
 
+// reason tells who set something and why, if a change here did.
+func (l Look) reason(name, typ string) string {
+	for _, c := range slices.Backward(l.Changes) {
+		if c.Live() && slices.ContainsFunc(c.Sets, func(x SetChange) bool { return x.Name == name && x.Type == typ && x.After != nil }) {
+			by := " " + c.Requester + " asked for it and " + c.Approver + " approved it: " + c.Reason + "."
+			if c.Until != nil {
+				by += " It ends " + c.Until.Format(time.RFC3339) + "."
+			}
+			return by
+		}
+	}
+	return ""
+}
+
 // Explain works through the parts in the order in which they decide.
 func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 	out := Explained{Name: name, Type: typ, From: from, Checked: now.UTC(), Steps: []ExplainStep{}}
@@ -104,7 +117,9 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 	if l.RulesError != "" {
 		step("Zone", "The zones could not be read. %s", l.RulesError)
 	}
-	if l.Access && l.RulesError == "" {
+	if why := l.Rules.Unread[AccessType]; why != "" {
+		step("Access", "The resolver does not tell who may ask it. %s", Sentence(why))
+	} else if l.Access && l.RulesError == "" {
 		var list []string
 		for _, r := range l.Rules.Records {
 			if r.Type == AccessType {
@@ -136,16 +151,7 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 		}
 		if ok {
 			trigger := Readable(strings.TrimSuffix(Trigger(l.Rules.Policy, rule.Name), "."))
-			by := ""
-			for _, c := range slices.Backward(l.Changes) {
-				if c.Live() && slices.ContainsFunc(c.Sets, func(x SetChange) bool { return x.Name == rule.Name && x.Type == PolicyType && x.After != nil }) {
-					by = " " + c.Requester + " asked for it and " + c.Approver + " approved it: " + c.Reason + "."
-					if c.Until != nil {
-						by += " It ends " + c.Until.Format(time.RFC3339) + "."
-					}
-					break
-				}
-			}
+			by := l.reason(rule.Name, PolicyType)
 			step("Policy", "The rule for %s decides (%s): %s.%s", trigger, strings.Join(rule.Values, ", "), PolicyMeans(rule.Values), by)
 			ruled = !slices.Equal(rule.Values, []string{"allow"})
 			r := l.Resolver
@@ -200,20 +206,27 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 	} else if own == "" {
 		step("Zone", "It is not in a zone of this site.")
 	}
-	if l.Forwards != nil {
-		best := ""
-		for zone := range l.Forwards {
-			if dns.IsSubDomain(zone, name) && len(zone) > len(best) {
-				best = zone
-			}
-		}
-		switch {
-		case best == ".":
-			step("Forwarding", "The resolver asks %s for this name, as for every name without another rule.", strings.Join(l.Forwards[best], ", "))
-		case best != "":
-			step("Forwarding", "For names below %s the resolver asks %s.", best, strings.Join(l.Forwards[best], ", "))
-		default:
+	if why := l.Rules.Unread[ForwardType]; why != "" {
+		step("Forwarding", "The resolver does not tell which servers it asks. %s", Sentence(why))
+	} else if l.Access && l.RulesError == "" {
+		best := z.forwarder(name)
+		if best == "" {
 			step("Forwarding", "The resolver looks for the responsible servers itself.")
+		} else {
+			var servers []string
+			for _, v := range z[best][ForwardType].Values {
+				_, at, _ := strings.Cut(v, " ")
+				servers = append(servers, at)
+			}
+			by := ""
+			if l.Rules.Own[best] {
+				by = l.reason(best, ForwardType)
+			}
+			if best == "." {
+				step("Forwarding", "The resolver asks %s for this name, as for every name without another rule.%s", strings.Join(servers, ", "), by)
+			} else {
+				step("Forwarding", "For names below %s the resolver asks %s.%s", best, strings.Join(servers, ", "), by)
+			}
 		}
 	}
 	r := l.Resolver

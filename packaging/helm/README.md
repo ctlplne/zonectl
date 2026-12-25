@@ -13,6 +13,7 @@ The chart runs zonectl management in your cluster: one Deployment with one pod, 
 
 - PostgreSQL 16 with TLS in the same namespace, sign-in through Keycloak over TLS, and a branch with real PowerDNS, Kea and a real DHCP client. The branch is outside the cluster and has [a worker](../../README.md#manage-remote-sites).
 - Installing an earlier release, publishing a device with three people, upgrading, moving management to another node, rolling back, removing and installing again.
+- Switching off the node under management. Kubernetes starts it on another one after about two minutes, one of which the chart allows for a short disturbance.
 - The client's name and lease are watched the whole time.
 
 `./lab/helm` covers one node, a changed database schema, an upgrade that fails, a database outage, the console through `kubectl port-forward`, and connections that the policy must block.

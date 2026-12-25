@@ -48,7 +48,14 @@ type SetChange struct {
 	After            *SetState `json:",omitempty"`
 }
 
-func (c SetChange) Label() string { return c.Name + " " + c.Type }
+func (c SetChange) Label() string {
+	if c.Type == DHCPType {
+		return "the DHCP setting " + Shown(c.Name, c.Type, "")
+	}
+	return c.key()
+}
+
+func (c SetChange) key() string { return c.Name + " " + c.Type }
 
 // RecordStep is one line of a record sheet.
 type RecordStep struct {
@@ -293,6 +300,8 @@ func (r RecordRules) owner(text, typ string) (zone, name string, err error) {
 			return "", "", errors.New("the name for ACCESS is resolver")
 		}
 		return AccessName, AccessName, nil
+	case ForwardType, DHCPType:
+		return r.settingOwner(text, typ)
 	case PolicyType:
 		if r.Policy == "" {
 			return "", "", errors.New("this site has no response policy zone")
@@ -351,7 +360,7 @@ var signerTypes = []string{"RRSIG", "NSEC", "NSEC3", "NSEC3PARAM", "DNSKEY", "CD
 // recordType refuses types that no person sets here.
 func recordType(typ string) (string, error) {
 	switch {
-	case typ == PolicyType, typ == AccessType:
+	case Setting(typ):
 		return typ, nil
 	case slices.Contains(signerTypes, typ):
 		return "", errors.New(typ + " records come from the service that signs the zone")
@@ -381,6 +390,10 @@ func recordValue(name, typ, value string) (string, error) {
 		return policyValue(value)
 	case AccessType:
 		return accessValue(value)
+	case ForwardType:
+		return forwardValue(value)
+	case DHCPType:
+		return dhcpValue(name, value)
 	case "A", "AAAA":
 		ip, err := netip.ParseAddr(value)
 		if err != nil || ip.Zone() != "" || ip.Is4In6() || ip.Is4() != (typ == "A") || ip.IsUnspecified() || ip.IsMulticast() {
@@ -498,6 +511,26 @@ type RecordRules struct {
 	Public  bool   // the zone is visible on the internet
 	Policy  string // the response policy zone of the site's resolver, if it has one
 	Plain   bool   // the DNS provider takes no spaces or other special characters in names
+	// Resolver is the address and port that the devices of this site ask. Servers
+	// are the addresses of all DNS servers of the site.
+	Resolver string
+	Servers  []string
+	// Own lists the forwarded zones that a change here has set.
+	Own  map[string]bool
+	DHCP DHCPServer
+	// Unread says for a type why its present state is unknown. Nothing of this type
+	// can change then.
+	Unread map[string]string
+}
+
+// Known fails if a change needs a state that could not be read.
+func (r RecordRules) Known(changes []SetChange) error {
+	for _, c := range changes {
+		if why := r.Unread[c.Type]; why != "" {
+			return errors.New("the present settings of type " + c.Type + " are unknown: " + why)
+		}
+	}
+	return nil
 }
 
 type zoneSets map[string]map[string]*Record
@@ -557,7 +590,17 @@ func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) 
 			return nil, nil, fail(err)
 		}
 		if !r.Writes(s.Type) {
-			return nil, nil, fail(errors.New("zonectl cannot write " + s.Type + " records at this DNS provider"))
+			why := "zonectl cannot write " + s.Type + " records at this DNS provider"
+			switch s.Type {
+			case ForwardType:
+				why = "zonectl may not change forwarding at this resolver. An operator can allow it with Forwarding in the site configuration"
+			case DHCPType:
+				why = "zonectl cannot change the settings of this DHCP server"
+			}
+			return nil, nil, fail(errors.New(why))
+		}
+		if err = r.Known([]SetChange{{Type: s.Type}}); err != nil {
+			return nil, nil, fail(err)
 		}
 		if r.Plain && strings.Contains(name, `\`) {
 			return nil, nil, fail(errors.New(oneDot("this DNS provider takes no spaces or special characters in the name " + Readable(name) + ". Use a hyphen instead")))
@@ -601,9 +644,20 @@ func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) 
 		}
 		after := SetState{TTL: newRecordTTL}
 		switch {
+		case w.deleted && old == nil && w.Type == DHCPType:
+			return nil, nil, fmt.Errorf("line %d: the subnet has no %s of its own", w.line, Shown(w.Name, w.Type, ""))
 		case w.deleted && old == nil:
 			return nil, nil, fmt.Errorf("line %d: there is no %s", w.line, c.Label())
 		case w.deleted:
+		case c.anOption():
+			var had []string
+			if old != nil {
+				had = old.Values
+			}
+			var err error
+			if after.Values, err = optionSet(w.Name, had, w.add, w.remove, w.whole); err != nil {
+				return nil, nil, fmt.Errorf("line %d: %w", w.line, err)
+			}
 		case w.whole:
 			after.Values = w.add
 		default:
@@ -628,8 +682,12 @@ func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) 
 		if w.ttl != nil {
 			after.TTL = *w.ttl
 		}
-		if w.Type == AccessType {
-			after.TTL = 0 // The list is no DNS answer.
+		if Setting(w.Type) && w.Type != PolicyType {
+			after.TTL = 0 // This is no DNS answer.
+		}
+		// The server does not tell a time that equals the general one from none.
+		if name := Shown(w.Name, w.Type, ""); w.Type == DHCPType && DHCPTimes[name] != "" && slices.Equal(after.Values, []string{r.DHCP.General[name]}) {
+			after.Values = nil
 		}
 		slices.Sort(after.Values)
 		if len(after.Values) > maxSetValues || len(strings.Join(after.Values, "")) > maxSetBytes {
@@ -638,7 +696,7 @@ func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) 
 		if len(after.Values) > 0 {
 			c.After = &after
 		}
-		if c.Before != nil && c.After != nil && c.Before.TTL == c.After.TTL && slices.Equal(c.Before.Values, c.After.Values) {
+		if c.Before == nil && c.After == nil || c.Before != nil && c.After != nil && c.Before.TTL == c.After.TTL && slices.Equal(c.Before.Values, c.After.Values) {
 			continue
 		}
 		out = append(out, c)
@@ -714,8 +772,8 @@ func (r RecordRules) Check(changes []SetChange) ([]string, error) {
 	if len(changes) > MaxRecordSets {
 		return nil, fmt.Errorf("one change holds up to %d record sets", MaxRecordSets)
 	}
-	changes, others := slices.Clone(changes), slices.DeleteFunc(slices.Clone(changes), func(c SetChange) bool { return c.Type != PolicyType && c.Type != AccessType })
-	changes = slices.DeleteFunc(changes, func(c SetChange) bool { return c.Type == PolicyType || c.Type == AccessType })
+	changes, others := slices.Clone(changes), slices.DeleteFunc(slices.Clone(changes), func(c SetChange) bool { return !Setting(c.Type) })
+	changes = slices.DeleteFunc(changes, func(c SetChange) bool { return Setting(c.Type) })
 	before, z := r.sets(), r.sets()
 	notes := []string{}
 	note := func(format string, args ...any) {
@@ -772,25 +830,38 @@ func (r RecordRules) Check(changes []SetChange) ([]string, error) {
 		}
 	}
 	var rules []Record
-	for _, sets := range r.after(others) {
+	is := r.after(others)
+	for _, sets := range is {
 		if x := sets[PolicyType]; x != nil {
 			rules = append(rules, *x)
 		}
 	}
+	var dhcp []SetChange
 	for _, c := range others {
 		old := before[c.Name][c.Type]
 		var err error
 		switch {
+		case old != nil && old.Policy != "" && c.Type == DHCPType:
+			err = errors.New("zonectl cannot change " + Shown(c.Name, c.Type, "") + ": " + old.Policy + ". Change it in the configuration of the DHCP server")
 		case old != nil && old.Policy != "":
 			err = errors.New(Readable(c.Name) + " is " + old.Policy + ". Change it at the DNS provider")
 		case old != nil && (old.HasComments || len(old.Disabled) > 0):
 			err = errors.New(c.Label() + " has comments or disabled values at the DNS provider, which would be lost. Change it there")
 		case c.Type == AccessType:
 			err = r.checkAccess(c, note)
+		case c.Type == ForwardType:
+			err = r.checkForward(c, is, note)
+		case c.Type == DHCPType:
+			dhcp = append(dhcp, c)
 		default:
 			err = r.checkPolicy(c, rules, note)
 		}
 		if err != nil {
+			return nil, err
+		}
+	}
+	if len(dhcp) > 0 {
+		if err := r.checkDHCP(dhcp, note); err != nil {
 			return nil, err
 		}
 	}
@@ -1091,8 +1162,14 @@ func (r RecordRules) Keeper(x Record, all map[string]bool) string {
 	switch {
 	case r.Held[x.Name] != "":
 		return r.Held[x.Name]
+	case x.Policy != "" && x.Type == DHCPType:
+		return "the configuration of the DHCP server: " + x.Policy
+	case x.Type == DHCPType:
+		return r.DHCP.Fixed
 	case x.Policy != "":
 		return "a rule of the DNS provider: " + x.Policy
+	case x.Type == ForwardType && !r.Own[x.Name]:
+		return "the configuration of the resolver"
 	case x.HasComments || len(x.Disabled) > 0:
 		return "the DNS provider, because of comments or disabled values"
 	case slices.Contains(signerTypes, x.Type):
@@ -1255,7 +1332,7 @@ func (r RecordRules) Prolonged(steps []RecordStep, changes []RecordChange, now t
 			continue
 		}
 		left, err := Remaining(c.Sets, r.Records)
-		if err == nil && len(left) == 0 && !slices.ContainsFunc(c.Sets, func(x SetChange) bool { return !named[x.Label()] }) {
+		if err == nil && len(left) == 0 && !slices.ContainsFunc(c.Sets, func(x SetChange) bool { return !named[x.key()] }) {
 			return c, true
 		}
 	}
@@ -1328,15 +1405,15 @@ func RecordHistory(events []WindowEvent) ([]RecordChange, error) {
 			continue
 		}
 		for _, s := range c.Sets {
-			if old := last[s.Label()]; old == nil || c.Published.After(*old.Published) {
-				last[s.Label()] = c
+			if old := last[s.key()]; old == nil || c.Published.After(*old.Published) {
+				last[s.key()] = c
 			}
 		}
 	}
 	for i := range out {
 		c := &out[i]
 		for _, s := range c.Sets {
-			if by := last[s.Label()]; c.State == "published" && by != c {
+			if by := last[s.key()]; c.State == "published" && by != c {
 				c.State, c.By = "replaced", by.ID
 			}
 		}

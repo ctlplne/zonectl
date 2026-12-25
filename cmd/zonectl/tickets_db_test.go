@@ -116,7 +116,7 @@ func TestTicketsFollowChanges(t *testing.T) {
 	d.list = b.histories()
 	d.follow(3)
 	d.follow(0)
-	d.is(1, "DNS records: www", closed, asked, "Approved by reviewer. Reason: test", "Published by netops. Caches can still hold older answers.", "Every server gives the approved answer.")
+	d.is(1, "DNS records: www", closed, asked, "Approved by reviewer. Reason: test", "Published by netops. Caches and devices can still hold older values.", "Every server gives the approved answer.")
 
 	// Somebody closes a ticket by hand and deletes another. Both changes end, and
 	// the next one still gets its ticket.
@@ -147,7 +147,7 @@ func TestTicketsCloseWithTheirChange(t *testing.T) {
 		c := b.records("developer", obj{"Action": "propose", "ID": id, "Of": "", "Rows": sheet, "Revision": "", "Reason": "test", "Until": until})
 		return b.records("netops", step("apply", b.records("reviewer", step("approve", c))))
 	}
-	const published, ok = "Published by netops. Caches can still hold older answers.", "Every server gives the approved answer."
+	const published, ok = "Published by netops. Caches and devices can still hold older values.", "Every server gives the approved answer."
 	const approved = "Approved by reviewer. Reason: test"
 	publish("rec-guest-01", "name,type,value\nguest,A,192.0.2.80", stamp(time.Hour))
 	d.follow(4)
@@ -163,7 +163,7 @@ func TestTicketsCloseWithTheirChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.follow(3)
-	d.is(2, "DNS records: guest", closed, asked, approved, published, ok, "The approved end begins. Every record goes back to its state before.", "Published by zonectl. Caches can still hold older answers.", ok)
+	d.is(2, "DNS records: guest", closed, asked, approved, published, ok, "The approved end begins. Every record goes back to its state before.", "Published by zonectl. Caches and devices can still hold older values.", ok)
 
 	// A later change replaces one that no server had confirmed.
 	b.dnsDown.Store(true)

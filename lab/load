@@ -1,0 +1,180 @@
+#!/bin/sh
+# Names, leases and the API under load, while management works, while the control
+# interfaces of the servers hang, without the database and without management at
+# all. Run after ./lab/run managed, then ./lab/run clean. The argument is the
+# length of the long run at the end in minutes. lab/LOAD.md has the targets, which
+# were written down before the first run.
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+minutes=${1:-60}
+./lab/run verify
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+out=build/load
+rm -rf "$out"; mkdir -p "$out"
+CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/loadgen-linux ./lab/loadgen
+for c in "$server" "$device"; do docker cp -q build/loadgen-linux "$c:/usr/local/bin/loadgen"; docker exec "$c" chmod 755 /usr/local/bin/loadgen; done
+docker cp lab/. "$server:/lab/"
+# The device guest stands for a relay with many devices behind it.
+docker exec "$device" sh -ec 'ip -4 addr flush dev ddi0; ip link set ddi0 up; ip addr add 192.0.2.250/24 dev ddi0'
+wire(){ docker exec "$device" loadgen wire "$@"; }
+http(){ docker exec "$server" loadgen http "$@"; }
+guest(){ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es -- "$@"; }
+now(){ python3 -c 'import time; print(int(time.time()*1000))'; }
+note(){ echo "$1 $2" >>"$out/times"; }
+guest <<'INNER'
+cat >/run/load.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+program(){ pid=$(cat /run/api.pid); for child in $(cat "/proc/$pid/task/$pid/children"); do if [ "$(cat "/proc/$child/comm")" = zonectl ]; then echo "$child"; fi; done; }
+stop_api(){ kill "$(program)"; while [ -n "$(program 2>/dev/null)" ]; do sleep 1; done; }
+wait_ready(){ for i in $(seq 1 120); do if zonectl ready >/dev/null 2>&1; then return; fi; sleep 0.2; done; cat /run/api.log | tail; exit 1; }
+filter(){ for d in /proc/[0-9]*; do if tr '\0' ' ' <"$d/cmdline" 2>/dev/null | grep -q '^python3 /lab/guard.py'; then echo "${d#/proc/}"; fi; done; }
+size(){ runuser -u postgres -- psql -qXAt -d zonectl -c "SELECT pg_database_size('zonectl'), (SELECT count(*) FROM zonectl.events)" | tr '|' ' '; }
+# batch NAME FIRST COUNT requests and approves devices with these numbers.
+batch(){
+ { echo name,device,owner,reason,retire_on; for i in $(seq "$2" $(($2+$3-1))); do printf 'load-%03d.lab.test,02:00:00:00:02:%02x,Facilities,Load test,2030-01-01\n' "$i" "$i"; done; } >/run/rows
+ jq -n --arg name "$1" --rawfile rows /run/rows '{Action:"submit",Batch:$name,Rows:$rows,Revision:""}' >/run/bulk.json
+ as developer bulk /run/bulk.json >/run/bulk.out || { cat /run/bulk.out; exit 1; }
+ jq -n --arg name "$1" --slurpfile b /run/bulk.out '{Action:"approve",Batch:$name,Rows:"",Revision:$b[0].Revision}' >/run/bulk.json
+ as reviewer bulk /run/bulk.json >/run/bulk.out || { cat /run/bulk.out; exit 1; }
+}
+left(){ jq -n --arg name "$1" '{Action:"read",Batch:$name,Rows:"",Revision:""}' >/run/read.json; zonectl bulk /run/read.json >/run/bulk.now; jq '[.Rows[]|select(.State!="awaiting-observation")]|length' /run/bulk.now; }
+LIB
+. /run/load.sh
+# Room for a hundred devices above the dynamic pool.
+jq '.Delegated={"First":"192.0.2.150","Last":"192.0.2.249"}' /run/zc/config >/run/zc/config.next
+chown zonectl_runtime /run/zc/config.next; mv /run/zc/config.next /run/zc/config
+stop_api; sh /lab/api; wait_ready
+zonectl refresh /lab/plan.csv >/dev/null
+: >/run/read-trace
+INNER
+
+wire -seconds 60 >"$out/wire-idle.json"
+echo 'PASS measured names and leases while management had nothing to do'
+
+wire -seconds 300 >"$out/wire-busy.json" & a=$!
+http -seconds 300 >"$out/http-busy.json" & b=$!
+guest <<'INNER' >"$out/batch"
+. /run/load.sh
+size
+begin=$(date +%s%3N)
+batch batch-load0001 1 80
+while [ "$(left batch-load0001)" -gt 0 ]; do
+ jq '{Action:"apply",Batch,Rows:"",Revision}' /run/bulk.now >/run/bulk.json
+ zonectl bulk /run/bulk.json >/run/bulk.out || { cat /run/bulk.out; exit 1; }
+ if [ "$(($(date +%s%3N)-begin))" -gt 1200000 ]; then cat /run/bulk.out; echo 'not finished after 20 minutes'; exit 1; fi
+done
+echo "$(($(date +%s%3N)-begin))"
+size
+INNER
+wait "$a"; wait "$b"
+note batch_ms "$(sed -n 2p "$out/batch")"
+guest 1 80 <<'INNER'
+missing=0
+for i in $(seq "$1" "$2"); do
+ name=$(printf 'load-%03d.lab.test' "$i")
+ for port in 5300 53; do
+  ip=$(dig +short +time=2 +tries=2 @192.0.2.10 -p "$port" "$name" A)
+  if [ -z "$ip" ] || [ "$(dig +short +time=2 +tries=2 @192.0.2.10 -p "$port" -x "$ip")" != "$name." ]; then echo "$name is wrong at port $port"; missing=1; fi
+ done
+done
+test "$missing" = 0
+test "$(grep -cx 'accepted A' /run/read-trace)" = 80
+test "$(grep -cx 'accepted PTR' /run/read-trace)" = 80
+echo 'PASS 80 devices were published under load, each record with exactly one write, and both servers know all of them'
+. /run/load.sh
+batch batch-load0002 81 20
+INNER
+
+# Every control interface hangs. The servers behind it keep serving.
+wire -seconds 120 >"$out/wire-silent.json" & a=$!
+http -seconds 120 >"$out/http-silent.json" & b=$!
+guest <<'INNER' >"$out/silent"
+. /run/load.sh
+kill -STOP $(filter)
+left batch-load0002 >/dev/null
+jq '{ID:.Rows[0].ID,Revision:.Rows[0].Revision}' /run/bulk.now >/run/one
+begin=$(date +%s%3N)
+if zonectl apply /run/one >/run/one.out 2>&1; then echo 'a silent server confirmed a change'; exit 1; fi
+echo "$(($(date +%s%3N)-begin))"
+start=$(date -u +%Y-%m-%dT%H:%M:%SZ); end=$(date -u -d '+2 hours' +%Y-%m-%dT%H:%M:%SZ)
+jq -c '.Rows[]|{ID,Revision}' /run/bulk.now | while read -r one; do
+ echo "$one" | jq --arg s "$start" --arg u "$end" '.+{Start:$s,Until:$u,After:[]}' >/run/plan.json
+ zonectl schedule /run/plan.json >/dev/null
+done
+INNER
+wait "$a"; wait "$b"
+note refused_ms "$(sed -n 1p "$out/silent")"
+guest <<'INNER' >"$out/backlog"
+. /run/load.sh
+test "$(left batch-load0002)" = 20
+test "$(grep -cx 'accepted A' /run/read-trace)" = 80
+begin=$(date +%s%3N)
+kill -CONT $(filter)
+while [ "$(left batch-load0002)" -gt 0 ]; do
+ sleep 1
+ if [ "$(($(date +%s%3N)-begin))" -gt 1200000 ]; then jq -c .Counts /run/bulk.now; echo 'not finished after 20 minutes'; exit 1; fi
+done
+echo "$(($(date +%s%3N)-begin))"
+test "$(grep -cx 'accepted A' /run/read-trace)" = 100
+test "$(grep -cx 'accepted PTR' /run/read-trace)" = 100
+INNER
+note backlog_ms "$(sed -n 1p "$out/backlog")"
+echo 'PASS 20 scheduled changes waited while the servers did not listen, and then finished by themselves, each record with exactly one write'
+
+# The database goes away for 30 seconds and comes back.
+http -seconds 70 >"$out/http-outage.json" & b=$!
+guest <<'INNER' >"$out/outage"
+. /run/load.sh
+zonectl history | sha256sum >/run/history
+before=$(program)
+sleep 10
+pg_ctlcluster 15 main stop -m fast
+sleep 30
+pg_ctlcluster 15 main start
+begin=$(date +%s%3N)
+until zonectl ready >/dev/null 2>&1; do sleep 0.1; done
+echo "$(($(date +%s%3N)-begin))"
+zonectl history | sha256sum | cmp - /run/history
+test "$(program)" = "$before"
+INNER
+wait "$b"
+note database_ms "$(sed -n 1p "$out/outage")"
+echo 'PASS management answered again after its database came back, with the same history and without a restart'
+
+# No management at all.
+guest <<'INNER'
+. /run/load.sh
+stop_api
+pg_ctlcluster 15 main stop -m fast
+INNER
+wire -seconds 60 >"$out/wire-gone.json"
+guest <<'INNER' >"$out/start"
+. /run/load.sh
+begin=$(date +%s%3N)
+pg_ctlcluster 15 main start
+sh /lab/api
+wait_ready
+echo "$(($(date +%s%3N)-begin))"
+zonectl history | sha256sum | cmp - /run/history
+INNER
+note start_ms "$(sed -n 1p "$out/start")"
+echo 'PASS measured names and leases without management and its database, and started both again'
+
+# A long quiet day in short: people read, devices renew, and nothing may grow.
+wire -seconds $((minutes*60)) -dns 100 -dhcp 10 >"$out/wire-long.json" & a=$!
+http -seconds $((minutes*60)) -readers 10 -pause 500ms >"$out/http-long.json" & b=$!
+guest "$minutes" <<'INNER' >"$out/memory"
+. /run/load.sh
+pid=$(program)
+for i in $(seq 0 $(($1*2))); do
+ echo "$((i*30)) $(awk '/^VmRSS/{print $2}' "/proc/$pid/status") $(size)"
+ sleep 30
+done
+test "$(program)" = "$pid"
+INNER
+wait "$a"; wait "$b"
+docker cp -q "$server:/run/api.log" "$out/api.log"
+python3 -B lab/load-report.py "$out" "$minutes"
+./lab/run verify

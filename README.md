@@ -1,6 +1,6 @@
 # zonectl
 
-zonectl looks after names and addresses on the DNS and DHCP servers that you already run. It compares your address plan with what the servers and the devices really say. It changes devices, records and networks after a second person has agreed, and checks at the device that it worked. You host it yourself, and DNS and DHCP keep working while zonectl is down, moved or removed.
+zonectl looks after names and addresses on the DNS and DHCP servers that you already run, or on a new one that it sets up for you. It compares your address plan with what the servers and the devices really say. It changes devices, records and networks after a second person has agreed, and checks at the device that it worked. You host it yourself, and DNS and DHCP keep working while zonectl is down, moved or removed.
 
 **This is a development preview without a production readiness verdict.** Use it in an isolated lab with made-up devices until you have tested it with your own servers. A new database has no devices and no right to change anything.
 
@@ -9,12 +9,14 @@ zonectl looks after names and addresses on the DNS and DHCP servers that you alr
 | Task | Read |
 | --- | --- |
 | See where the plan, DNS, DHCP and real leases disagree | [Repair a discrepancy](#repair-a-discrepancy), [Find related records](#find-related-records) |
-| Learn why a client gets a certain answer | [Explain a name](#explain-a-name) |
+| Learn why a client gets a certain answer, or a device its address and options | [Explain a name or a device](#explain-a-name-or-a-device) |
 | Connect, check and retire a device | [Request and review](#request-and-review), [Several at once](#request-several-devices), [IPv6](#manage-ipv6-devices), [Retire and reuse](#retire-and-reuse) |
-| Change records, resolver rules and signing keys | [DNS records](#change-dns-records), [Blocked names](#block-or-allow-names-of-others), [DNSSEC](#sign-a-zone-and-replace-its-key), [Registered domains](#track-domains-and-delegation) |
+| Change records, resolver rules and signing keys | [DNS records](#change-dns-records), [Blocked names](#block-or-allow-names-of-others), [Forwarding](#choose-which-servers-the-resolver-asks), [DNSSEC](#sign-a-zone-and-replace-its-key), [Registered domains](#track-domains-and-delegation) |
+| Change address pools, lease times and options | [DHCP settings](#change-what-dhcp-gives-to-devices) |
 | Plan networks, VLANs and new address ranges | [Networks](#plan-networks-and-vlans), [Capacity](#plan-address-space), [Renumbering](#rehearse-a-new-address-range) |
 | Work with many sites and people | [Several sites](#run-several-sites), [Remote sites](#manage-remote-sites), [Sign-in](#sign-in-with-your-organization), [Freezes and schedules](#freeze-and-schedule-changes) |
 | Connect other systems | [Metrics, notices and tickets](#monitor-zonectl-and-notify-other-systems), [Terraform](terraform/README.md), [Certificates](#validate-certificates-for-trstctl-or-another-acme-tool), [Outside probes](#answers-seen-elsewhere) |
+| Set up a new DNS and DHCP server, save it and bring it back | [A new server](#set-up-a-new-dns-and-dhcp-server) |
 | Leave, move or recover | [Files for other software](#turn-an-export-into-files-for-other-software), [Another DNS provider](#move-to-another-dns-provider), [Restore](#restore-zonectl-from-a-backup) |
 
 ## What it works with
@@ -22,7 +24,7 @@ zonectl looks after names and addresses on the DNS and DHCP servers that you alr
 | Product | Reads | Changes | How it was tested |
 | --- | --- | --- | --- |
 | PowerDNS Authoritative 4.7, Recursor 4.8 | Yes | Yes | Real servers |
-| Kea DHCP 2.2, for IPv4 and IPv6 | Yes | Reservations | Real servers and clients |
+| Kea DHCP 2.2, for IPv4 and IPv6 | Yes | Reservations, pools, lease times and options | Real servers and clients |
 | BIND 9.18 | Yes | Yes | Real servers |
 | Amazon Route 53, Azure DNS, Google Cloud DNS | Yes | Yes | Imitations, and LocalStack for Route 53 |
 | Cloudflare | Yes | No | Imitation |
@@ -52,6 +54,7 @@ This counts work, not thinking time or mistakes. zonectl wants a second person f
 
 - **Try it.** [The exercise](lab/EXERCISE.md) starts a small site on your machine, with real servers, a client and a browser that you control. It needs Docker, Go, Node and Python, and touches nothing outside its own containers.
 - **Install it.** Run it as a service [on a Linux server](packaging/LINUX.md) or in [Kubernetes](packaging/helm/README.md), also [without internet access](packaging/OFFLINE.md). To look at it first, [start with a blank database](#start-with-a-blank-database). [How the packages are built and tested](packaging/README.md).
+- **Start a new site.** [One command](#set-up-a-new-dns-and-dhcp-server) writes everything for a server with PowerDNS, a resolver and Kea, and sets it up.
 - **Connect your servers.** Begin with [PowerDNS and Kea](#connect-powerdns-and-kea), [BIND 9](#connect-an-existing-bind-9-server), [cloud DNS](#connect-cloud-dns) or [Windows](#read-a-windows-dns-or-dhcp-server), and only read. [Allow changes](#allow-changes) for one subnet and two zones when the comparison is right.
 - **Work on zonectl.** [Build and test](#build-and-test).
 
@@ -91,6 +94,42 @@ A database from an earlier version also needs the current indexes and tables. Ru
 The migration adds the Kea subnet ID to row-level security on observations, jobs and claims. Address and device uniqueness still applies across the routing domain. Start the new API and compare the scoped history and work with the pre-upgrade copy. Keep provider writes disabled until inventory and lease state are reconciled. A return to the original schema requires restoring the pre-upgrade database together with its matching binary and configuration. Keep any newer state separately for reconciliation.
 
 Run `./lab/db-test` for migration and refusal cases. On an existing read-only lab running the original schema, `./lab/upgrade` exercises backup, upgrade rehearsal, cutover and history comparison. After an upgrade or on a fresh lab, run `make tenant-test-bin && ./lab/tenants` before any managed device request. The lab-only test uses the Go HTTP handler and a shared pool limited to one database connection. It sends two tenants' identical device requests to separate scopes, checks each export and verifies that a change of subnet, site, view or routing domain cannot reveal earlier work.
+
+## Set up a new DNS and DHCP server
+
+If a site has no DNS and DHCP servers yet, or if you want to replace them, zonectl writes the complete configuration of a new one. It needs one computer or virtual machine with Debian 12. PowerDNS Authoritative keeps the names, PowerDNS Recursor answers the clients and checks signatures, Kea gives out IPv4 and IPv6 addresses, and zonectl manages all of them. They are the packages of Debian, which has them maintained with security updates. zonectl does not contain or distribute them.
+
+1. Describe the server and its network in one file, like [stack.json](examples/stack.json):
+
+| Field | Value |
+| --- | --- |
+| `Tenant`, `Site` | Names of your choice for the owner and the place, with small letters, digits and hyphens |
+| `Interface`, `Address` | The network card that faces the clients, and the fixed address of this server |
+| `Prefix`, `Router` | The network, and its router |
+| `Zone` | The zone for the names of this site, with a dot at the end. The reverse zone follows from `Prefix`, unless you name it in `Reverse` |
+| `Public` | `true` if the parent zone on the internet points to this server. Otherwise the resolver does not ask for a proof of this zone |
+| `Pool` | Addresses for devices that need no fixed one |
+| `Delegated` | Addresses that zonectl gives to devices with a name |
+| `LeaseHours` | How long a device keeps an address without asking again, 8 hours if you leave it out |
+| `Forwarders` | Resolvers for all other names. Without them, this server asks the servers of the internet itself |
+| `Networks` | Further networks whose devices may ask the resolver |
+| `IPv6` | Leave it out if you do not use DHCPv6. `Delegation` and `DelegatedBits` give prefixes to routers |
+
+2. Write the files, look through them, and copy the folder to the new server. It holds credentials.
+
+```sh
+zonectl stack stack.json office
+```
+
+3. Follow `README.txt` in the folder. It names the packages to install, and then `./server setup` does the rest. It first checks the server and changes nothing if something does not fit. It never touches a server on which these services already have data.
+
+The same script saves the names, signing keys, leases, settings and history in one file, and brings all of it back on another computer. `README.txt` also describes updates and what to look at every day.
+
+The site can change devices from the start, because these servers belong to zonectl alone. Every change still needs a second person. DNS and DHCP go on without zonectl. There is no standby: while this server is away, names have no answer, and devices keep their address until their lease ends.
+
+`./lab/stack` sets such a server up on a blank machine with systemd, connects real devices, kills every service once, loses the whole server and brings it back from its backup. Run `make deb` first.
+
+**Test status:** the lab uses the programs and units of the Debian 12 packages on a machine with the base system of Debian 13, without AppArmor. The installation with `apt-get`, an update to another version of a service, and computers with another processor than arm64 were not tried.
 
 ## Connect PowerDNS and Kea
 
@@ -188,9 +227,9 @@ To add tags, append a fifth column called `tags` to the CSV. Use up to 32 space-
 
 Run `./lab/search` after `./lab/browser journey` to check direct and related results, preview isolation, keyboard navigation and disconnect. Follow with `./lab/export`, `./lab/proof`, `./lab/run clean` and `./lab/restore` to compare the tagged plan after a clean reconstruction.
 
-## Explain a name
+## Explain a name or a device
 
-"It does not work" can have many reasons in DNS. **Explain a name** in the console, or `zonectl explain`, tells what a client gets now and which part decides:
+"It does not work" can have many reasons in DNS. **Explain a name or a device** in the console, or `zonectl explain`, tells what a client gets now and which part decides:
 
 ```sh
 zonectl explain www.example.com
@@ -200,6 +239,17 @@ zonectl explain mail.example.com MX 10.20.0.7
 It looks at the view, who may ask the resolver, the [response policy](#block-or-allow-names-of-others), the site's own zone with its aliases, wildcards and delegations, forwarding, signatures, and what the resolver still remembers. If the resolver and the authoritative server differ, it says when an older answer in the cache ends. Everyone at the site may use it. It changes nothing.
 
 Access and forwarding need the API of a PowerDNS Recursor. Without it, the explanation leaves them out.
+
+**An older answer in the cache** ends by itself. An operator does not have to wait for it: **Clear … from the cache of the resolver**, or `zonectl forget www.example.com`, lets the resolver ask again. This needs the same API and a write grant. Devices keep what they have already been told until its lifetime ends.
+
+For a device, give its MAC address, or its DUID on an IPv6 site. An address or a name also works together with the type `DHCP`:
+
+```sh
+zonectl explain 02:00:00:00:00:07
+zonectl explain 10.20.0.50 DHCP
+```
+
+zonectl then says which address the device has or will get, until when, and whether a reservation or a pool is the reason. It names the source of the lease times and of every option: the reservation, the pool, the subnet, the shared network, a client class or the general settings. If a change here set one of them, it says who asked for it and why. A class can replace only general settings, and zonectl does not know to which classes a device belongs, so it shows both values.
 
 ## Run several sites
 
@@ -250,7 +300,7 @@ With a grant, zonectl adds and removes reservations in the running configuration
 
 ### What invalidates an approval
 
-Approval covers the address, name, device, delegated range, DHCP settings of the subnet and the zone's own SOA and NS records without the serial number. Before each step, zonectl also checks for conflicts in the plan, leases, reservations and DNS. Changes to unrelated devices or records do not stop an approved change. Changes that were proposed with an earlier version keep the stricter rules they were approved with.
+Approval covers the address, name, device, delegated range, [DHCP settings](#change-what-dhcp-gives-to-devices) of the subnet and the zone's own SOA and NS records without the serial number. Before each step, zonectl also checks for conflicts in the plan, leases, reservations and DNS. Changes to unrelated devices or records do not stop an approved change. Changes that were proposed with an earlier version keep the stricter rules they were approved with.
 
 Run `./lab/estate` after a fresh `./lab/run managed`. It serves three sites on one process, makes two changes at once on a shared Kea server and leases the address 198.18.32.255 in a /22 to a real client. Run `./lab/run clean` afterward.
 
@@ -794,7 +844,8 @@ zonectl record list
 - **Services** can carry a name for people, such as `Office-Printer._ipp._tcp`. Only BIND 9 also takes spaces and other characters there. The programming interfaces of PowerDNS and the cloud providers refuse them.
 - **An empty lifetime** keeps the current one, or means 3600 seconds for a new set.
 - **Text** needs no quotes. zonectl splits long text itself.
-- **Rules for the resolver** use the types `POLICY` and `ACCESS`. See [Block or allow names of others](#block-or-allow-names-of-others).
+- **Rules for the resolver** use the types `POLICY`, `ACCESS` and `FORWARD`. See [Block or allow names of others](#block-or-allow-names-of-others) and the sections after it.
+- **Settings of the DHCP server** use the type `DHCP`. See [Change what DHCP gives to devices](#change-what-dhcp-gives-to-devices).
 - **Unknown types** are written as `TYPE65280` with a value such as `\# 4 0a0000ff`, on PowerDNS and BIND 9.
 
 zonectl refuses what would break a zone: an alias beside other records or in a circle, mail or name servers that point to an alias, a delegation without the address of its name server or over existing names, records below a delegation, and the loss of a name server's address. It never changes the SOA record, signatures, the name servers of the zone itself, records that a DHCP server updates, or sets that the provider answers by its own rules.
@@ -856,15 +907,94 @@ Rules about addresses, clients or name servers are shown and stay with the DNS s
 
 ### Decide who may ask the resolver
 
-With the API of a PowerDNS Recursor, zonectl also shows and changes the networks that may use it:
+With the API of a PowerDNS Recursor, zonectl also shows and changes the networks that may use it. The one set has the name `resolver` and the type `ACCESS`, for example `add,resolver,ACCESS,,10.20.0.0/16`. zonectl refuses to open the resolver to everyone or to shut out the devices of this site.
 
-```json
-"Provider": {"Access": {"API": "127.0.0.1:8084", "KeyFile": "/etc/zonectl/recursor.key"}}
-```
+A server that [`zonectl stack`](#set-up-a-new-dns-and-dhcp-server) set up is ready for this. Prepare any other Recursor once:
 
-The one set has the name `resolver` and the type `ACCESS`, for example `add,resolver,ACCESS,,10.20.0.0/16`. zonectl refuses to open the resolver to everyone or to shut out the devices of this site. The Recursor needs `api-config-dir`, and `include-dir` with the same directory, so that the list survives a restart.
+1. Add these lines to its `recursor.conf`, with a long random key. Do not put them into its folder `recursor.d`. The Recursor keeps there what zonectl changes, and it needs the last two lines before that.
+
+   ```text
+   webserver=yes
+   webserver-address=127.0.0.1
+   webserver-port=8084
+   api-key=YOUR_KEY
+   include-dir=/etc/powerdns/recursor.d
+   api-config-dir=/etc/powerdns/recursor.d
+   forward-zones=
+   forward-zones-recurse=
+   ```
+
+2. On Debian, its service may not write to that folder. Run `systemctl edit pdns-recursor`, add the lines below, and give the folder to the service with `chown root:pdns /etc/powerdns/recursor.d` and `chmod 775 /etc/powerdns/recursor.d`.
+
+   ```text
+   [Service]
+   ReadWritePaths=/etc/powerdns/recursor.d
+   ```
+
+3. Restart it, save the key in a private file, and name both in the site configuration. `zonectl check` tells whether it works.
+
+   ```json
+   "Provider": {"Access": {"API": "127.0.0.1:8084", "KeyFile": "/etc/zonectl/recursor.key"}}
+   ```
 
 Run `./lab/policy` after a fresh `./lab/run managed` and `./lab/client discrepancy` to rehearse rules, an exception and access with a real resolver.
+
+### Choose which servers the resolver asks
+
+A resolver can ask certain servers for a zone, such as the domain controllers for `corp.example.com`, or another resolver for everything else. `zonectl records FORWARD`, or **Show forwarding** in the console, lists what a PowerDNS Recursor asks now. It changes like a record, with the type `FORWARD`:
+
+```csv
+action,name,type,ttl,value
+set,corp.example.com,FORWARD,,authority 10.20.0.5
+add,corp.example.com,FORWARD,,authority 10.20.0.6
+set,.,FORWARD,,resolver 10.1.0.53
+```
+
+| Value | Use it for |
+| --- | --- |
+| `authority ADDRESS` | A server that holds the zone itself |
+| `resolver ADDRESS` | Another resolver, which looks further |
+
+Write `ADDRESS:PORT` for another port than 53. The name `.` stands for every name without a closer rule.
+
+Prepare the Recursor as [above](#decide-who-may-ask-the-resolver), and add `"Forwarding": true` beside `"API"` and `"KeyFile"` in `Access`. The lines `forward-zones=` and `forward-zones-recurse=` may hold zones of your own, but they must be there even if they are empty. Without them, Recursor 4.8 keeps a file that it cannot load, and does not start with it again. zonectl looks after each step whether the Recursor has loaded the change, takes it back if not, and names a file that stays.
+
+zonectl refuses servers for your own zones and leaves zones alone that stand in the Recursor's own configuration. The change is **verified** once the resolver gets an answer about the zone from its new servers. A resolver that validates refuses a zone that exists only in your network, because its signed parent zones do not know it. It then needs an exception. Add a line such as `addNTA("corp.example.com", "exists only here")` to its Lua configuration file, which is `/etc/powerdns/zonectl.lua` on a server that zonectl set up, and restart it.
+
+## Change what DHCP gives to devices
+
+The pools, lease times and options of a site's subnet in Kea change under the same approval as records, with the type `DHCP`. `zonectl records DHCP`, or **Show DHCP settings** in the console, lists them. General settings of the DHCP server are listed as well if the subnet uses them. A change gives this subnet a value of its own.
+
+```csv
+action,name,type,ttl,value
+set,pool,DHCP,,10.20.1.100 - 10.20.1.199
+add,pool,DHCP,,10.20.2.0/25
+set,lease-time,DHCP,,28800
+set,domain-name-servers,DHCP,,"10.20.0.53, 10.1.0.53"
+delete,ntp-servers,DHCP,,
+```
+
+| Name | Value |
+| --- | --- |
+| `pool` | A range from which any device can get an address, one in each line |
+| `lease-time`, `renew-time`, `rebind-time` | When a device loses its address, renews it, and asks any server instead, in seconds |
+| `preferred-time`, `prefix-pool` | Only for IPv6. A prefix pool is a block for routers and the size of each part, such as `2001:db8:80::/44 in parts of /56` |
+| Any other name | The option with this name in Kea, such as `routers`, `ntp-servers` or `boot-file-name` |
+
+```sh
+zonectl record check dhcp.csv
+zonectl record ask dhcp-2027-001 "More room for guests" dhcp.csv
+```
+
+- **The check** refuses a pool that leaves the subnet, overlaps another one, or holds addresses that zonectl gives to named devices, routers or DNS servers. It lists addresses in a new pool that already have a DNS name or a reservation, and counts the devices whose address leaves the pools. Kea tests the result before anyone can ask for it.
+- **Publishing** needs no restart. Kea uses the settings at once and keeps them for its next start. A device learns them when it renews its address, at the latest when its old lease time is over. If its address left the pools, it gets another one then.
+- **Deleting** a setting brings back the general one, if there is one. Taking a change back and [an end by itself](#let-a-change-end-by-itself) work as for records.
+- **Requests for devices** rest on the settings of their moment. If the settings change before such a request is carried out, someone has to ask for the device again. The check names these requests.
+- **A comma** separates several servers. Kea cuts an option that holds a single text at its first comma, so zonectl writes commas in such texts as Kea expects them.
+
+zonectl changes only the subnet of the site. It shows and keeps options that Kea knows only by number, holds as raw bytes or gives only to some devices, and pools with settings of their own. It only reads a redundant pair of servers, and a server that keeps settings in a database.
+
+Run `./lab/settings` after a fresh `./lab/run managed` to rehearse pools, options and forwarding with real servers and a real client.
 
 ## Track domains and delegation
 
@@ -1304,6 +1434,10 @@ Configure an optional `Views` array in the site profile. Each entry authorizes o
 Use `zonectl views`, GET /v1/views or **DNS views** in the console. Check each authority first. A wrong published address needs a zone review. If only the resolver differs, check its policy and forwarding, and repeat the query after the displayed interval. A previous positive answer can last until its TTL expires. For a negative answer with an SOA, zonectl uses the smaller of the SOA TTL and MINIMUM per [RFC 2308 section 5](https://www.rfc-editor.org/rfc/rfc2308.html#section-5). Local cache limits may shorten that interval. A cache deadline does not guarantee convergence. Reload for a fresh result.
 
 Run `./lab/run views`, `./lab/client discrepancy`, `./lab/views` and `./lab/browser views` on a fresh isolated fixture. Use `make clean-lab` afterward. The fixture uses two source addresses in one client namespace, two separate authorities, two [source-restricted recursors](https://docs.powerdns.com/recursor/settings.html#allow-from) and one synthetic zone. It checks that the views differ, denies cross-view recursion, then demonstrates an old positive answer and a cached NXDOMAIN after publication. The guest recursor uses the record cache with the packet cache disabled. The probes run at the site, with separate dig checks in the client namespace. This read-only profile covers single IPv4 A expectations. It grants no serving policy write access.
+
+## Size, speed and failures
+
+[This page](lab/LOAD.md) says how many sites, devices and people zonectl was built and tested for, how fast it has to be, and how long it may take to recover when a program, a database, a line or a computer fails. The labs measure all of it and fail if a target is missed.
 
 ## Build and test
 

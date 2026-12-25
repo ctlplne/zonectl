@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,11 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"zonectl/internal/provider"
+	"zonectl/internal/stack"
 	"zonectl/internal/store"
 )
 
@@ -25,6 +29,8 @@ Installation
   zonectl schema                  Print SQL for a new, dedicated database
   zonectl upgrade-sql             Print the preview subnet isolation migration
   zonectl update-sql              Print updates for a database from an earlier version
+  zonectl stack PROFILE DIRECTORY Write everything for a new DNS and DHCP server that
+                                  zonectl manages, with PowerDNS and Kea
   zonectl init PROFILE DIRECTORY  Create a read-only site with private role tokens
   zonectl check CONFIG...         Ask the DNS and DHCP servers once and say what is missing
   zonectl serve CONFIG...         Run one or more sites on 127.0.0.1 port 8771
@@ -119,43 +125,126 @@ func setup(args []string) error {
 		return err
 	}
 	if len(args) != 3 {
-		return errors.New("usage: zonectl init PROFILE DIRECTORY")
+		return fmt.Errorf("usage: zonectl %s PROFILE DIRECTORY", args[0])
 	}
-	data, e := os.ReadFile(args[1])
-	if e != nil {
-		return e
+	if args[0] == "stack" {
+		var profile stack.Profile
+		if err := readProfile(args[1], &profile); err != nil {
+			return err
+		}
+		return writeStack(profile, args[2])
 	}
 	var profile provider.Config
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&profile) != nil || dec.Decode(&struct{}{}) != io.EOF {
-		return errors.New("invalid read-only profile")
+	if err := readProfile(args[1], &profile); err != nil {
+		return err
 	}
 	if err := profile.Validate(); err != nil {
 		return err
 	}
 	return initialize(profile, args[2])
 }
+
+func readProfile(path string, into any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(into); err != nil || dec.Decode(&struct{}{}) != io.EOF {
+		return fmt.Errorf("invalid profile: %w", cmp.Or(err, errors.New("it holds more than one object")))
+	}
+	return nil
+}
+
+// newUsers makes one token for each role. Only their digests go into the
+// configuration.
+func newUsers(dir string) ([]User, error) {
+	var users []User
+	for _, role := range []string{"operator", "requester", "approver", "observer"} {
+		token, err := randomHex()
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.Sum256([]byte(token))
+		users = append(users, User{ID: role, Role: role, Digest: hex.EncodeToString(digest[:])})
+		if err := createPrivate(filepath.Join(dir, role+".token"), []byte(token+"\n")); err != nil {
+			return nil, err
+		}
+	}
+	return users, nil
+}
+
+func randomHex() (string, error) {
+	raw := make([]byte, 32)
+	_, err := rand.Read(raw)
+	return hex.EncodeToString(raw), err
+}
+
+// writeStack writes the configuration of a new server with its own DNS and DHCP
+// services. The script beside it sets the server up.
+func writeStack(profile stack.Profile, dir string) error {
+	key, err := randomHex()
+	if err != nil {
+		return err
+	}
+	files, sites, run, err := stack.Build(profile, key)
+	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return err
+	}
+	if err := os.Mkdir(filepath.Join(dir, "tokens"), 0700); err != nil {
+		return err
+	}
+	users, err := newUsers(filepath.Join(dir, "tokens"))
+	if err != nil {
+		return err
+	}
+	for _, s := range sites {
+		body, err := json.MarshalIndent(Server{Provider: s.Provider, Execution: s.Grant, Delegated: s.Delegated, HoldSeconds: 3600, Users: users, Watch: &Watch{EveryMinutes: 15}}, "", "  ")
+		if err != nil {
+			return err
+		}
+		files["etc/zonectl/sites/"+s.Name+".json"] = stack.File{Data: append(body, '\n'), Mode: "0640", User: "root", Group: "zonectl_runtime"}
+	}
+	var list strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		f := files[name]
+		fmt.Fprintln(&list, f.Mode, f.User, f.Group, name)
+		path := filepath.Join(dir, "files", name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		if err := createPrivate(path, f.Data); err != nil {
+			return err
+		}
+	}
+	run["files.list"] = []byte(list.String())
+	for name, data := range run {
+		if err := createPrivate(filepath.Join(dir, name), data); err != nil {
+			return err
+		}
+	}
+	if err := os.Chmod(filepath.Join(dir, "server"), 0700); err != nil {
+		return err
+	}
+	fmt.Println("Wrote " + dir + ". Read README.txt in it, look through the files, and run ./server setup as root on the new server. The folder holds credentials.")
+	return nil
+}
+
 func initialize(profile provider.Config, dir string) error {
 	// Never reuse a directory, even if it appears to be empty. Write the server
 	// configuration last so interrupted setup cannot accidentally start a site.
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
-	config := Server{Provider: profile}
-	for _, role := range []string{"operator", "requester", "approver", "observer"} {
-		raw := make([]byte, 32)
-		if _, err := rand.Read(raw); err != nil {
-			return err
-		}
-		token := hex.EncodeToString(raw)
-		digest := sha256.Sum256([]byte(token))
-		config.Users = append(config.Users, User{ID: role, Role: role, Digest: hex.EncodeToString(digest[:])})
-		if err := createPrivate(filepath.Join(dir, role+".token"), []byte(token+"\n")); err != nil {
-			return err
-		}
+	users, err := newUsers(dir)
+	if err != nil {
+		return err
 	}
-	body, err := json.MarshalIndent(config, "", "  ")
+	body, err := json.MarshalIndent(Server{Provider: profile, Users: users}, "", "  ")
 	if err != nil {
 		return err
 	}

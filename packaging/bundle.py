@@ -126,7 +126,7 @@ files[docs+'build.json'] = encode(meta)
 # Every copy shows its license, also where Debian looks for it.
 files['usr/share/doc/zonectl/copyright'] = (root/'NOTICE').read_bytes() + b'\n' + (root/'LICENSE').read_bytes()
 # The documents keep their places, so that they find each other.
-for name in ['LICENSE', 'NOTICE', 'README.md', 'api/openapi.yaml', 'cmd/zoneproof/README.md', 'lab/BOUNDARIES.md', 'lab/EXERCISE.md', 'lab/plan.csv', 'lab/guard.py',
+for name in ['LICENSE', 'NOTICE', 'README.md', 'api/openapi.yaml', 'cmd/zoneproof/README.md', 'lab/BOUNDARIES.md', 'lab/EXERCISE.md', 'lab/LOAD.md', 'lab/plan.csv', 'lab/guard.py',
              'packaging/README.md', 'packaging/LINUX.md', 'packaging/OFFLINE.md', 'packaging/helm/README.md', 'terraform/README.md', 'terraform/LICENSE',
              *('examples/'+p.name for p in sorted((root/'examples').iterdir()) if not p.name.startswith('.'))]:
     files[docs+name] = (root/name).read_bytes()

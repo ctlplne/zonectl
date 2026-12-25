@@ -5,6 +5,7 @@ package provider
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,23 +17,105 @@ import (
 	"zonectl/internal/ddi"
 )
 
-// recursor imitates the API of a PowerDNS Recursor.
+// recursor imitates the API of a PowerDNS Recursor 4.8. It writes a file for each
+// zone that it gets and loads all of them again. If its own configuration has no
+// line for a kind of zone, that fails, and the file stays.
 type recursor struct {
 	mu     sync.Mutex
 	allow  []string
 	refuse bool
 	puts   int
+	// lines tells whether its configuration has forward-zones-recurse (true) and
+	// forward-zones (false).
+	lines         map[bool]bool
+	fixed         []resolverZone // from its own configuration
+	files, loaded map[string]resolverZone
+	flushed       []string
+	lose          bool // the next answer
+}
+
+func (r *recursor) load() {
+	for _, z := range r.files {
+		if !r.lines[z.Recurse] {
+			return // "keeping original data"
+		}
+	}
+	r.loaded = map[string]resolverZone{}
+	for _, z := range r.fixed {
+		r.loaded[z.Name] = z
+	}
+	for name, z := range r.files {
+		r.loaded[name] = z
+	}
 }
 
 func (r *recursor) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	path := strings.TrimPrefix(q.URL.Path, "/api/v1/servers/localhost")
+	if r.loaded == nil {
+		if r.lines == nil {
+			r.lines = map[bool]bool{true: true, false: true}
+		}
+		if r.fixed == nil {
+			r.fixed = []resolverZone{{Name: "lab.test.", Kind: "Forwarded", Servers: []string{"192.0.2.10:5300"}}, {Name: "own.test.", Kind: "Native"}, {Name: "10.in-addr.arpa.", Kind: "Native"}}
+		}
+		r.files = map[string]resolverZone{}
+		r.load()
+	}
+	fail := func(text string) {
+		w.WriteHeader(422)
+		json.NewEncoder(w).Encode(map[string]string{"error": text})
+	}
+	id := strings.NewReplacer("=2E", ".", "=5F", "_", "=2F", "/").Replace(strings.TrimPrefix(path, "/zones/"))
+	_, there := r.loaded[id]
+	var in resolverZone
+	if strings.HasPrefix(path, "/zones") && q.Method != "GET" && q.Method != "DELETE" {
+		json.NewDecoder(q.Body).Decode(&in)
+	}
 	switch {
 	case q.Header.Get("X-API-Key") != `"synthetic"`:
 		w.WriteHeader(401)
 	case path == "/zones" && q.Method == "GET":
-		w.Write([]byte(`[{"name":"lab.test.","kind":"Forwarded","recursion_desired":false,"servers":["192.0.2.10:5300"]},{"name":"own.test.","kind":"Native","servers":[]}]`))
+		list := []resolverZone{}
+		for _, name := range slices.Sorted(maps.Keys(r.loaded)) {
+			list = append(list, r.loaded[name])
+		}
+		json.NewEncoder(w).Encode(list)
+	case path == "/zones" && q.Method == "POST":
+		if _, there := r.loaded[in.Name]; there {
+			fail("Zone already exists")
+			return
+		}
+		r.files[in.Name] = in
+		r.load()
+		if _, there := r.loaded[in.Name]; !there {
+			fail("Could not find domain '" + strings.TrimSuffix(in.Name, ".") + "'")
+			return
+		}
+		if r.lose {
+			r.lose = false
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(201)
+	case strings.HasPrefix(path, "/zones/") && !there:
+		fail("Could not find domain '" + strings.TrimSuffix(id, ".") + "'")
+	case strings.HasPrefix(path, "/zones/") && q.Method == "PUT":
+		delete(r.files, id)
+		r.files[in.Name] = in
+		r.load()
+		w.WriteHeader(204)
+	case strings.HasPrefix(path, "/zones/") && q.Method == "DELETE":
+		if _, ours := r.files[id]; !ours {
+			fail("Deleting domain failed")
+			return
+		}
+		delete(r.files, id)
+		r.load()
+		w.WriteHeader(204)
+	case path == "/cache/flush" && q.Method == "PUT":
+		r.flushed = append(r.flushed, q.URL.RawQuery)
+		w.Write([]byte(`{"count":3,"result":"Flushed cache."}`))
 	case path == "/rpzstatistics":
 		w.Write([]byte(`{"policy.test":{"last_update":1798173279,"records":5,"serial":7,"transfers_failed":0}}`))
 	case path == "/config/allow-from":
@@ -60,21 +143,19 @@ func TestResolverAccessList(t *testing.T) {
 	web := httptest.NewServer(api)
 	defer web.Close()
 	c := newCloud(t, "route53", false).site
-	c.Access = &ResolverAPI{strings.TrimPrefix(web.URL, "http://"), keep(t, "key", "synthetic")}
+	c.Access = &ResolverAPI{API: strings.TrimPrefix(web.URL, "http://"), KeyFile: keep(t, "key", "synthetic")}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(c.Secrets(), c.Access.KeyFile) || !c.WritesRecord(ddi.AccessType) || c.WritesRecord(ddi.PolicyType) {
 		t.Fatal("wrong properties")
 	}
-	list, err := c.RecordZones(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	i := slices.IndexFunc(list, func(r ddi.Record) bool { return r.Type == ddi.AccessType })
-	if i < 0 || !slices.Equal(list[i].Values, []string{"127.0.0.0/8", "192.0.2.0/24"}) {
+	list := c.Settings(t.Context())
+	i := slices.IndexFunc(list.Records, func(r ddi.Record) bool { return r.Type == ddi.AccessType })
+	if i < 0 || !slices.Equal(list.Records[i].Values, []string{"127.0.0.0/8", "192.0.2.0/24"}) || len(list.Problems) != 1 || list.Problems[ddi.DHCPType] == "" {
 		t.Fatal(list)
 	}
+	var err error
 	set := ddi.SetChange{Zone: ddi.AccessName, Name: ddi.AccessName, Type: ddi.AccessType, Before: was(0, "127.0.0.0/8", "192.0.2.0/24"), After: was(0, "10.0.0.0/8", "127.0.0.0/8", "192.0.2.0/24")}
 	if a := c.Seen(t.Context(), []ddi.SetChange{set}, c.Resolver); a[0].State != "old" {
 		t.Fatal(a)
@@ -93,9 +174,6 @@ func TestResolverAccessList(t *testing.T) {
 	var no Refusal
 	if err = c.ChangeSets(t.Context(), ddi.Reverse([]ddi.SetChange{set})); !errors.As(err, &no) || !strings.Contains(no.Reason, "api-config-dir") {
 		t.Fatal(err)
-	}
-	if f, err := c.Access.Forwards(t.Context()); err != nil || len(f) != 1 || f["lab.test."][0] != "192.0.2.10:5300" {
-		t.Fatal(f, err)
 	}
 	c.Access.API = "192.0.2.9:8082"
 	if c.Validate() == nil {
@@ -184,7 +262,7 @@ func TestPolicyVersionAtTheResolver(t *testing.T) {
 	if _, ok := c.PolicyLoaded(t.Context()); ok {
 		t.Error("knows the version of a resolver without its API")
 	}
-	c.Access = &ResolverAPI{strings.TrimPrefix(resolver.URL, "http://"), c.KeyFile}
+	c.Access = &ResolverAPI{API: strings.TrimPrefix(resolver.URL, "http://"), KeyFile: c.KeyFile}
 	if since, ok := c.PolicyLoaded(t.Context()); !ok || since.Unix() != 1798173279 {
 		t.Error(since, ok)
 	}

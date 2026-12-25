@@ -21,8 +21,8 @@ import (
 // knows that only for zones at a cloud provider.
 func (c Config) Public() bool { return c.Cloud != nil && !c.Cloud.Private }
 
-// RecordZones reads both zones in the spelling in which record changes are
-// compared.
+// RecordZones reads the zones of this site in the spelling in which record
+// changes are compared.
 func (c Config) RecordZones(ctx context.Context) ([]ddi.Record, error) {
 	list, err := c.Zones(ctx)
 	if err == nil && c.Policy != "" {
@@ -35,13 +35,6 @@ func (c Config) RecordZones(ctx context.Context) ([]ddi.Record, error) {
 		}
 		list = append(list, ddi.PolicyRules(c.Policy, ddi.SameSpelling(rules))...)
 	}
-	if err == nil && c.Access != nil {
-		var who ddi.Record
-		if who, err = c.Access.read(ctx); err != nil {
-			return nil, errors.New("the resolver's access list: " + err.Error())
-		}
-		list = append(list, who)
-	}
 	return ddi.SameSpelling(list), err
 }
 
@@ -53,6 +46,10 @@ func (c Config) WritesRecord(typ string) bool {
 		return c.Policy != ""
 	case ddi.AccessType:
 		return c.Access != nil
+	case ddi.ForwardType:
+		return c.Access != nil && c.Access.Forwarding
+	case ddi.DHCPType:
+		return c.hasKea()
 	}
 	return c.Writes(typ) || c.Cloud == nil && strings.HasPrefix(typ, "TYPE")
 }
@@ -64,8 +61,14 @@ func (c Config) PlainNames() bool { return c.BIND == nil }
 
 func (c Config) ownChanges(list []ddi.SetChange) error {
 	for _, s := range list {
-		known := c.holds(s.Zone) && (s.Type == ddi.PolicyType) == (s.Zone == c.Policy && c.Policy != "") || s.Type == ddi.AccessType && s.Zone == ddi.AccessName && len(list) == 1
-		if s.Zone != list[0].Zone || !known || !dns.IsSubDomain(s.Zone, s.Name) || !c.WritesRecord(s.Type) || s.Before == nil && s.After == nil {
+		known := c.holds(s.Zone) && (s.Type == ddi.PolicyType) == (s.Zone == c.Policy && c.Policy != "") && dns.IsSubDomain(s.Zone, s.Name)
+		switch s.Type {
+		case ddi.AccessType, ddi.ForwardType:
+			known = s.Zone == ddi.AccessName
+		case ddi.DHCPType:
+			known = s.Zone == ddi.DHCPZone && dns.IsSubDomain(s.Zone, s.Name)
+		}
+		if s.Zone != list[0].Zone || !known || !c.WritesRecord(s.Type) || s.Before == nil && s.After == nil {
 			return errors.New("outside authorized zone or type")
 		}
 		if c.PlainNames() && strings.Contains(s.Name, `\`) {
@@ -92,8 +95,20 @@ func (c Config) ChangeSets(ctx context.Context, list []ddi.SetChange) error {
 	}
 	zone := list[0].Zone
 	switch list[0].Type {
-	case ddi.AccessType:
-		return c.Access.change(ctx, list[0])
+	case ddi.AccessType, ddi.ForwardType:
+		// The resolver takes one setting after the other.
+		for _, s := range list {
+			change := c.Access.changeForward
+			if s.Type == ddi.AccessType {
+				change = c.Access.change
+			}
+			if err := change(ctx, s); err != nil {
+				return err
+			}
+		}
+		return nil
+	case ddi.DHCPType:
+		return c.changeDHCP(ctx, list)
 	case ddi.PolicyType:
 		var sets []ddi.SetChange
 		for _, s := range list {
@@ -252,11 +267,20 @@ type SetAnswer struct {
 func (c Config) Seen(ctx context.Context, list []ddi.SetChange, server string) []SetAnswer {
 	out := make([]SetAnswer, len(list))
 	slots := make(chan struct{}, lookups)
+	dhcp := sync.OnceValues(func() ([]ddi.Record, error) {
+		now, _, err := c.dhcpSettings(ctx)
+		return now, err
+	})
 	var running sync.WaitGroup
 	for i, s := range list {
 		slots <- struct{}{}
 		running.Go(func() {
 			defer func() { <-slots }()
+			if s.Type == ddi.DHCPType {
+				now, err := dhcp()
+				out[i] = compare(s, now, err)
+				return
+			}
 			out[i] = c.seen(ctx, s, server)
 		})
 	}
@@ -268,6 +292,8 @@ func (c Config) seen(ctx context.Context, s ddi.SetChange, server string) SetAns
 	switch {
 	case s.Type == ddi.AccessType:
 		return c.Access.seen(ctx, s)
+	case s.Type == ddi.ForwardType:
+		return c.follows(ctx, s)
 	case s.Type == ddi.PolicyType && server == c.Resolver:
 		return c.obeys(ctx, s)
 	case s.Type == ddi.PolicyType:

@@ -397,6 +397,29 @@ async function run(){
    for(const [place,key] of [['#proposals','NET-1'],['#records-requests','NET-2'],['#networks-requests','NET-3']])assert.equal(await page.locator(place).getByRole('link',{name:'Ticket '+key,exact:true}).getAttribute('href'),'https://desk.example/browse/'+key)
   })
 
+  const settings=server('requester')
+  Object.assign(settings.user,{Access:true,Forwarding:true,DHCP:true})
+  settings.answers.records=body=>body?{ID:'',Revision:'',Reason:'',State:'preview',Requester:'ann',Approver:'',Proposed:at(),Sets:[{Zone:'dhcp.',Name:'pool.dhcp.',Type:'DHCP',Before:{TTL:0,Values:['a']},After:{TTL:0,Values:['b']}}],Notes:['A note.'],Views:['One device has an address that leaves the pools now.'],May:[],Next:'',Answers:[]}
+   :{Checked:at(),Zones:[],Total:9,Matches:3,Problems:['Settings of type FORWARD could not be read. The resolver is silent.'],Sets:[['pool.dhcp.','DHCP','pool','192.0.2.100 - 192.0.2.149',false],['lease-time.dhcp.','DHCP','lease-time','3600',true],['resolver.','ACCESS','resolver','192.0.2.0/24',false]].map(([Name,Type,Shown,value,General])=>({Zone:'',Name,Type,Shown,TTL:0,Values:[value],Keeper:'',General}))}
+  await test('settings of servers have no lifetime and change from the list',settings,async(page,{message},s)=>{
+   await page.getByRole('button',{name:'Show DHCP settings',exact:true}).click()
+   await page.locator('#records-status').filter({hasText:'Settings of type FORWARD could not be read. The resolver is silent.'}).waitFor()
+   assert.equal(s.calls.filter(c=>c.name==='records').at(-1).query.get('q'),'DHCP')
+   const list=await page.locator('#records-list').innerText()
+   assert.match(list,/lease-time\s+DHCP\s+3600\s+General settings of the DHCP server/)
+   assert.doesNotMatch(list,/0 s|dhcp\./)
+   for(const [button,name] of [['Change resolver ACCESS','resolver'],['Change pool DHCP','pool']]){
+    await page.getByRole('button',{name:button,exact:true}).click()
+    // The browser itself must accept what the button filled in.
+    assert.deepEqual(await page.evaluate(()=>{const f=document.getElementById('records-change');return [f.checkValidity(),f.elements.namedItem('name').value,f.elements.namedItem('ttl').value]}),[true,name,''])
+   }
+   await page.getByRole('button',{name:'Check this record change',exact:true}).click()
+   await message(/This is what would change/)
+   assert.match(await page.locator('#records-preview').innerText(),/One device has an address that leaves the pools now\.\s+Record\s+Now\s+After the change\s+pool\s+DHCP\s+a\s+b/)
+   assert.equal(s.calls.filter(c=>c.name==='records').at(-1).body.Rows,'action,name,type,ttl,value\n"set","pool","DHCP","","192.0.2.100 - 192.0.2.149"')
+   assert.match(await page.locator('#records-hint').innerText(),/the type ACCESS[\s\S]*the type FORWARD[\s\S]*the DHCP settings/)
+  })
+
   const wide=server('approver')
   Object.assign(wide.user,{Networks:true,IPv6:true,Signing:true,Views:true,Validation:true,Templates:[{Name:'Printer',Owner:'Facilities',Reason:'New',Days:30}]})
   Object.assign(wide.answers,{networks:()=>({Entries:[{Domain:'office',Prefix:'198.18.0.0/16',Kind:'network',Name:'N'.repeat(300),Owner:'Net',Depth:0,Percent:0,Hosts:'65534',Ask:true,Sites:[]}],Requests:[],Findings:[],Next:'Nothing waits.'}),

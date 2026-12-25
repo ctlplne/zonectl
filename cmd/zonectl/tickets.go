@@ -41,8 +41,8 @@ var ticketSteps = map[string]string{
 	"retired":              "Retired. The address is free again.",
 	"record-proposed":      "Asked for by %s.",
 	"record-approved":      "Approved by %s.",
-	"record-refused":       "The DNS provider refused the change.",
-	"record-published":     "Published by %s. Caches can still hold older answers.",
+	"record-refused":       "A server refused the change.",
+	"record-published":     "Published by %s. Caches and devices can still hold older values.",
 	"record-verified":      "Every server gives the approved answer.",
 	"record-cancelled":     "Cancelled by %s.",
 	"key-proposed":         "Asked for by %s.",
@@ -117,10 +117,14 @@ func noteOf(h *history, e store.Event) (n ticketNote, ok bool) {
 			if s.After != nil {
 				to = strings.Join(s.After.Values, ", ")
 			}
-			sets = append(sets, ddi.Readable(s.Name)+" "+s.Type+": "+to)
+			label := ddi.Readable(s.Name) + " " + s.Type
+			if ddi.Setting(s.Type) && s.Type != ddi.PolicyType {
+				label = s.Title()
+			}
+			sets = append(sets, label+": "+to)
 		}
 		if len(b.Sets) > 0 {
-			n.Title = "DNS records: " + ddi.Readable(b.Sets[0].Name)
+			n.Title = map[bool]string{false: "DNS records: ", true: "Settings: "}[ddi.Setting(b.Sets[0].Type)] + b.Sets[0].Title()
 			if more := len(b.Sets) - 1; more > 0 {
 				n.Title += fmt.Sprintf(" and %d more", more)
 			}

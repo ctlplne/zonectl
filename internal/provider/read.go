@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -523,13 +524,16 @@ func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 		return errors.New("incomplete Kea reply")
 	}
 	if *result.Result != 0 && !((cmd == "lease4-get-all" || cmd == "lease6-get-all") && *result.Result == 3) {
-		return fmt.Errorf("Kea refused %s: %s", cmd, shorten(cmp.Or(result.Text, fmt.Sprintf("result %d", *result.Result))))
+		return fmt.Errorf("Kea refused %s: %s", cmd, shorten(cmp.Or(place.ReplaceAllString(result.Text, ""), fmt.Sprintf("result %d", *result.Result))))
 	}
 	if out != nil && json.Unmarshal(result.Arguments, out) != nil {
 		return errors.New("missing Kea arguments")
 	}
 	return nil
 }
+
+// place is where Kea found a mistake in a command that no person has seen.
+var place = regexp.MustCompile(` ?\(?<wire>:\d+:\d+\)?`)
 
 // sections names the parts of a Kea configuration for one address family.
 type sections struct{ root, subnets, leases string }
@@ -636,11 +640,16 @@ func (sub subnet4) reservations(v6 bool, at int) []ddi.Assignment {
 }
 
 func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
-	var d ddi.DHCP
 	var raw map[string]any
 	if err := c.kea(ctx, "config-get", nil, &raw); err != nil {
-		return d, err
+		return ddi.DHCP{}, err
 	}
+	return c.network(ctx, raw)
+}
+
+// network understands a whole configuration. It takes the reservations out of raw.
+func (c Config) network(ctx context.Context, raw map[string]any) (ddi.DHCP, error) {
+	var d ddi.DHCP
 	conf, err := keaSections(c.Scope).understand(raw)
 	if err != nil {
 		return d, err

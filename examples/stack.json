@@ -1,0 +1,21 @@
+{
+  "Tenant": "example",
+  "Site": "office",
+  "Interface": "eth0",
+  "Address": "192.0.2.10",
+  "Prefix": "192.0.2.0/24",
+  "Router": "192.0.2.1",
+  "Zone": "office.example.",
+  "Pool": {"First": "192.0.2.100", "Last": "192.0.2.199"},
+  "Delegated": {"First": "192.0.2.20", "Last": "192.0.2.99"},
+  "LeaseHours": 8,
+  "Forwarders": ["198.51.100.53"],
+  "IPv6": {
+    "Address": "2001:db8:7::10",
+    "Prefix": "2001:db8:7::/64",
+    "Pool": {"First": "2001:db8:7::1000", "Last": "2001:db8:7::1fff"},
+    "Delegated": {"First": "2001:db8:7::20", "Last": "2001:db8:7::ff"},
+    "Delegation": "2001:db8:7100::/48",
+    "DelegatedBits": 64
+  }
+}

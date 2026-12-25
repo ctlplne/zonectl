@@ -38,7 +38,8 @@ peer = {"podSelector" => {"matchLabels" => {"app.kubernetes.io/name" => "postgre
 abort "exposure" unless policy["policyTypes"].sort == %w[Egress Ingress] && policy["ingress"] == [] &&
   policy["egress"] == [{"to"=>[peer], "ports"=>[{"protocol"=>"TCP","port"=>5432}]}]
 pod = workload.dig("template","spec")
-abort "host access" unless pod.keys.sort == %w[automountServiceAccountToken containers enableServiceLinks securityContext terminationGracePeriodSeconds volumes]
+abort "host access" unless pod.keys.sort == %w[automountServiceAccountToken containers enableServiceLinks securityContext terminationGracePeriodSeconds tolerations volumes]
+abort "lost node" unless pod["tolerations"] == %w[unreachable not-ready].map { |k| {"key"=>"node.kubernetes.io/#{k}","operator"=>"Exists","effect"=>"NoExecute","tolerationSeconds"=>60} }
 abort "service identity" unless pod["automountServiceAccountToken"] == false && pod["enableServiceLinks"] == false
 guard = pod.fetch("securityContext")
 abort "user" unless guard["runAsNonRoot"] && guard.values_at("runAsUser","runAsGroup","fsGroup") == [65532]*3 && guard.dig("seccompProfile","type") == "RuntimeDefault"

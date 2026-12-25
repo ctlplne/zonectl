@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+package provider
+
+import (
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"zonectl/internal/ddi"
+)
+
+func forward(name string, before, after *ddi.SetState) ddi.SetChange {
+	return ddi.SetChange{Zone: ddi.AccessName, Name: name, Type: ddi.ForwardType, Before: before, After: after}
+}
+
+// resolverSite is a site that may change the forwarding of its resolver.
+func resolverSite(t *testing.T, api *recursor) Config {
+	web := httptest.NewServer(api)
+	t.Cleanup(web.Close)
+	c := newCloud(t, "route53", false).site
+	c.Access = &ResolverAPI{API: strings.TrimPrefix(web.URL, "http://"), KeyFile: keep(t, "key", "synthetic"), Forwarding: true}
+	return c
+}
+
+func forwards(t *testing.T, c Config) map[string]string {
+	t.Helper()
+	list, err := c.Access.forwards(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, r := range list {
+		out[r.Name] = strings.Join(r.Values, " + ")
+	}
+	return out
+}
+
+func TestForwardingSteps(t *testing.T) {
+	api := &recursor{}
+	c := resolverSite(t, api)
+	if !c.WritesRecord(ddi.ForwardType) {
+		t.Fatal("no permission")
+	}
+	a, b := was(0, "resolver 198.51.100.7:53"), was(0, "authority 198.51.100.8:5353", "authority [2001:db8::8]:53")
+	for _, s := range []ddi.SetChange{forward("corp.example.", nil, a), forward("corp.example.", a, b), forward("corp.example.", b, nil), forward(".", nil, a), forward(".", a, nil), forward("_tcp.x.example.", nil, b), forward("0/25.3.0.192.in-addr.arpa.", nil, a),
+		// The resolver answers for private addresses itself until it gets servers.
+		forward("10.in-addr.arpa.", nil, a), forward("10.in-addr.arpa.", a, nil)} {
+		if err := c.ChangeSets(t.Context(), []ddi.SetChange{s}); err != nil {
+			t.Fatal(s, err)
+		}
+		if got := compare(s, must(c.Access.forwards(t.Context())), nil); got.State != "new" {
+			t.Fatal(s, got)
+		}
+	}
+	if got := forwards(t, c); len(got) != 3 || got["_tcp.x.example."] != "authority 198.51.100.8:5353 + authority [2001:db8::8]:53" || got["lab.test."] != "authority 192.0.2.10:5300" {
+		t.Fatal(got)
+	}
+	// What is there already, or is not as the approver saw it, stays.
+	for _, s := range []ddi.SetChange{forward("lab.test.", nil, a), forward("_tcp.x.example.", a, nil), forward("gone.example.", a, nil)} {
+		if err := c.ChangeSets(t.Context(), []ddi.SetChange{s}); !errors.Is(err, ErrPrerequisite) {
+			t.Error(s, err)
+		}
+	}
+	var no Refusal
+	if err := c.ChangeSets(t.Context(), []ddi.SetChange{forward("own.test.", nil, a)}); !errors.As(err, &no) || !strings.Contains(no.Reason, "holds the zone own.test. itself") {
+		t.Error(err)
+	}
+	// An answer that got lost is found by looking again.
+	api.lose = true
+	lost := forward("lost.example.", nil, b)
+	if err := c.ChangeSets(t.Context(), []ddi.SetChange{lost}); err == nil || errors.As(err, &no) {
+		t.Error("a lost answer counts as clear", err)
+	}
+	if got := compare(lost, must(c.Access.forwards(t.Context())), nil); got.State != "new" {
+		t.Error(got)
+	}
+	if n, err := c.Access.Forget(t.Context(), "corp.example."); err != nil || n != 3 || api.flushed[0] != "subtree=true&domain=corp.example." {
+		t.Error(n, err, api.flushed)
+	}
+	c.Access.Forwarding = false
+	if c.WritesRecord(ddi.ForwardType) || c.ChangeSets(t.Context(), []ddi.SetChange{forward("x.example.", nil, a)}) == nil {
+		t.Error("changed the forwarding without permission")
+	}
+}
+
+func must(list []ddi.Record, err error) []ddi.Record {
+	if err != nil {
+		panic(err)
+	}
+	return list
+}
+
+// A Recursor that cannot load what the interface wrote would not start again, so
+// nothing of a refused change may stay there.
+func TestForwardingThatDoesNotLoad(t *testing.T) {
+	a, b := was(0, "resolver 198.51.100.7:53"), was(0, "authority 198.51.100.8:53")
+	api := &recursor{lines: map[bool]bool{false: true}}
+	c := resolverSite(t, api)
+	var no Refusal
+	if err := c.ChangeSets(t.Context(), []ddi.SetChange{forward("corp.example.", nil, a)}); !errors.As(err, &no) || !strings.Contains(no.Reason, "needs the lines forward-zones= and forward-zones-recurse=") || strings.Contains(no.Reason, "file") {
+		t.Fatal(err)
+	}
+	if len(api.files) != 0 || len(forwards(t, c)) != 1 {
+		t.Fatal("something stayed", api.files)
+	}
+	if err := c.ChangeSets(t.Context(), []ddi.SetChange{forward("corp.example.", nil, b)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ChangeSets(t.Context(), []ddi.SetChange{forward("corp.example.", b, a)}); !errors.As(err, &no) || forwards(t, c)["corp.example."] != "authority 198.51.100.8:53" || api.files["corp.example."].Recurse {
+		t.Fatal(err, api.files)
+	}
+	// Without both lines the first file stays. The answer says where, and the same
+	// step works once the lines are there.
+	api = &recursor{lines: map[bool]bool{}}
+	c = resolverSite(t, api)
+	step := []ddi.SetChange{forward("corp.example.", nil, a)}
+	if err := c.ChangeSets(t.Context(), step); !errors.As(err, &no) || !strings.Contains(no.Reason, "the file zone-corp.example..conf in its api-config-dir keeps it from starting") {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	maps.Copy(api.lines, map[bool]bool{true: true, false: true})
+	api.mu.Unlock()
+	// The next change loads the file that stayed, so the zone can be there already.
+	if err := c.ChangeSets(t.Context(), step); err != nil || forwards(t, c)["corp.example."] != "resolver 198.51.100.7:53" {
+		t.Fatal(err, forwards(t, c))
+	}
+}
+
+// Kea lists the general times in every subnet again, with limits that allow only
+// this one value, and fills in what a client leaves out.
+const settingsKea = `{"Dhcp4":{"dhcp-ddns":{"enable-updates":false},"valid-lifetime":4000,"renew-timer":1000,"rebind-timer":2000,
+ "option-data":[{"name":"domain-name-servers","code":6,"space":"dhcp4","csv-format":true,"always-send":false,"data":"192.0.2.10,192.0.2.11"},{"name":"ntp-servers","space":"dhcp4","data":"192.0.2.5","client-classes":["lab"]}],
+ "shared-networks":[{"name":"floor","valid-lifetime":3000,"renew-timer":1000,"option-data":[{"name":"domain-name","space":"dhcp4","data":"floor.test"}],"subnet4":[
+  {"id":7,"subnet":"192.0.2.0/24","valid-lifetime":3000,"min-valid-lifetime":3000,"max-valid-lifetime":3000,"renew-timer":500,"rebind-timer":2000,
+   "pools":[{"pool":"192.0.2.100-192.0.2.120","option-data":[]},{"pool":"192.0.2.128/28","option-data":[]}],
+   "option-data":[{"name":"routers","code":3,"space":"dhcp4","csv-format":true,"always-send":true,"data":"192.0.2.1"},{"code":222,"space":"dhcp4","csv-format":false,"data":"0102"},{"name":"url","space":"vendor-4491","data":"x"},{"name":"log-servers","space":"dhcp4","data":"192.0.2.7"},{"name":"log-servers","space":"dhcp4","data":"192.0.2.8"}],
+   "reservations":[{"hw-address":"02:00:00:00:00:45","ip-address":"192.0.2.45","hostname":"plotter"}]}]}],
+ "subnet4":[{"id":8,"subnet":"198.18.32.0/22","option-data":[{"name":"routers","space":"dhcp4","data":"198.18.32.1"}]}]}}`
+
+func dhcp(name string, before, after *ddi.SetState) ddi.SetChange {
+	return ddi.SetChange{Zone: ddi.DHCPZone, Name: name + "." + ddi.DHCPZone, Type: ddi.DHCPType, Before: before, After: after}
+}
+
+func TestReadDHCPSettings(t *testing.T) {
+	socket, _ := keaStub(t, settingsKea)
+	c := keaSite(socket)
+	got := c.Settings(t.Context())
+	if len(got.Problems) > 0 {
+		t.Fatal(got.Problems)
+	}
+	seen := map[string]string{}
+	for _, r := range got.Records {
+		seen[strings.TrimSuffix(r.Name, ".dhcp.")] = strings.Join(r.Values, " + ") + "|" + r.Policy
+	}
+	if want := map[string]string{"pool": "192.0.2.100 - 192.0.2.120 + 192.0.2.128 - 192.0.2.143|", "renew-time": "500|", "routers": "192.0.2.1|", "option-222": "0102|it has only a number", "vendor-4491/url": "x|it belongs to the option space vendor-4491",
+		"log-servers": "192.0.2.7 + 192.0.2.8|the subnet has it several times"}; !maps.Equal(seen, want) {
+		t.Errorf("%q", seen)
+	}
+	if want := map[string]string{"lease-time": "3000", "renew-time": "1000", "rebind-time": "2000", "domain-name-servers": "192.0.2.10, 192.0.2.11", "domain-name": "floor.test"}; !maps.Equal(got.DHCP.General, want) {
+		t.Errorf("%q", got.DHCP.General)
+	}
+	if got.DHCP.Fixed != "" || !maps.Equal(got.DHCP.Reserved, map[string]string{"192.0.2.45": "plotter"}) {
+		t.Error(got.DHCP)
+	}
+	for text, x := range map[string][2]string{
+		"redundant pair":      {`{"Dhcp4":{`, `{"Dhcp4":{"hooks-libraries":[{"library":"/usr/lib/kea/hooks/libdhcp_ha.so"}],`},
+		"in a database":       {`{"Dhcp4":{`, `{"Dhcp4":{"config-control":{"config-databases":[{"type":"mysql"}]},`},
+		"hides a password":    {`{"Dhcp4":{`, `{"Dhcp4":{"lease-database":{"password":"*****"},`},
+		"settings of its own": {`{"pool":"192.0.2.128/28","option-data":[]}`, `{"pool":"192.0.2.128/28","client-class":"phones"}`},
+	} {
+		socket, live := keaStub(t, strings.Replace(settingsKea, x[0], x[1], 1))
+		c, before := keaSite(socket), ddi.Fingerprint(live())
+		got := c.Settings(t.Context())
+		found := strings.Contains(got.DHCP.Fixed, text) || slices.ContainsFunc(got.Records, func(r ddi.Record) bool { return strings.Contains(r.Policy, text) })
+		pools := was(0, "192.0.2.100 - 192.0.2.120", "192.0.2.128 - 192.0.2.143")
+		if err := c.ChangeSets(t.Context(), []ddi.SetChange{dhcp("pool", pools, nil)}); !found || err == nil || ddi.Fingerprint(live()) != before {
+			t.Error(text, got, err)
+		}
+	}
+	c.PeerSocket = "/x"
+	if got := c.Settings(t.Context()); !strings.Contains(got.DHCP.Fixed, "redundant pair") {
+		t.Error(got.DHCP)
+	}
+	c.Socket += "gone"
+	if got := c.Settings(t.Context()); got.Problems[ddi.DHCPType] == "" || len(got.Records) > 0 {
+		t.Error(got)
+	}
+}
+
+func TestChangeDHCPSettings(t *testing.T) {
+	socket, live := keaStub(t, settingsKea)
+	c := keaSite(socket)
+	own := func() map[string]any {
+		return live()["Dhcp4"].(map[string]any)["shared-networks"].([]any)[0].(map[string]any)["subnet4"].([]any)[0].(map[string]any)
+	}
+	untouched := func() string {
+		all := maps.Clone(live()["Dhcp4"].(map[string]any))
+		floor := maps.Clone(all["shared-networks"].([]any)[0].(map[string]any))
+		sub := maps.Clone(floor["subnet4"].([]any)[0].(map[string]any))
+		for _, k := range []string{"pools", "option-data", "valid-lifetime", "min-valid-lifetime", "max-valid-lifetime", "renew-timer"} {
+			delete(sub, k)
+		}
+		floor["subnet4"] = []any{sub}
+		all["shared-networks"] = []any{floor}
+		return ddi.Fingerprint(all)
+	}
+	before, rest := ddi.Fingerprint(live()), untouched()
+	pools := was(0, "192.0.2.100 - 192.0.2.120", "192.0.2.128 - 192.0.2.143")
+	list := []ddi.SetChange{dhcp("pool", pools, was(0, "192.0.2.100 - 192.0.2.140")), dhcp("lease-time", nil, was(0, "7200")), dhcp("renew-time", was(0, "500"), nil), dhcp("routers", was(0, "192.0.2.1"), was(0, "192.0.2.2, 192.0.2.3")), dhcp("ntp-servers", nil, was(0, "192.0.2.5"))}
+	if err := c.Try(t.Context(), list); err != nil || ddi.Fingerprint(live()) != before {
+		t.Fatal("a test changed something", err)
+	}
+	if err := c.ChangeSets(t.Context(), list); err != nil {
+		t.Fatal(err)
+	}
+	sub := own()
+	text, _ := json.Marshal([]any{sub["pools"], sub["valid-lifetime"], sub["min-valid-lifetime"], sub["max-valid-lifetime"], sub["renew-timer"], sub["option-data"]})
+	if want := `[[{"pool":"192.0.2.100 - 192.0.2.140"}],7200,null,null,null,[{"code":222,"csv-format":false,"data":"0102","space":"dhcp4"},{"data":"x","name":"url","space":"vendor-4491"},{"data":"192.0.2.7","name":"log-servers","space":"dhcp4"},{"data":"192.0.2.8","name":"log-servers","space":"dhcp4"},{"always-send":true,"code":3,"csv-format":true,"data":"192.0.2.2, 192.0.2.3","name":"routers","space":"dhcp4"},{"data":"192.0.2.5","name":"ntp-servers","space":"dhcp4"}]]`; string(text) != want {
+		t.Errorf("%s", text)
+	}
+	if untouched() != rest {
+		t.Error("changed something else")
+	}
+	for _, a := range c.Seen(t.Context(), list, "") {
+		if a.State != "new" || a.Problem != "" {
+			t.Error(a)
+		}
+	}
+	// Nobody approved this state, so nothing is written on top of it.
+	if err := c.ChangeSets(t.Context(), list); !errors.Is(err, ErrPrerequisite) {
+		t.Error(err)
+	}
+	if err := c.ChangeSets(t.Context(), ddi.Reverse(list)); err != nil {
+		t.Fatal(err)
+	}
+	now := c.Settings(t.Context())
+	if left, err := ddi.Remaining(list, now.Records); err != nil || len(left) != len(list) {
+		t.Error("taking it back left something", left, err)
+	}
+	for _, bad := range [][]ddi.SetChange{{dhcp("routers", was(0, "192.0.2.1"), nil), forward("x.example.", nil, was(0, "resolver 198.51.100.7:53"))}, {{Zone: "lab.test.", Name: "routers.dhcp.", Type: ddi.DHCPType, After: was(0, "1")}}, {{Zone: ddi.DHCPZone, Name: "lab.test.", Type: ddi.DHCPType, After: was(0, "1")}}, {dhcp("routers", nil, nil)}} {
+		if c.ChangeSets(t.Context(), bad) == nil {
+			t.Error("accepted", bad)
+		}
+	}
+}
+
+func TestDHCPv6Blocks(t *testing.T) {
+	socket, live := keaStub(t, kea6)
+	c := site6(socket)
+	got := c.Settings(t.Context())
+	i := slices.IndexFunc(got.Records, func(r ddi.Record) bool { return r.Name == ddi.BlockName+"."+ddi.DHCPZone })
+	if i < 0 || !slices.Equal(got.Records[i].Values, []string{"2001:db8:7100::/48 in parts of /64", "2001:db8:7:0:8000::/80 in parts of /96"}) {
+		t.Fatalf("%+v", got)
+	}
+	blocks := &ddi.SetState{Values: got.Records[i].Values}
+	list := []ddi.SetChange{dhcp(ddi.BlockName, blocks, was(0, "2001:db8:7100::/48 in parts of /56")), dhcp("dns-servers", nil, was(0, "2001:db8:7::10, 2001:db8:7::11")), dhcp("lease-time", was(0, "60"), was(0, "7200"))}
+	if err := c.ChangeSets(t.Context(), list); err != nil {
+		t.Fatal(err)
+	}
+	sub := live()["Dhcp6"].(map[string]any)["subnet6"].([]any)[0].(map[string]any)
+	if text, _ := json.Marshal([]any{sub["pd-pools"], sub["valid-lifetime"], sub["option-data"]}); string(text) != `[[{"delegated-len":56,"prefix":"2001:db8:7100::","prefix-len":48}],7200,[{"data":"lab.test","name":"domain-search"},{"data":"2001:db8:7::10, 2001:db8:7::11","name":"dns-servers","space":"dhcp6"}]]` {
+		t.Errorf("%s", text)
+	}
+}

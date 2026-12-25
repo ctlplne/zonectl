@@ -52,7 +52,7 @@ for i in $(seq 1 60); do zonectl record verify rec-web-0001 "$(jq -r .Revision /
 until_desk 'length==2 and .[1].State=="transition 31"'
 desk | jq -e '.[0].Notes==["Asked for by developer. Replace lobby printer","Approved by reviewer.","Published by netops. A check from the device is due."] and .[0].State=="open" and
  .[1].Title=="DNS records: www.lab.test. and 1 more (bench)" and (.[1].Text|test("lab.test. MX: 10 plotter.lab.test.")) and
- .[1].Notes==["Asked for by developer. New web server","Approved by reviewer.","Published by netops. Caches can still hold older answers.","Every server gives the approved answer."]' >/dev/null || { desk | jq .; exit 1; }
+ .[1].Notes==["Asked for by developer. New web server","Approved by reviewer.","Published by netops. Caches and devices can still hold older values.","Every server gives the approved answer."]' >/dev/null || { desk | jq .; exit 1; }
 echo 'PASS while the ticket system was down, two changes went on and management restarted. Every note followed in order, and the finished change closed its ticket'
 zonectl tickets >/run/tickets
 jq -e '[.[]|[.Change,.Key]]==[["record/rec-web-0001","NET-2"],["printer-07-001","NET-1"]]' /run/tickets >/dev/null

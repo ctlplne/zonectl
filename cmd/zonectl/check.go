@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
 )
 
@@ -78,6 +80,15 @@ func (s *Server) check(ctx context.Context, out io.Writer) (failed int) {
 			line(fmt.Sprintf("%s %s for %s", server.role, server.address, zone), problem, "")
 		}
 	}
+	if c.Access != nil {
+		set, zones := c.Settings(ctx), 0
+		for _, r := range set.Records {
+			if r.Type == ddi.ForwardType {
+				zones++
+			}
+		}
+		line("PowerDNS Recursor "+c.Access.API, cmp.Or(set.Problems[ddi.AccessType], set.Problems[ddi.ForwardType]), fmt.Sprintf(", %d forwarded zones", zones))
+	}
 	now := time.Now()
 	if c.PeerSocket != "" {
 		line("Kea peer", snap.PeerProblem(now), "")
@@ -113,6 +124,8 @@ func hint(problem string) string {
 		"PowerDNS HTTP 401":      "The key in KeyFile is not the api-key of PowerDNS.",
 		"PowerDNS HTTP 404":      "PowerDNS does not have this zone. Compare Zone and Reverse with its zones.",
 		"missing API key":        "The KeyFile is missing or empty, or this user may not read it.",
+		"Recursor unavailable":   "Check that the Recursor has webserver=yes and an api-key, and that API in Access names its webserver-address and webserver-port.",
+		"Recursor HTTP 401":      "The key in Access is not the api-key of the Recursor.",
 	} {
 		if strings.Contains(problem, text) {
 			return tip

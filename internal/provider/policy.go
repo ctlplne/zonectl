@@ -22,7 +22,12 @@ import (
 )
 
 // ResolverAPI is the local API of a PowerDNS Recursor.
-type ResolverAPI struct{ API, KeyFile string }
+type ResolverAPI struct {
+	API, KeyFile string
+	// Forwarding lets zonectl change which servers the resolver asks for a zone.
+	// The Recursor then needs the lines forward-zones= and forward-zones-recurse=.
+	Forwarding bool `json:",omitempty"`
+}
 
 func (r ResolverAPI) validate() error {
 	if a, e := netip.ParseAddrPort(r.API); e != nil || a.Port() == 0 || !a.Addr().IsLoopback() || a.Addr().Zone() != "" || !strings.HasPrefix(r.KeyFile, "/") {
@@ -62,7 +67,7 @@ func (r ResolverAPI) call(ctx context.Context, method, path string, body, out an
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return fmt.Errorf("PowerDNS Recursor HTTP %d", resp.StatusCode)
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out) != nil {
+	if out != nil && json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out) != nil {
 		return errors.New("unexpected PowerDNS Recursor reply")
 	}
 	return nil
@@ -88,8 +93,6 @@ func (r ResolverAPI) read(ctx context.Context) (ddi.Record, error) {
 	return ddi.Record{Zone: ddi.AccessName, Name: ddi.AccessName, Type: ddi.AccessType, Values: out.Value}, nil
 }
 
-// change replaces the whole list. The API has no condition, so read it again
-// right before and rely on the exclusive grant for the moment in between.
 // Allowed lists the networks that the resolver answers, if the site may read
 // that.
 func (c Config) Allowed(ctx context.Context) ([]string, error) {
@@ -100,6 +103,8 @@ func (c Config) Allowed(ctx context.Context) ([]string, error) {
 	return r.Values, err
 }
 
+// change replaces the whole list. The API has no condition, so read it again
+// right before and rely on the exclusive grant for the moment in between.
 func (r ResolverAPI) change(ctx context.Context, c ddi.SetChange) error {
 	now, err := r.read(ctx)
 	if err != nil {
@@ -165,24 +170,6 @@ func (c Config) PolicyLoaded(ctx context.Context) (since time.Time, ok bool) {
 		}
 	}
 	return time.Time{}, false
-}
-
-// Forwards lists the zones for which the resolver asks fixed servers.
-func (r ResolverAPI) Forwards(ctx context.Context) (map[string][]string, error) {
-	var list []struct {
-		Name, Kind string
-		Servers    []string
-	}
-	if err := r.call(ctx, http.MethodGet, "/zones", nil, &list); err != nil {
-		return nil, err
-	}
-	out := map[string][]string{}
-	for _, z := range list {
-		if strings.EqualFold(z.Kind, "Forwarded") {
-			out[ddi.CanonicalName(z.Name)] = append([]string{}, z.Servers...)
-		}
-	}
-	return out, nil
 }
 
 // stores asks a server of the policy zone for the records of a rule.

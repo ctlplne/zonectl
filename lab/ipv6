@@ -176,6 +176,49 @@ INNER
 connect 02:00:00:00:00:08 2001:db8:7::50 printer-08.lab.test
 attest
 echo 'PASS after the hold, a different device received the same IPv6 address and was verified'
+# The settings of the subnet change in the same way as for IPv4. A router that was
+# not there before gets an address, a prefix and an option as approved.
+docker exec "$device" sh -ec 'for f in $(grep -lsx dhclient /proc/[0-9]*/comm); do p=${f#/proc/}; kill -KILL "${p%/comm}"; done; ip addr flush dev "$1"' sh "$port"
+phase settings <<'INNER'
+. /run/six.sh
+export ZONECTL_SITE=$six
+cat >/run/settings6.sh <<'LIB'
+revision(){ zonectl record list | jq -r --arg id "$1" '.Requests[]|select(.ID==$id).Revision'; }
+carry(){ as reviewer record approve "$1" "$(revision "$1")" >/dev/null; zonectl record publish "$1" "$(revision "$1")" >/run/published || { cat /run/published; exit 1; }; jq -e '.State=="verified"' /run/published >/dev/null || { jq . /run/published; exit 1; }; }
+LIB
+. /run/settings6.sh
+printf 'name,type,value\npool,DHCP,2001:db8:7::50 - 2001:db8:7::ff\n' >/run/six.csv
+if as developer record check /run/six.csv >/run/refused 2>&1; then exit 1; fi
+grep -q 'to devices with a name, so no pool may hold them' /run/refused
+cat >/run/six.csv <<'END'
+name,type,value
+pool,DHCP,2001:db8:7::200 - 2001:db8:7::2ff
+prefix-pool,DHCP,2001:db8:7100::/48 in parts of /60
+lease-time,DHCP,90
+preferred-time,DHCP,80
+sntp-servers,DHCP,2001:db8:7::5
+END
+as developer record ask six-0001 'Larger parts for routers' /run/six.csv >/run/asked || { cat /run/asked; exit 1; }
+carry six-0001
+INNER
+docker exec "$device" sh -ec '
+ ip link set "$1" down; ip link set "$1" address 02:00:00:00:00:99; ip link set "$1" up; sleep 3
+ echo "also request dhcp6.sntp-servers;" >/run/router6.conf
+ timeout 60 dhclient -6 -N -P -1 -D LL -v -cf /run/router6.conf -pf /run/router6.pid -lf /run/router6.leases -sf /bin/true "$1" >/run/router6.log 2>&1 || { tail -15 /run/router6.log; exit 1; }
+ for want in "iaaddr 2001:db8:7::2[0-9a-f][0-9a-f] " "iaprefix 2001:db8:7100:[0-9a-f:]*/60 " "max-life 90;" "preferred-life 80;" "dhcp6.sntp-servers 2001:db8:7::5"; do
+  grep -q "$want" /run/router6.leases || { echo "no $want"; cat /run/router6.leases; exit 1; }
+ done
+ kill "$(cat /run/router6.pid)"' sh "$port"
+phase settled <<'INNER'
+. /run/six.sh
+. /run/settings6.sh
+export ZONECTL_SITE=$six
+as client explain 00:03:00:01:02:00:00:00:00:99 | jq -e '.Result|test("^00:03:00:01:02:00:00:00:00:99 has 2001:db8:7::2.. until .* free one of the pool")' >/dev/null
+as developer record undo six-0002 'Back' six-0001 >/dev/null
+carry six-0002
+printf '{"command":"config-get"}' | socat - UNIX-CONNECT:/run/kea/dhcp6.sock | jq -e '.arguments.Dhcp6.subnet6[0]|[."valid-lifetime",."preferred-lifetime",(."pd-pools"[0]|[.prefix,."prefix-len",."delegated-len"]),(.reservations|length)]==[60,50,["2001:db8:7100::",48,64],1]' >/dev/null
+echo 'PASS a stock router got an address, a /60 and an option from settings that were approved here, and all of them went back'
+INNER
 docker exec "$server" sh -c '. /run/six.sh; ZONECTL_SITE=$six zonectl export' >build/ipv6-export.json
 python3 - <<'PY'
 import json

@@ -1,0 +1,65 @@
+# How much zonectl handles, and what happens when a part fails
+
+The sizes and targets on this page were written down before the first measurement with `lab/load`. A missed target is a result, not a reason to change the target.
+
+## Sizes
+
+| What | Up to |
+| --- | --- |
+| Sites on one management program | 64 |
+| Devices in the plan of each of these sites | 200, with 500 finished changes in its history |
+| Devices in one plan that is only compared | 65,000 |
+| Addresses in one NetBox prefix | 10,000 |
+| People who read at the same time | 20, and 60 for a short time |
+| Devices in one request | 100 |
+
+A larger installation can work. Nobody has measured it.
+
+## Targets
+
+DNS and DHCP servers answer clients by themselves. zonectl is not between them, so its work, its trouble and its absence must not be noticeable.
+
+| Situation | Target |
+| --- | --- |
+| Names and leases, at any time | At most 1 of 1,000 questions stays without an answer |
+| Names and leases while management publishes devices, while the control interfaces of the servers hang, and while management and its database are off | 99 of 100 answers within 50 ms, or within three times what they take without any management work |
+| Reading one site, 20 people | 95 of 100 answers within 500 ms, 99 within 1 second, no errors |
+| Reading across all sites | 95 of 100 answers within 2 seconds, 99 within 4 seconds, no errors |
+| 80 devices from the request to their published records | 8 minutes, and exactly one write for each record |
+| A change whose server does not listen | An answer within 60 seconds, and nothing written twice |
+| 20 changes that waited for such a server | Finished within 5 minutes after it listens again |
+| Management after its database was away | Works again within 30 seconds, without a restart and with all history |
+| Management and its database after a stop | 30 seconds |
+| A quiet day in short, one hour | No errors, at most 512 MiB of memory, and at most a quarter and 32 MiB more at the end than after 10 minutes |
+| Storage | At most 64 KiB in the database for each published device |
+
+When a part is lost, names and leases go on without a failed answer, and this is how long management takes:
+
+| What is lost | Target | Lab |
+| --- | --- | --- |
+| The worker of a site, in the middle of a write | Its replacement finishes the change within 60 seconds after it starts, without a second write | `lab/workers` |
+| The line between the head office and a site | Live work goes on within 60 seconds after the line is back | `lab/workers` |
+| The management program | systemd has it working again within 30 seconds | `lab/service` |
+| The computer that runs management in a cluster, without a warning | Management works on another one within 4 minutes, with all history | `lab/helm-live` |
+| The database, replaced by a backup | In use again within 60 seconds for the small database of the lab. Nothing is written before a person has compared it with the servers. Changes since the backup are missing in the history, and the comparison names every reservation that it does not know | `lab/backup` |
+
+People have to sign in again after management restarts.
+
+## Repeat the measurement
+
+`make scale-test` loads 64 sites into PostgreSQL and reads them, without DNS or DHCP servers. It takes about three minutes.
+
+`./lab/load` measures real PowerDNS and Kea servers, a resolver, 40 devices that keep renewing, 20 readers and 100 changes. It takes about 80 minutes. Give it a shorter long run in minutes to try it:
+
+```sh
+make lab-bin
+./lab/run managed
+./lab/load 60
+./lab/run clean
+```
+
+The load comes from a small client, `lab/loadgen`, that runs only inside the lab. It prints every figure and ends with an error if a target is missed.
+
+## What this does not show
+
+Everything runs on one computer, so there is no real network between the parts, and other work on that computer changes the figures. The DNS and DHCP servers serve one small site. Their own limits belong to PowerDNS and Kea. Writes to cloud providers, days of continuous use and a database on several machines were not measured.

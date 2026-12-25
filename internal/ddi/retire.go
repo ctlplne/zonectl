@@ -159,10 +159,12 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 
 // Removed counts how far the removal is: 1 without the forward value, 2 without
 // the reverse value as well, and 3 without the reservation. If somebody else
-// removed one of them, its step has nothing left to do.
+// removed one of them, its step has nothing left to do. Other settings of the
+// subnet can change meanwhile. They are no part of what was approved, and an
+// address must not stay on hold for ever because of them.
 func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 	r := p.Retirement
-	if r == nil || s.Network.DDNS || s.replicaTarget() != p.Secondary || !s.Complete(now) || p.Scope != s.Scope || r.SettingsDigest != s.Network.SettingsDigest {
+	if r == nil || s.Network.DDNS || s.replicaTarget() != p.Secondary || !s.Complete(now) || p.Scope != s.Scope {
 		return 0, ErrDrift
 	}
 	f, err := r.Forward.Match(s.Records)

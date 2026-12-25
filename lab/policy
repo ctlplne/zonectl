@@ -193,7 +193,9 @@ zonectl record publish rec-soon-002 "$(revision rec-soon-002)" >/dev/null
 zonectl explain soon.lab.test >/run/positive
 jq -e '.Result|test("get: no such name. The authoritative server already says 192.0.2.46. An older answer in the cache ends by")' /run/negative >/dev/null || { jq . /run/negative; exit 1; }
 jq -e '.Result|test("get: 192.0.2.46. The authoritative server already says no such name. An older answer in the cache ends by")' /run/positive >/dev/null || { jq . /run/positive; exit 1; }
-echo 'PASS explanations named an older negative and an older positive answer in the cache, and when to look again'
+zonectl forget soon.lab.test | jq -e '.Entries>0' >/dev/null
+explained 'Clients of this site get: no such name' soon.lab.test
+echo 'PASS explanations named an older negative and an older positive answer in the cache, and when to look again. An operator cleared the second one, and clients got the present answer at once'
 INNER
 docker exec "$server" cat /run/explained | ruby api/response.rb explain
 docker exec "$server" cat /run/checked | ruby api/response.rb record

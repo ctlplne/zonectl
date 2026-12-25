@@ -75,7 +75,7 @@ func TestRecordChangeLifecycle(t *testing.T) {
 	if l := b.recordList("client"); !l.Writes || len(l.Requests) != 0 || l.Next != "Nothing is waiting for you." {
 		t.Fatalf("%+v", l)
 	}
-	if r.Total != 4 || r.Sets[0].Name == "" || r.Sets[2].Keeper != "the DNS server" {
+	if r.Total != 8 || r.Sets[0].Name == "" || r.Sets[6].Keeper != "the DNS server" || len(r.Problems) != 0 {
 		t.Fatalf("%+v", r)
 	}
 	for _, path := range []string{"records", "recordchanges"} {

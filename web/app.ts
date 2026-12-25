@@ -911,14 +911,20 @@ type SetState={TTL:number,Values:string[]}
 type RecordSet={Zone:string,Name:string,Type:string,Before?:SetState,After?:SetState}
 type RecordChange={ID:string,Revision:string,Reason:string,State:string,Requester:string,Approver:string,Proposed:string,Undoes?:string,Until?:string,Ends?:string,Prolongs?:string,Sets:RecordSet[],Notes:string[],Views:string[],Published?:string,CacheUntil?:string,Answer?:string,May:string[],Next:string,Answers:{Server:string,Name:string,Type:string,State:string,Values:string[],TTL:number,Problem?:string}[]}
 type RecordList={Requests:RecordChange[],Writes:boolean,Next:string}
-type ZoneList={Checked:string,Total:number,Matches:number,Sets:{Name:string,Shown:string,Type:string,TTL:number,Values:string[],Keeper:string}[]}
+type ZoneList={Checked:string,Total:number,Matches:number,Sets:{Name:string,Shown:string,Type:string,TTL:number,Values:string[],Keeper:string,General?:boolean}[],Problems?:string[]} // a worker of an earlier version sends neither
 const recordCall=(Action:string,x:{ID?:string,Of?:string,Rows?:string,Revision?:string,Reason?:string,Until?:string}={})=>api('records',JSON.stringify({Action,ID:'',Of:'',Rows:'',Revision:'',Reason:'',Until:'',...x})) as Promise<RecordChange>
 let recordSheet='',recordID='',recordUntil='',recordSequence=0
 const undoIDs=new Map<string,string>() // a repeated click asks for nothing new
 const recentRecords=new Set<string>() // what this person just did stays in view
 let policyZone=''
-// A rule is about a name of others. Its place in the policy zone helps nobody.
-const recordName=(s:{Name:string,Type:string})=>s.Type==='POLICY'&&policyZone&&s.Name.endsWith('.'+policyZone)?s.Name.slice(0,-policyZone.length-1):s.Name
+// These types are settings of a server. They have no lifetime.
+const settingTypes=['ACCESS','FORWARD','DHCP']
+// A rule is about a name of others, and a setting belongs to a server. The place
+// where zonectl keeps them helps nobody.
+function recordName(s:{Name:string,Type:string}){
+ const tail=s.Type==='POLICY'&&policyZone?'.'+policyZone:s.Type==='DHCP'?'.dhcp.':s.Type==='ACCESS'?'.':''
+ return tail&&s.Name.endsWith(tail)?s.Name.slice(0,-tail.length):s.Name
+}
 function resetRecords(){
  recordSequence++
  recordSheet=''
@@ -929,19 +935,27 @@ function resetRecords(){
  chooseRecordAction()
 }
 type Explained={Name:string,Type:string,Result:string,Checked:string,Steps:{Part:string,Text:string}[]}
-let explainSequence=0
+let explainSequence=0,canForget=false
 el('explain-form').onsubmit=e=>{
  e.preventDefault()
- const data=new FormData(el('explain-form') as HTMLFormElement),sequence=++explainSequence,q=new URLSearchParams()
- for(const k of ['name','type','from']){const v=String(data.get(k)??'').trim();if(v)q.set(k,v)}
+ const form=el('explain-form') as HTMLFormElement,type=form.elements.namedItem('type') as HTMLSelectElement
+ // Only a device has such an identifier.
+ if(/^([0-9a-f]{2}[:-]){2,}[0-9a-f]{2}$/i.test(String(new FormData(form).get('name')??'').trim()))type.value='DHCP'
+ const data=new FormData(form),device=type.value==='DHCP',sequence=++explainSequence,q=new URLSearchParams()
+ for(const k of device?['name','type']:['name','type','from']){const v=String(data.get(k)??'').trim();if(v)q.set(k,v)}
  void once(submitter(e),async()=>{
   el('explain-steps').replaceChildren()
-  el('explain-result').textContent='Asking the resolver and the zones.'
+  el('explain-forget').replaceChildren()
+  el('explain-result').textContent=device?'Asking the DHCP server and the zones.':'Asking the resolver and the zones.'
   try{
    const x=await api('explain?'+q) as Explained
    if(sequence!==explainSequence)return
    el('explain-result').textContent=x.Name+' '+x.Type+'. '+x.Result
    table('explain-steps',['Part','What it does here'],x.Steps.map(s=>[s.Part,s.Text]))
+   if(!device&&person.Role==='operator'&&canForget)el('explain-forget').append(button('Clear '+x.Name+' from the cache of the resolver',undefined,b=>act(b,async()=>{
+    const done=await api('forget',JSON.stringify({Name:x.Name})) as {Next:string}
+    return done.Next
+   },async()=>form.requestSubmit())))
   }catch(err){if(sequence===explainSequence)fail(err,'explain-result')}
  })
 }
@@ -1033,16 +1047,16 @@ el('records-find').onsubmit=e=>{
   el('records-status').textContent='Reading both zones.'
   try{
    const z=await api('records'+(term?'?q='+encodeURIComponent(term):'')) as ZoneList
-   el('records-status').textContent=z.Matches+' of '+z.Total+' record sets'+(term?' match '+term:'')+(z.Sets.length<z.Matches?', and the first '+z.Sets.length+' are shown':'')+'. Read '+z.Checked+'.'
+   el('records-status').textContent=z.Matches+' of '+z.Total+' record sets'+(term?' match '+term:'')+(z.Sets.length<z.Matches?', and the first '+z.Sets.length+' are shown':'')+'. Read '+z.Checked+'.'+(z.Problems??[]).map(p=>' '+p).join('')
    if(!z.Sets.length)return
-   table('records-list',['Record','Lifetime','Values','Kept by','Change'],z.Sets.map(s=>[s.Shown+(s.Shown===s.Name||s.Type==='POLICY'?'':'\n'+s.Name),s.TTL+' s',s.Type+'\n'+s.Values.join('\n'),s.Keeper||'Record changes','']))
+   table('records-list',['Record','Lifetime','Values','Kept by','Change'],z.Sets.map(s=>[s.Shown+(s.Shown===s.Name||s.Type==='POLICY'||settingTypes.includes(s.Type)?'':'\n'+s.Name),settingTypes.includes(s.Type)?'':s.TTL+' s',s.Type+'\n'+s.Values.join('\n'),s.Keeper||(s.General?'General settings of the DHCP server. A change here applies to this site only':'Record changes'),'']))
    if(el('records-panel').hidden)return
    const rows=el('records-list').querySelectorAll<HTMLTableRowElement>('tbody tr')
    z.Sets.forEach((s,i)=>{
     if(s.Keeper)return
     const b=button('Change',undefined,()=>{
      const form=(el('records-change') as HTMLFormElement).elements
-     for(const [name,value] of Object.entries({action:'set',name:s.Name,type:s.Type,ttl:String(s.TTL),value:s.Values.join('\n')}))(form.namedItem(name) as HTMLInputElement).value=value
+     for(const [name,value] of Object.entries({action:'set',name:recordName(s),type:s.Type,ttl:settingTypes.includes(s.Type)?'':String(s.TTL),value:s.Values.join('\n')}))(form.namedItem(name) as HTMLInputElement).value=value
      chooseRecordAction()
      ;(el('records-panel') as HTMLDetailsElement).open=true
      ;(form.namedItem('value') as HTMLElement).focus()
@@ -1052,6 +1066,12 @@ el('records-find').onsubmit=e=>{
    })
   }catch(err){fail(err,'records-status')}
  })
+}
+for(const [id,type] of [['find-dhcp','DHCP'],['find-forward','FORWARD']]){
+ el(id).onclick=()=>{
+  input('records-term').value=type
+  ;(el('records-find') as HTMLFormElement).requestSubmit()
+ }
 }
 function chooseRecordAction(){
  const form=(el('records-change') as HTMLFormElement).elements,value=form.namedItem('value') as HTMLTextAreaElement
@@ -1545,9 +1565,13 @@ function dress(user:any){
  el('ipv6').hidden=!user.IPv6
  el('identifier').textContent=user.Identifier
  policyZone=user.Policy??''
- el('records-hint').hidden=!user.Policy&&!user.Access
- el('records-hint').textContent=[user.Policy?'To block or allow a name of others, choose the type POLICY and one of the values block, empty, allow, drop, tcp or redirect ADDRESS.':'',user.Access?'To change who may ask the resolver, choose the name resolver, the type ACCESS and a network as value.':''].filter(Boolean).join(' ')
- for(const [on,type] of [[user.Policy,'POLICY'],[user.Access,'ACCESS']] as const){
+ canForget=!!user.Access
+ el('records-hint').hidden=!user.Policy&&!user.Access&&!user.DHCP
+ for(const [id,on] of [['find-dhcp',user.DHCP],['find-forward',user.Access]] as const)el(id).hidden=!on
+ el('records-hint').textContent=[user.Policy?'To block or allow a name of others, choose the type POLICY and one of the values block, empty, allow, drop, tcp or redirect ADDRESS.':'',user.Access?'To change who may ask the resolver, choose the name resolver, the type ACCESS and a network as value.':'',
+  user.Forwarding?'To let the resolver ask certain servers for a zone, choose the type FORWARD and values such as authority ADDRESS or resolver ADDRESS.':'',
+  user.DHCP?'To change what devices get, find the DHCP settings above and choose Change. A new option has the type DHCP and its name in Kea, such as ntp-servers.':''].filter(Boolean).join(' ')
+ for(const [on,type] of [[user.Policy,'POLICY'],[user.Access,'ACCESS'],[user.Forwarding,'FORWARD'],[user.DHCP,'DHCP']] as const){
   const list=el('record-types'),old=[...list.querySelectorAll('option')].find(o=>o.value===type)
   if(on&&!old)list.append(new Option(type,type))
   if(!on)old?.remove()

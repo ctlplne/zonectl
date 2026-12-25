@@ -11,11 +11,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,9 +28,10 @@ import (
 	"zonectl/internal/store"
 )
 
-// Record changes set, extend or remove ordinary DNS records of a site. One
-// person asks, another approves exactly the listed sets, and an operator
-// publishes them. Names of devices stay with their own changes.
+// Record changes set, extend or remove ordinary DNS records of a site, and in the
+// same way a few settings of the resolver and the DHCP server. One person asks,
+// another approves exactly the listed sets, and an operator publishes them. Names
+// of devices stay with their own changes.
 
 const (
 	shownSets    = 500
@@ -40,9 +44,12 @@ type recordSet struct {
 	TTL              uint32
 	Values           []string
 	Keeper           string // who decides about this set. Empty if a record change can
+	// General marks a setting of the whole DHCP server. A change here gives this
+	// subnet a value of its own.
+	General bool
 }
 type recordAnswer struct {
-	Server string // authority, secondary or resolver, with its address
+	Server string // authority, secondary or resolver with its address, or DHCP server
 	provider.SetAnswer
 }
 type recordRequest struct {
@@ -56,6 +63,7 @@ type recordReport struct {
 	Zones          []string
 	Total, Matches int
 	Sets           []recordSet // up to 500 of the matches
+	Problems       []string    // settings that could not be read and are missing here
 }
 type recordList struct {
 	Requests []recordRequest
@@ -67,6 +75,9 @@ type recordList struct {
 type recordState struct {
 	rules   ddi.RecordRules
 	changes []ddi.RecordChange
+	// waiting are device requests without any write so far, and running those that
+	// stopped between two writes. Both rest on the DHCP settings as they are.
+	waiting, running []string
 }
 
 func (st recordState) change(id string) (ddi.RecordChange, bool) {
@@ -77,9 +88,16 @@ func (st recordState) change(id string) (ddi.RecordChange, bool) {
 	return st.changes[i], true
 }
 
-// readRecords reads both zones now, and what zonectl itself keeps in them.
+// readRecords reads both zones and the settings now, and what zonectl itself
+// keeps in them.
 func (s *Server) readRecords(ctx context.Context) (recordState, error) {
-	st := recordState{rules: ddi.RecordRules{Policy: s.Provider.Policy, Scope: s.Provider.Scope, Held: map[string]string{}, Writes: s.Provider.WritesRecord, Public: s.Provider.Public(), Plain: s.Provider.PlainNames()}}
+	p := s.Provider
+	st := recordState{rules: ddi.RecordRules{Policy: p.Policy, Scope: p.Scope, Held: map[string]string{}, Writes: p.WritesRecord, Public: p.Public(), Plain: p.PlainNames(), Resolver: p.Resolver}}
+	for _, server := range []string{p.Authority, p.Secondary, p.Resolver} {
+		if at, err := netip.ParseAddrPort(server); err == nil {
+			st.rules.Servers = append(st.rules.Servers, at.Addr().String())
+		}
+	}
 	err := s.DB.Do(ctx, false, func(t *store.Tx) error {
 		work, e := s.work(t)
 		if e != nil {
@@ -90,6 +108,12 @@ func (s *Server) readRecords(ctx context.Context) (recordState, error) {
 				why := "the device change " + j.Plan.ID
 				st.rules.Held[j.Plan.Claim.Name] = why
 				st.rules.Held[reverseName(j.Plan.Claim.Address)] = why
+			}
+			switch j.State {
+			case "proposed", "approved":
+				st.waiting = append(st.waiting, j.Plan.ID)
+			case "reserving", "persisting", "publishing-A", "publishing-PTR":
+				st.running = append(st.running, j.Plan.ID)
 			}
 		}
 		values, e := t.Challenges()
@@ -107,7 +131,14 @@ func (s *Server) readRecords(ctx context.Context) (recordState, error) {
 	if err != nil {
 		return st, errors.New("the history cannot be read")
 	}
-	st.rules.Records, err = s.Provider.RecordZones(ctx)
+	var settings provider.Settings
+	var wait sync.WaitGroup
+	wait.Go(func() { settings = p.Settings(ctx) })
+	st.rules.Records, err = p.RecordZones(ctx)
+	wait.Wait()
+	st.rules.Records = append(st.rules.Records, settings.Records...)
+	st.rules.DHCP, st.rules.Unread, st.rules.Own = settings.DHCP, settings.Problems, ddi.Forwarded(st.changes)
+	st.rules.DHCP.Delegated = s.Delegated
 	return st, err
 }
 
@@ -206,25 +237,36 @@ func (s *Server) records(ctx context.Context, w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) recordReport(st recordState, q string) recordReport {
-	out := recordReport{Checked: time.Now().UTC(), Zones: []string{s.Provider.Scope.Zone, s.Provider.Scope.Reverse}, Total: len(st.rules.Records), Sets: []recordSet{}}
+	out := recordReport{Checked: time.Now().UTC(), Zones: []string{s.Provider.Scope.Zone, s.Provider.Scope.Reverse}, Sets: []recordSet{}, Problems: []string{}}
 	if st.rules.Policy != "" {
 		out.Zones = append(out.Zones, st.rules.Policy)
 	}
+	for _, typ := range slices.Sorted(maps.Keys(st.rules.Unread)) {
+		out.Problems = append(out.Problems, "Settings of type "+typ+" could not be read. "+sentence(st.rules.Unread[typ]))
+	}
 	dynamic := st.rules.Dynamic()
 	term := strings.ToLower(q)
-	for _, x := range st.rules.Records {
-		shown := ddi.Readable(x.Name)
-		if x.Type == ddi.PolicyType {
-			shown = ddi.Readable(strings.TrimSuffix(ddi.Trigger(x.Zone, x.Name), "."))
-		}
+	add := func(x ddi.Record, keeper string, general bool) {
+		out.Total++
+		shown := ddi.Shown(x.Name, x.Type, st.rules.Policy)
 		if term != "" && !strings.EqualFold(x.Type, q) && !slices.ContainsFunc(append([]string{x.Name, shown}, x.Values...), func(v string) bool { return strings.Contains(strings.ToLower(v), term) }) {
-			continue
+			return
 		}
 		out.Matches++
-		out.Sets = append(out.Sets, recordSet{x.Zone, x.Name, x.Type, shown, x.TTL, append([]string{}, x.Values...), st.rules.Keeper(x, dynamic)})
+		out.Sets = append(out.Sets, recordSet{x.Zone, x.Name, x.Type, shown, x.TTL, append([]string{}, x.Values...), keeper, general})
+	}
+	own := map[string]bool{}
+	for _, x := range st.rules.Records {
+		own[x.Name] = own[x.Name] || x.Type == ddi.DHCPType
+		add(x, st.rules.Keeper(x, dynamic), false)
+	}
+	for name, value := range st.rules.DHCP.General {
+		if full := name + "." + ddi.DHCPZone; !own[full] {
+			add(ddi.Record{Zone: ddi.DHCPZone, Name: full, Type: ddi.DHCPType, Values: []string{value}}, st.rules.DHCP.Fixed, true)
+		}
 	}
 	slices.SortStableFunc(out.Sets, func(a, b recordSet) int {
-		return cmp.Or(cmp.Compare(a.Zone, b.Zone), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Type, b.Type))
+		return cmp.Or(cmp.Compare(a.Zone, b.Zone), cmp.Compare(a.Shown, b.Shown), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Type, b.Type))
 	})
 	out.Sets = out.Sets[:min(len(out.Sets), shownSets)]
 	return out
@@ -288,11 +330,11 @@ func (s *Server) recordRequest(c ddi.RecordChange, u User) recordRequest {
 		may(u.Role == "operator", "apply")
 		may(u.Role == "approver" || asks && mine, "cancel")
 	case "refused":
-		out.Next = "The DNS provider refused it. Correct the cause and repeat the step, or cancel the change."
+		out.Next = ddi.Sentence(c.Holder()+" refused it") + " Correct the cause and repeat the step, or cancel the change."
 		may(u.Role == "operator", "apply")
 		may(u.Role == "approver" || asks && mine, "cancel")
 	case "published":
-		out.Next = "Published. Caches can still give older answers"
+		out.Next = "Published. " + older(c)
 		if c.CacheUntil != nil {
 			out.Next += " until " + c.CacheUntil.Format(time.RFC3339)
 		}
@@ -301,6 +343,12 @@ func (s *Server) recordRequest(c ddi.RecordChange, u User) recordRequest {
 		may(asks, "undo")
 	case "verified":
 		out.Next = "The authoritative servers and the resolver answer as approved."
+		if ddi.Setting(c.Sets[0].Type) && c.Holder() != "one of the servers" {
+			out.Next = ddi.Sentence(c.Holder() + " works with the approved settings")
+		}
+		if older := older(c); older != caches && c.CacheUntil != nil && time.Now().Before(*c.CacheUntil) {
+			out.Next += " " + older + " until " + c.CacheUntil.Format(time.RFC3339) + "."
+		}
 		if c.Until != nil {
 			out.Next += " zonectl takes it back at " + c.Until.Format(time.RFC3339) + ", unless someone extends or ends it earlier."
 		}
@@ -314,6 +362,16 @@ func (s *Server) recordRequest(c ddi.RecordChange, u User) recordRequest {
 		}
 	}
 	return out
+}
+
+const caches = "Caches can still give older answers"
+
+// older tells who can still have what was there before a change.
+func older(c ddi.RecordChange) string {
+	if slices.ContainsFunc(c.Sets, func(x ddi.SetChange) bool { return x.Type == ddi.DHCPType }) {
+		return "Devices that already have an address can keep the older settings"
+	}
+	return caches
 }
 
 // lateWrite is longer than any provider call can last.
@@ -381,6 +439,9 @@ func (s *Server) askRecords(ctx context.Context, u User, a recordAsk) (out recor
 			return out, "Only a published record change can be taken back.", nil
 		}
 		back := ddi.Reverse(old.Sets)
+		if e := st.rules.Known(back); e != nil {
+			return out, sentence(e.Error()), nil
+		}
 		if left, e := ddi.Remaining(back, st.rules.Records); e != nil || len(left) != len(back) {
 			return out, "Someone changed one of these record sets after " + of + ". Ask for a new change with the values you want.", nil
 		}
@@ -398,7 +459,7 @@ func (s *Server) askRecords(ctx context.Context, u User, a recordAsk) (out recor
 	if bad != nil {
 		return out, sentence(bad.Error()), nil
 	}
-	c.Views = s.besides(c, st.changes)
+	c.Views = append(s.besides(c, st.changes), s.disturbed(ctx, st, c.Sets)...)
 	if action == "preview" {
 		c.Proposed = time.Now().UTC()
 		c.Views = append(c.Views, s.otherViews(ctx, namesOf(c))...)
@@ -446,9 +507,37 @@ func (s *Server) besides(c ddi.RecordChange, changes []ddi.RecordChange) []strin
 	return out
 }
 
-// fits asks the name servers of every delegation whose DS records change. A list
-// that fits no key there would cut off the whole domain.
+// disturbed tells what other DHCP settings mean for the devices of this site now.
+func (s *Server) disturbed(ctx context.Context, st recordState, sets []ddi.SetChange) []string {
+	out := []string{}
+	sets = slices.DeleteFunc(slices.Clone(sets), func(c ddi.SetChange) bool { return c.Type != ddi.DHCPType })
+	if len(sets) > 0 && len(st.waiting) > 0 {
+		out = append(out, "These device requests rest on the present settings. Someone has to ask for them again afterwards: "+firstOf(st.waiting)+".")
+	}
+	if slices.ContainsFunc(sets, func(c ddi.SetChange) bool { return c.Name == ddi.PoolName+"."+ddi.DHCPZone && c.Before != nil }) {
+		if leases, err := s.Provider.Leases(ctx); err != nil {
+			out = append(out, "The leases could not be read, so nobody knows how many devices would get another address.")
+		} else if text := st.rules.Leaving(sets, leases, time.Now()); text != "" {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+// fits lets the servers judge what only they can. It asks the name servers of
+// every delegation whose DS records change, because a list that fits no key there
+// would cut off the whole domain. The DHCP server tests its new settings.
 func (s *Server) fits(ctx context.Context, r ddi.RecordRules, sets []ddi.SetChange) error {
+	dhcp := slices.DeleteFunc(slices.Clone(sets), func(c ddi.SetChange) bool { return c.Type != ddi.DHCPType })
+	if left, err := ddi.Remaining(dhcp, r.Records); err == nil && len(left) > 0 {
+		writer, err := s.Provider.Writer(s.Execution)
+		if err == nil {
+			err = writer.Try(ctx, left)
+		}
+		if err != nil {
+			return errors.New("the DHCP server did not pass a test of these settings. " + sentence(err.Error()))
+		}
+	}
 	for _, c := range sets {
 		if c.Type != "DS" || c.After == nil {
 			continue
@@ -492,6 +581,10 @@ func (s *Server) decideRecords(ctx context.Context, u User, action, id, revision
 	if problem != "" {
 		return out, problem, nil
 	}
+	// A request that wrote nothing can be cancelled without looking at any server.
+	if e := st.rules.Known(c.Sets); e != nil && (action == "approve" || c.Sent != nil) {
+		return out, sentence(e.Error()), nil
+	}
 	left, changed := ddi.Remaining(c.Sets, st.rules.Records)
 	if action == "approve" && c.Until != nil && !time.Now().Before(*c.Until) {
 		return out, endPassed, nil
@@ -502,7 +595,7 @@ func (s *Server) decideRecords(ctx context.Context, u User, action, id, revision
 		}
 	} else if action == "approve" {
 		if changed != nil || len(left) != len(c.Sets) {
-			return out, "The zone changed after this request was made. Cancel it and ask again.", nil
+			return out, map[bool]string{false: "The zone", true: "One of these settings"}[ddi.Setting(c.Sets[0].Type)] + " changed after this request was made. Cancel it and ask again.", nil
 		}
 		notes, bad := st.rules.Check(c.Sets)
 		if bad == nil {
@@ -562,7 +655,8 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 		return "Another writer is active. Try again in a moment.", nil
 	}
 	note := s.notesAt(s.Execution.Lock)
-	for range 10 { // up to four places, each written and read again
+	saved := false // the DHCP server keeps its new settings for its next start
+	for range 10 { // up to five places, each written and read again
 		if !s.Provider.CaughtUp(ctx, transferWait) {
 			return behindText, nil
 		}
@@ -572,6 +666,9 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 		}
 		// Keys can change after the approval, so ask again before the write.
 		if c, ok := st.change(id); ok && !c.Live() {
+			if e := st.rules.Known(c.Sets); e != nil {
+				return sentence(e.Error()), nil
+			}
 			if left, e := ddi.Remaining(c.Sets, st.rules.Records); e == nil && len(left) > 0 {
 				if e = s.fits(ctx, st.rules, left); e != nil {
 					return sentence(e.Error()), nil
@@ -591,7 +688,7 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 		}
 		var next []ddi.SetChange
 		var mark store.Mark
-		done := false
+		done, save := false, false
 		err = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			list, e := t.RecordChanges()
 			if e != nil {
@@ -625,8 +722,19 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 				problem = sentence(changed.Error())
 				return nil
 			}
+			// The DHCP server uses new settings at once and has to keep them as well,
+			// also if a later part of this change cannot go on.
+			dhcp := func(x ddi.SetChange) bool { return x.Type == ddi.DHCPType }
+			if !saved && c.Prolongs == "" && slices.ContainsFunc(c.Sets, dhcp) && !slices.ContainsFunc(left, dhcp) {
+				save = true
+				if e = t.Append(actor, "record-dispatch", rand.Text(), map[string]any{"ID": id, "Revision": revision, "Records": []string{"the DHCP settings for the next start"}}); e != nil {
+					return e
+				}
+				mark, e = t.Mark()
+				return e
+			}
 			if len(left) == 0 {
-				until := time.Now().UTC().Add(ddi.Longest(c.Sets, st.rules.Negative()))
+				until := time.Now().UTC().Add(max(ddi.Longest(c.Sets, st.rules.Negative()), st.rules.Learned(c.Sets)))
 				done = true
 				return t.Append(actor, "record-published", "record-published/"+id, ddi.RecordChange{ID: id, Revision: revision, CacheUntil: &until})
 			}
@@ -644,6 +752,10 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 					problem = otherMeaning
 					return nil
 				}
+			}
+			if left[0].Type == ddi.DHCPType && len(st.running) > 0 {
+				problem = "The device change " + st.running[0] + " stopped partway and rests on the present DHCP settings. Finish it first."
+				return nil
 			}
 			sets := []string{}
 			for _, x := range left {
@@ -667,6 +779,13 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 		if note.write(mark) != nil {
 			return noteFailed, nil
 		}
+		if save {
+			if e := writer.Persist(ctx); e != nil {
+				return "The DHCP server uses the new settings, but could not keep them for its next start. Correct the cause and repeat the step. " + sentence(e.Error()), nil
+			}
+			saved = true
+			continue
+		}
 		err = writer.ChangeSets(ctx, next)
 		var no provider.Refusal
 		switch {
@@ -675,16 +794,20 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 				return t.Append(actor, "record-refused", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Answer": no.Reason})
 			})
 			if e != nil {
-				return "", errors.New("the DNS provider refused this step, and that cannot be stored")
+				return "", errors.New("a server refused this step, and that cannot be stored")
 			}
-			return "The DNS provider refused this step and stored nothing of it. " + sentence(no.Reason), nil
+			who := ddi.Holder(next[0].Type)
+			if next[0].Type == ddi.ForwardType {
+				return ddi.Sentence(who+" refused this step") + " " + sentence(no.Reason), nil
+			}
+			return ddi.Sentence(who+" refused this step and stored nothing of it") + " " + sentence(no.Reason), nil
 		case errors.Is(err, provider.ErrPrerequisite):
-			return "Someone else changed the zone at this moment. Nothing was overwritten. Repeat the step, which compares again first.", nil
+			return "Someone else made a change at this moment. Nothing was overwritten. Repeat the step, which compares again first.", nil
 		case err != nil:
-			return "The DNS provider gave no clear answer. Repeat the step. It checks first what arrived. " + sentence(err.Error()), nil
+			return ddi.Sentence(ddi.Holder(next[0].Type)+" gave no clear answer") + " Repeat the step. It checks first what arrived. " + sentence(err.Error()), nil
 		}
 	}
-	return "The zones do not show the change after it was sent. Compare them at the DNS provider, then repeat the step.", nil
+	return "The servers do not show the change after it was sent. Compare them, then repeat the step.", nil
 }
 
 // checkRecords asks the servers as clients do. The change counts as verified
@@ -701,17 +824,19 @@ func (s *Server) checkRecords(ctx context.Context, u User, id, revision string) 
 	case c.State != "published" && c.State != "verified":
 		return out, "This record change is " + c.State + ", so there is nothing to check yet.", nil
 	}
-	if left, e := ddi.Remaining(c.Sets, st.rules.Records); e != nil || len(left) > 0 {
-		return out, "Someone changed one of these record sets after it was published. Compare them at the DNS provider.", nil
+	if e := st.rules.Known(c.Sets); e != nil {
+		return out, sentence(e.Error()), nil
 	}
-	want := st.rules.Expected(c.Sets)
+	if left, e := ddi.Remaining(c.Sets, st.rules.Records); e != nil || len(left) > 0 {
+		return out, "Someone changed one of these record sets after it was published. Compare them at " + c.Holder() + ".", nil
+	}
 	answers, waiting := []recordAnswer{}, []string{}
-	ask := func(role, server string) {
-		if server == "" {
+	ask := func(role, server string, want []ddi.SetChange) {
+		if server == "" && role != dhcpRole || len(want) == 0 {
 			return
 		}
 		for i, a := range s.Provider.Seen(ctx, want, server) {
-			answers = append(answers, recordAnswer{role + " " + server, a})
+			answers = append(answers, recordAnswer{strings.TrimSpace(role + " " + server), a})
 			// A resolver asks the other side of a delegation, which can still be
 			// missing or can name its servers itself.
 			if t := want[i].Type; role == "resolver" && (t == "NS" || t == "DS") && (a.State == "other" || a.State == "none") {
@@ -721,21 +846,24 @@ func (s *Server) checkRecords(ctx context.Context, u User, id, revision string) 
 				if s.policySettled(ctx, c, st.rules) {
 					continue
 				}
-				waiting = append(waiting, a.Name+" "+a.Type+" at the "+role)
+				waiting = append(waiting, want[i].Label()+" at the "+role)
 				continue
 			}
 			if a.State != "new" {
-				waiting = append(waiting, a.Name+" "+a.Type+" at the "+role)
+				waiting = append(waiting, want[i].Label()+" at the "+role)
 			}
 		}
 	}
-	all := want
-	want = slices.DeleteFunc(slices.Clone(all), func(x ddi.SetChange) bool { return x.Type == ddi.AccessType })
-	ask("authority", s.Provider.Authority)
-	want = slices.DeleteFunc(slices.Clone(want), func(x ddi.SetChange) bool { return x.Type == ddi.PolicyType })
-	ask("secondary", s.Provider.Secondary)
-	want = st.rules.Decide(all, true)
-	ask("resolver", s.Provider.Resolver)
+	all := st.rules.Expected(c.Sets)
+	of := func(list []ddi.SetChange, types ...string) []ddi.SetChange {
+		return slices.DeleteFunc(slices.Clone(list), func(x ddi.SetChange) bool {
+			return !slices.Contains(types, cmp.Or(map[bool]string{true: x.Type}[ddi.Setting(x.Type)], "record"))
+		})
+	}
+	ask("authority", s.Provider.Authority, of(all, "record", ddi.PolicyType))
+	ask("secondary", s.Provider.Secondary, of(all, "record"))
+	ask("resolver", s.Provider.Resolver, of(st.rules.Decide(all, true), "record", ddi.PolicyType, ddi.AccessType, ddi.ForwardType))
+	ask(dhcpRole, "", of(all, ddi.DHCPType))
 	if len(waiting) == 0 && c.State == "published" {
 		err = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			list, e := t.RecordChanges()
@@ -764,6 +892,8 @@ func (s *Server) checkRecords(ctx context.Context, u User, id, revision string) 
 	}
 	return out, "", nil
 }
+
+const dhcpRole = "DHCP server"
 
 // PowerDNS Recursor repeats a blocked answer for up to a minute from its packet
 // cache, also after it has loaded another policy.

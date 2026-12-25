@@ -80,16 +80,19 @@ level=$(systemd-analyze security --no-pager zonectl | tail -1 | grep -o '[0-9][0
 awk -v x="$level" 'BEGIN{exit !(x<2)}'
 echo "PASS the service has no rights of an administrator, writes only to its own folder, and systemd rates its exposure $level of 10"
 
+begin=$(date +%s)
 kill -KILL "$pid"
-for i in $(seq 1 30); do if test "$(systemctl show -P NRestarts zonectl)" = 1 && zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+for i in $(seq 1 60); do if test "$(systemctl show -P NRestarts zonectl)" = 1 && zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
 test "$(systemctl show -P NRestarts zonectl)" = 1
+took=$(( $(date +%s)-begin ))
+test "$took" -le 30 || { echo "the service was back only after $took s, more than 30"; exit 1; }
 zonectl history | sha256sum | cmp - /root/history
 begin=$(date +%s)
 systemctl stop zonectl
 test "$(( $(date +%s)-begin ))" -lt 15
 test "$(systemctl show -P Result zonectl)" = success
 journalctl -u zonectl --no-pager -o cat | tail -5 | grep -q '"msg":"stopping"'
-echo 'PASS systemd restarted a killed service, and a stop was clean'
+echo "PASS systemd restarted a killed service, which worked again after $took s, and a stop was clean"
 INNER
 docker stop -t 10 "$db" >/dev/null
 docker exec "$machine" systemctl start zonectl

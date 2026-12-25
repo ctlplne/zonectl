@@ -187,6 +187,8 @@ paths:
                   Tickets: {type: boolean, description: A ticket system is connected}
                   Policy: {type: string, description: Response policy zone of the resolver or an empty string}
                   Access: {type: boolean, description: zonectl can change who may ask the resolver}
+                  Forwarding: {type: boolean, description: zonectl can change which servers the resolver asks for a zone}
+                  DHCP: {type: boolean, description: 'Pools, times and options of the subnet change like records'}
                   Identifier: {type: string, enum: [MAC address, DUID], description: What identifies a device at this site}
                   Templates:
                     type: array
@@ -585,7 +587,7 @@ paths:
   /records:
     get:
       operationId: records
-      summary: The record sets of both zones as the DNS server has them now
+      summary: The record sets of both zones and the settings of the resolver and the DHCP server as they are now
       parameters:
         - name: q
           in: query
@@ -600,7 +602,7 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [Checked, Zones, Total, Matches, Sets]
+                required: [Checked, Zones, Total, Matches, Sets, Problems]
                 properties:
                   Checked: {type: string, format: date-time}
                   Zones: {type: array, items: {type: string}}
@@ -611,7 +613,7 @@ paths:
                     items:
                       type: object
                       additionalProperties: false
-                      required: [Zone, Name, Type, Shown, TTL, Values, Keeper]
+                      required: [Zone, Name, Type, Shown, TTL, Values, Keeper, General]
                       properties:
                         Zone: {type: string}
                         Name: {type: string}
@@ -620,6 +622,8 @@ paths:
                         TTL: {type: integer, minimum: 0}
                         Values: {type: array, items: {type: string}}
                         Keeper: {type: string, description: Who decides about this set. Empty if a record change can}
+                        General: {type: boolean, description: A setting of the whole DHCP server. A change gives this subnet a value of its own}
+                  Problems: {type: array, items: {type: string}, description: Settings that could not be read and are missing here}
         default: {$ref: '#/components/responses/Error'}
     post:
       operationId: record
@@ -637,7 +641,7 @@ paths:
                 Action: {type: string, enum: [preview, propose, approve, apply, check, undo, cancel]}
                 ID: {type: string, description: Your ID for the request, with 8 to 80 letters, digits, hyphens or underscores. Empty for a preview}
                 Of: {type: string, description: The published change to take back for undo. Empty otherwise}
-                Rows: {type: string, description: 'The record sheet as CSV for preview and propose. The columns are action, name, type, ttl and value, with one value in each line. The action is set, add, remove or delete. The type POLICY is a rule of the response policy zone, with the value block, empty, allow, drop, tcp or redirect and a goal. The type ACCESS with the name resolver lists the networks that may ask the resolver. Empty otherwise'}
+                Rows: {type: string, description: 'The record sheet as CSV for preview and propose. The columns are action, name, type, ttl and value, with one value in each line. The action is set, add, remove or delete. The type POLICY is a rule of the response policy zone, with the value block, empty, allow, drop, tcp or redirect and a goal. The type ACCESS with the name resolver lists the networks that may ask the resolver. The type FORWARD names the servers that the resolver asks for a zone, as authority or resolver and an address. The type DHCP is a setting of the subnet, with the name pool, prefix-pool, lease-time, renew-time, rebind-time, preferred-time or an option. Empty otherwise'}
                 Revision: {type: string, description: Revision of the request for approve, apply, check and cancel. Empty otherwise}
                 Reason: {type: string, maxLength: 500, description: 'Needed to propose, undo and cancel'}
                 Until: {type: string, description: 'For preview and propose. A UTC time within two years at which zonectl takes the change back by itself. The approval covers this end. With a sheet that changes nothing it moves the end of an earlier change. Empty for no end'}
@@ -687,11 +691,11 @@ paths:
   /explain:
     get:
       operationId: explain
-      summary: What a client of this site gets for a name now, and which part decides
-      description: Asks the resolver, and for names of this site the authoritative server. Reads the zones, the response policy and the access list. Changes nothing.
+      summary: What a client of this site gets for a name now, or which address and options a device gets, and which part decides
+      description: Asks the resolver, and for names of this site the authoritative server. Reads the zones, the response policy, the access list and forwarding. For a device it reads the DHCP server and the zones. Changes nothing.
       parameters:
-        - {name: name, in: query, required: true, schema: {type: string, minLength: 1, maxLength: 253}, description: 'A name, or an address for its PTR record. A single label belongs to the forward zone'}
-        - {name: type, in: query, required: false, schema: {type: string, enum: [A, AAAA, CNAME, MX, TXT, SRV, PTR, NS, CAA]}}
+        - {name: name, in: query, required: true, schema: {type: string, minLength: 1, maxLength: 253}, description: 'A name, or an address for its PTR record. A single label belongs to the forward zone. With the type DHCP the identifier, address or name of a device'}
+        - {name: type, in: query, required: false, schema: {type: string, enum: [A, AAAA, CNAME, MX, TXT, SRV, PTR, NS, CAA, DHCP]}, description: DHCP explains a device. An identifier with colons needs no type}
         - {name: from, in: query, required: false, schema: {type: string}, description: Address of a client}
       responses:
         '200':
@@ -715,8 +719,37 @@ paths:
                       additionalProperties: false
                       required: [Part, Text]
                       properties:
-                        Part: {type: string, enum: [View, Access, Policy, Zone, Forwarding, Answer, Signatures, Authority, Cache]}
+                        Part: {type: string, enum: [View, Access, Policy, Zone, Forwarding, Answer, Signatures, Authority, Cache, Subnet, Address, Lease, Times, Options, Limit, Names]}
                         Text: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /forget:
+    post:
+      operationId: forget
+      summary: Operator takes a name and everything below it out of the cache of the resolver
+      description: Clients then get the present answer at once. No record changes. Needs the API of a PowerDNS Recursor in the site configuration and a write grant. Repeating it is safe.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Name]
+              properties:
+                Name: {type: string, minLength: 1, maxLength: 253, description: A single label belongs to the forward zone}
+      responses:
+        '200':
+          description: How many entries the resolver dropped
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Name, Entries, Next]
+                properties:
+                  Name: {type: string}
+                  Entries: {type: integer, minimum: 0}
+                  Next: {type: string}
         default: {$ref: '#/components/responses/Error'}
   /signing:
     get:

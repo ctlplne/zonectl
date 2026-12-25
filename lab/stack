@@ -1,0 +1,318 @@
+#!/bin/sh
+# One small profile becomes the DNS and DHCP server of a site: `zonectl stack`
+# writes it, its script sets it up on a blank machine with systemd, a device gets
+# its address and name, every service is killed once, and the whole server is lost
+# and brought back from its backup. Run make deb first.
+#
+# The machine is the node image of kind, because it has systemd. The programs, their
+# configuration and their units are those of the Debian 12 packages. Machine and
+# client share only a private link inside an internal network without a way out.
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+package=${ZONECTL_PACKAGE:-build/package}
+(cd "$package" && shasum -a 256 -c SHA256SUMS >/dev/null)
+machine_image=kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+debian=zonectl-lab:dual
+name=zonectl-stack-$$
+server=$name-server
+client=$name-client
+work=build/$name
+mkdir -p "$work"
+cleanup(){
+ docker rm -f -v "$server" "$client" >/dev/null 2>&1 || true
+ docker network rm "$name" >/dev/null 2>&1 || true
+ rm -rf "$work"
+}
+trap cleanup EXIT
+docker network create --driver bridge --internal --ipv6=false --subnet 198.18.213.0/28 --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label org.zonectl.test=stack "$name" >/dev/null
+docker run -d --pull never --name "$client" --label org.zonectl.test=stack --network "$name" --ip 198.18.213.3 --cap-add NET_ADMIN --sysctl net.ipv6.conf.all.disable_ipv6=0 zonectl-lab:bookworm >/dev/null
+
+# The files of the packages, the libraries that their programs load, and what dpkg
+# knows about them. Files of the machine itself stay as they are.
+docker run --rm --pull never --network none "$debian" sh -ec '
+ packages="pdns-server pdns-backend-sqlite3 pdns-recursor kea-common kea-dhcp4-server kea-dhcp6-server sqlite3 postgresql-15 postgresql-client-15 dns-root-data publicsuffix tzdata"
+ { for p in $packages; do dpkg -L "$p"; ls /var/lib/dpkg/info/"$p".* /var/lib/dpkg/info/"$p":* 2>/dev/null || true; done
+   { ls /usr/sbin/pdns_server /usr/bin/pdnsutil /usr/sbin/pdns_recursor /usr/sbin/kea-dhcp4 /usr/sbin/kea-dhcp6 /usr/sbin/kea-lfc /usr/bin/sqlite3 /usr/lib/*/pdns/*.so /usr/lib/*/kea/hooks/*.so /usr/lib/postgresql/15/bin/*; } |
+    xargs ldd 2>/dev/null | awk "\$2==\"=>\" && \$3 ~ /^\\//{print \$3}" | sort -u | while read -r lib; do echo "$lib"; readlink -f "$lib"; done
+ } | sort -u | while read -r path; do if [ -e "$path" ]; then echo "$path"; fi; done >/tmp/list
+ awk -v want="$packages" "BEGIN{RS=\"\";ORS=\"\\n\\n\";n=split(want,w,\" \");for(i=1;i<=n;i++)keep[w[i]]=1} {split(\$0,line,\"\\n\");sub(/^Package: /,\"\",line[1]);if(line[1] in keep)print}" /var/lib/dpkg/status >/tmp/status
+ tar -cf - --no-recursion -C / -T /tmp/list /tmp/status 2>/dev/null' >"$work/packages.tar"
+# This one program insists on exactly its own library.
+docker run --rm --pull never --network none "$debian" sh -ec 'cd /; tar -chf - usr/bin/sqlite3 usr/lib/*/libsqlite3.so.0' >"$work/sqlite.tar"
+
+# machine starts a blank server with these packages and its fixed address.
+machine(){
+ docker run -d --pull never --name "$server" --label org.zonectl.test=stack --privileged --cgroupns=private --network "$name" --ip 198.18.213.2 --tmpfs /run --tmpfs /tmp --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+  --entrypoint sh "$machine_image" -c 'mount --make-rshared /; systemctl mask containerd.service kubelet.service >/dev/null 2>&1; exec /sbin/init' >/dev/null
+ for i in $(seq 1 90); do if docker exec "$server" systemctl is-system-running 2>/dev/null | grep -q 'running\|degraded'; then break; fi; sleep 1; done
+ docker exec -i "$server" tar -C / --skip-old-files -xf - <"$work/packages.tar"
+ docker exec "$server" mkdir /opt/sqlite
+ docker exec -i "$server" tar -C /opt/sqlite -xf - <"$work/sqlite.tar"
+ docker cp -q "$package/zonectl.deb" "$server:/root/zonectl.deb"
+ docker exec -i "$server" sh -es <<'INNER'
+test -z "$(ip -4 route show default; ip -6 route show default)"
+ldconfig
+rm /usr/bin/sqlite3
+printf '#!/bin/sh\nLD_LIBRARY_PATH=$(dirname /opt/sqlite/usr/lib/*/libsqlite3.so.0) exec /opt/sqlite/usr/bin/sqlite3 "$@"\n' >/usr/bin/sqlite3; chmod 755 /usr/bin/sqlite3
+dpkg-query -W -f '${Package}\n' >/tmp/known
+awk 'BEGIN{while((getline x <"/tmp/known")>0)known[x]=1;RS="";ORS="\n\n"} {split($0,line,"\n");sub(/^Package: /,"",line[1]);if(!(line[1] in known))print}' /tmp/status >/tmp/fresh
+{ echo; cat /tmp/fresh; } >>/var/lib/dpkg/status; rm /tmp/status /tmp/known /tmp/fresh
+# What the installation scripts of the packages do.
+for user in pdns _kea postgres; do useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin "$user"; done
+install -d -o pdns -g pdns /var/lib/powerdns
+chown root:pdns /etc/powerdns/pdns.conf; chmod 640 /etc/powerdns/pdns.conf
+for tool in psql createdb pg_dump pg_restore; do ln -sf "/usr/lib/postgresql/15/bin/$tool" "/usr/bin/$tool"; done
+install -d -o postgres -g postgres -m 700 /var/lib/postgresql/data
+(cd /; runuser -u postgres -- /usr/lib/postgresql/15/bin/initdb --locale=C.UTF-8 --auth=peer -D /var/lib/postgresql/data >/dev/null)
+cat >/etc/systemd/system/postgresql.service <<'END'
+[Service]
+User=postgres
+RuntimeDirectory=postgresql
+RuntimeDirectoryMode=0755
+ExecStart=/usr/lib/postgresql/15/bin/postgres -D /var/lib/postgresql/data -c unix_socket_directories=/run/postgresql -c listen_addresses=
+[Install]
+WantedBy=multi-user.target
+END
+dpkg -i /root/zonectl.deb >/dev/null
+systemd-sysusers
+systemctl daemon-reload
+systemctl enable -q --now postgresql
+ip link add ddi0 type gretap local 198.18.213.2 remote 198.18.213.3 dev eth0
+ip address add 192.0.2.10/24 dev ddi0
+ip -6 address add 2001:db8:7::10/64 dev ddi0 nodad
+ip link set ddi0 up
+# Debian starts every service right after its installation, with settings that
+# serve nobody. Two of them want the same port, so one may fail.
+systemctl enable -q pdns pdns-recursor kea-dhcp4-server kea-dhcp6-server
+systemctl start pdns pdns-recursor kea-dhcp4-server kea-dhcp6-server 2>/dev/null || true
+for i in $(seq 1 60); do if runuser -u postgres -- psql -XqtAc 'SELECT 1' >/dev/null 2>&1; then exit; fi; sleep 1; done
+journalctl -u postgresql --no-pager | tail; exit 1
+INNER
+}
+machine
+docker exec -i "$client" sh -es <<'INNER'
+test -z "$(ip -4 route show default; ip -6 route show default)"
+ip link add ddi0 type gretap local 198.18.213.3 remote 198.18.213.2 dev eth0
+ip link set ddi0 up
+INNER
+test "$(docker network inspect --format '{{.Internal}} {{len .Containers}}' "$name")" = 'true 2'
+echo "PASS a blank machine with systemd and the packages $(docker exec "$server" dpkg-query -W -f '${Package} ${Version}, ' pdns-server pdns-recursor kea-dhcp4-server kea-dhcp6-server)and no way out"
+
+docker exec -i "$server" sh -es <<'INNER'
+cat >/root/profile.json <<'END'
+{"Tenant":"example","Site":"office","Interface":"ddi0","Address":"192.0.2.10","Prefix":"192.0.2.0/24","Router":"192.0.2.1","Zone":"office.example.",
+ "Pool":{"First":"192.0.2.100","Last":"192.0.2.149"},"Delegated":{"First":"192.0.2.50","Last":"192.0.2.59"},"LeaseHours":1,
+ "IPv6":{"Address":"2001:db8:7::10","Prefix":"2001:db8:7::/64","Pool":{"First":"2001:db8:7::1000","Last":"2001:db8:7::1fff"},"Delegated":{"First":"2001:db8:7::50","Last":"2001:db8:7::5f"}}}
+END
+zonectl stack /root/profile.json /root/office
+test "$(stat -c %a /root/office /root/office/tokens/operator.token /root/office/server | xargs)" = '700 600 700'
+systemd-analyze verify /usr/lib/systemd/system/zonectl.service
+# The administrator looks through the files and wants devices to renew more often,
+# so that the lab can see it.
+sed -i 's/"renew-timer": 1800/"renew-timer": 8/; s/"rebind-timer": [0-9]*/"rebind-timer": 600/; s/"valid-lifetime": 3600/"valid-lifetime": 900/; s/"preferred-lifetime": [0-9]*/"preferred-lifetime": 800/' /root/office/files/etc/kea/*.conf
+refused(){ want=$1; shift; if "$@" >/root/out 2>&1; then echo "accepted, although $want"; exit 1; fi; grep -q "$want" /root/out && grep -q 'Nothing was changed' /root/out || { cat /root/out; exit 1; }; }
+before=$(find /etc /var/lib/kea /var/lib/powerdns -type f -exec md5sum {} + 2>/dev/null | sort | md5sum)
+ip address del 192.0.2.10/24 dev ddi0
+refused 'does not have the address 192.0.2.10' /root/office/server setup
+ip address add 192.0.2.10/24 dev ddi0
+cp /etc/kea/kea-dhcp4.conf /root/kept; echo '// mine' >>/etc/kea/kea-dhcp4.conf
+refused 'Someone has changed /etc/kea/kea-dhcp4.conf' /root/office/server setup
+cp /root/kept /etc/kea/kea-dhcp4.conf
+cp -p /var/lib/kea/kea-leases4.csv /root/leases; test "$(wc -l </root/leases)" = 1
+echo '192.0.2.7,02:00:00:00:00:11,,900,1798204539,1,0,0,,0,' >>/var/lib/kea/kea-leases4.csv
+refused 'Kea has given out addresses already' /root/office/server setup
+cp -p /root/leases /var/lib/kea/kea-leases4.csv
+sed -i 's/"valid-lifetime": 900/"valid-lifetime": "long"/' /root/office/files/etc/kea/kea-dhcp4.conf
+refused 'Kea refuses this configuration' /root/office/server setup
+sed -i 's/"valid-lifetime": "long"/"valid-lifetime": 900/' /root/office/files/etc/kea/kea-dhcp4.conf
+test "$before" = "$(find /etc /var/lib/kea /var/lib/powerdns -type f -exec md5sum {} + 2>/dev/null | sort | md5sum)"
+echo 'PASS the setup refused a wrong address, a configuration and leases of somebody else, and a wrong setting, and changed nothing'
+begin=$(date +%s)
+/root/office/server setup >/root/out 2>&1 || { cat /root/out; exit 1; }
+cat /root/out
+test "$(grep -c '^  ok ' /root/out)" = 17
+test "$(systemctl is-active pdns pdns-recursor kea-dhcp4-server kea-dhcp6-server zonectl | sort -u)" = active
+test "$(stat -c '%a %U %G' /etc/powerdns/pdns.d/zonectl.conf /etc/zonectl/pdns.key /etc/zonectl/database /run/kea/kea4-ctrl-socket | xargs)" = '640 root pdns 640 root zonectl_runtime 600 root root 770 _kea _kea'
+# Only the resolver is open to the network. Nothing asks the internet for updates.
+test "$(ss -Hltun | awk '{print $5}' | grep -v '^127\.\|^\[::1\]' | grep -v ':67$\|:547$\|:546$' | sort -u | grep -v '^192.0.2.10%*[a-z0-9]*:53$\|^\[2001:db8:7::10\]:53$' | xargs)" = ''
+echo "PASS one command set up PowerDNS, its resolver, Kea for IPv4 and IPv6, PostgreSQL and zonectl in $(( $(date +%s)-begin )) s, and every check passed"
+INNER
+
+docker cp -q lab/lease-hook "$client:/run/lease-hook"
+docker cp -q lab/request.json "$server:/root/request.json"
+# The device guest keeps asking for the server's name all the time.
+docker exec -i "$client" sh -c 'cat >/run/ask' <<'INNER'
+last=$(date +%s%3N); worst=0
+while [ ! -e /run/ask-stop ]; do
+ if [ "$(dig +tries=1 +time=1 +short @192.0.2.10 ns.office.example A 2>/dev/null)" = 192.0.2.10 ]; then
+  now=$(date +%s%3N); gap=$((now-last)); if [ "$gap" -gt "$worst" ]; then worst=$gap; echo "$worst" >/run/worst; fi; last=$now
+ fi
+ sleep 0.1
+done
+INNER
+ask(){ docker exec "$client" rm -f /run/ask-stop /run/worst; docker exec -d "$client" sh /run/ask; }
+answer(){ docker exec "$client" sh -ec 'touch /run/ask-stop; sleep 2; cat /run/worst'; }
+plug(){ # MAC
+ docker exec "$client" sh -ec 'if [ -f /run/dhcp.pid ]; then kill "$(cat /run/dhcp.pid)"; rm -f /run/dhcp.pid; sleep 1; fi
+  ip -4 addr flush dev ddi0; ip link set ddi0 down; ip link set ddi0 address "$1"; ip link set ddi0 up; : >/run/observations; : >/run/client.leases' sh "$1"
+ docker exec -d "$client" sh -ec 'exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/client.log 2>&1'
+}
+seen(){ docker exec "$client" sh -ec 'for i in $(seq 1 60); do if grep -q "$1" /run/observations; then exit; fi; sleep 1; done; cat /run/observations; tail /run/client.log; exit 1' sh "$1"; }
+plug 02:00:00:00:00:99
+seen '^RENEW 192\.0\.2\.1[0-4][0-9] 192\.0\.2\.10 office\.example '
+docker exec "$client" sh -ec 'test "$(dig +short @192.0.2.10 -x 192.0.2.10)" = "" ; test "$(dig +short @192.0.2.10 ns.office.example AAAA)" = 2001:db8:7::10; test "$(dig +time=2 +tries=1 @127.0.0.1 -b 127.0.0.1 x 2>/dev/null | grep -c NOERROR)" = 0'
+docker exec "$client" sh -ec '
+ for i in $(seq 1 20); do if ip -6 addr show dev ddi0 scope link | grep -q inet6 && ! ip -6 addr show dev ddi0 scope link | grep -q tentative; then break; fi; sleep 1; done
+ : >/run/leases6
+ timeout 60 dhclient -6 -1 -v -pf /run/dhcp6.pid -lf /run/leases6 -sf /bin/true ddi0 >/run/client6.log 2>&1 || { tail /run/client6.log; exit 1; }
+ grep -q "iaaddr 2001:db8:7::1[0-9a-f]\{3\} " /run/leases6; grep -q "dhcp6.name-servers 2001:db8:7::10" /run/leases6
+ kill "$(cat /run/dhcp6.pid)"'
+echo 'PASS a device without a reservation got an address from each pool, renewed the one for IPv4 and found the name server'
+
+docker exec -i "$server" sh -es <<'INNER'
+cat >/root/as.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/root/office/tokens/$who.token zonectl "$@"; }
+export ZONECTL_TOKEN_FILE=/root/office/tokens/operator.token
+export ZONECTL_SITE=$(zonectl sites | sed 's/},/},\n/g' | grep '"Site":"office"' | sed 's/.*"ID":"\([^"]*\)".*/\1/')
+LIB
+. /root/as.sh
+printf 'address,name,device,owner\n192.0.2.60,plotter.office.example,02:00:00:00:00:60,Facilities\n' >/root/plan.csv
+zonectl refresh /root/plan.csv >/dev/null
+sed 's/lab\.test/office.example/' /root/request.json >/root/r.json
+as requester request /root/r.json >/root/asked
+sed 's/.*"Revision":"\([0-9a-f]*\)".*/{"ID":"printer-07-001","Revision":"\1"}/' /root/asked >/root/approve
+as approver approve /root/approve >/dev/null
+as operator apply /root/approve | grep -q '"State":"awaiting-observation"'
+grep -q '"hw-address": "02:00:00:00:00:07"' /etc/kea/kea-dhcp4.conf
+echo 'PASS a device was requested, approved and published without any further setting, and Kea saved its reservation'
+INNER
+plug 02:00:00:00:00:07
+seen '^RENEW 192\.0\.2\.50 '
+docker exec "$client" sh -ec '
+ set -- $(grep "^RENEW " /run/observations | tail -1)
+ bound=$(grep "^BOUND " /run/observations | tail -1 | cut -d" " -f6)
+ name=$(dig +time=2 +tries=1 +short @"$3" -x "$2")
+ jq -n --arg mac "$(cat /sys/class/net/ddi0/address)" --arg ip "$2" --arg domain "$4" --arg ns "$3" --arg name "$name" --arg a "$(dig +time=2 +tries=1 +short @"$3" "$name" A)" --argjson life "$5" --argjson bound "$bound" --argjson renewed "$6" "{Device:\$mac,Address:\$ip,DNS:\$ns,Domain:\$domain,Forward:\$a,Reverse:\$name,Location:\"office/internal\",Bound:\$bound,Renewed:\$renewed,Queried:(now|floor),Lifetime:\$life}"' >"$work/seen"
+docker exec "$server" cat /root/approve | jq -s '.[0]*.[1]' - "$work/seen" | docker exec -i "$server" sh -c 'cat >/root/report'
+docker exec -i "$server" sh -es <<'INNER'
+. /root/as.sh
+as observer observe /root/report >/root/out 2>&1 || { cat /root/out; exit 1; }
+grep -q '"State":"verified"' /root/out
+echo 'PASS the device got its address and both names, and its report was verified'
+INNER
+
+# Another zone, for people from another network, and an option. The services keep
+# all of it themselves, under the restrictions of their units.
+docker exec -i "$server" sh -es <<'INNER'
+. /root/as.sh
+pdns(){ runuser -u pdns -- pdnsutil "$@" >/dev/null 2>&1; }
+pdns create-zone corp.example ns.corp.example; pdns add-record corp.example files A 60 198.51.100.7
+systemctl restart pdns
+printf 'action,name,type,value\nset,corp.example,FORWARD,authority 127.0.0.1:5300\nadd,resolver,ACCESS,198.51.100.0/24\nset,ntp-servers,DHCP,192.0.2.5\n' >/root/more.csv
+revision(){ zonectl record list | sed 's/.*"ID":"rec-more-01","Revision":"\([0-9a-f]*\)".*/\1/'; }
+as requester record ask rec-more-01 'Second office' /root/more.csv >/root/out || { cat /root/out; exit 1; }
+as approver record approve rec-more-01 "$(revision)" >/root/out || { cat /root/out; exit 1; }
+as operator record publish rec-more-01 "$(revision)" >/root/out || { cat /root/out; journalctl -u pdns-recursor -n 20 --no-pager; exit 1; }
+# This resolver checks signatures, and nobody can prove a zone that exists only here.
+grep -q '"State":"published"' /root/out && grep -q 'a resolver that validates needs an exception for it' /root/out || { cat /root/out; exit 1; }
+echo 'addNTA("corp.example", "exists only here")' >>/etc/powerdns/zonectl.lua
+systemctl restart pdns-recursor
+for i in $(seq 1 15); do if as operator record verify rec-more-01 "$(revision)" | grep -q '"State":"verified"'; then break; fi; sleep 1; done
+as operator record list | grep -q '"ID":"rec-more-01"[^}]*"State":"verified"' || { as operator record list; exit 1; }
+test "$(ls /etc/powerdns/recursor.d | xargs)" = '00-zonectl.conf allow-from.conf zone-corp.example..conf'
+INNER
+test "$(docker exec "$client" dig +short @192.0.2.10 files.corp.example A)" = 198.51.100.7
+echo 'PASS the resolver and Kea took a forwarded zone, another network and an option. The zone counted as verified only after its exception from signatures'
+
+# Every service is killed once, and each is updated once in turn.
+ask
+docker exec -i "$server" sh -es <<'INNER'
+for s in pdns pdns-recursor kea-dhcp4-server kea-dhcp6-server zonectl; do
+ systemctl kill -s KILL "$s"
+ for i in $(seq 1 30); do sleep 1; if [ "$(systemctl is-active "$s")" = active ]; then break; fi; done
+ test "$(systemctl is-active "$s")" = active || { systemctl status "$s" --no-pager; exit 1; }
+done
+for i in $(seq 1 20); do if runuser -u zonectl_runtime -g zonectl_runtime -G _kea -- zonectl check /etc/zonectl/sites >/root/out 2>&1; then break; fi; sleep 1; done
+if grep FAILED /root/out; then exit 1; fi
+INNER
+killed=$(answer)
+ask
+docker exec -i "$server" sh -es <<'INNER'
+for s in pdns-recursor pdns kea-dhcp4-server kea-dhcp6-server; do systemctl restart "$s"; runuser -u zonectl_runtime -g zonectl_runtime -G _kea -- zonectl check /etc/zonectl/sites >/root/out 2>&1 || { sleep 3; runuser -u zonectl_runtime -g zonectl_runtime -G _kea -- zonectl check /etc/zonectl/sites >/root/out 2>&1 || { cat /root/out; exit 1; }; }; done
+grep -q '"hw-address": "02:00:00:00:00:07"' /etc/kea/kea-dhcp4.conf
+grep -q '"name": "ntp-servers"' /etc/kea/kea-dhcp4.conf
+INNER
+restarted=$(answer)
+test "$(docker exec "$client" dig +short @192.0.2.10 files.corp.example A)" = 198.51.100.7
+echo "PASS systemd started every killed service again, and each was restarted in turn as for an update. The longest time without an answer was $killed ms and $restarted ms"
+
+# The server is lost with everything on it.
+renewals(){ docker exec "$client" grep -c '^RENEW 192.0.2.50 ' /run/observations; }
+docker exec -i "$server" sh -es <<'INNER'
+. /root/as.sh
+runuser -u pdns -- pdnsutil secure-zone office.example >/dev/null 2>&1
+runuser -u pdns -- pdnsutil show-zone office.example 2>/dev/null | grep '^DS = ' | sort >/root/ds; test -s /root/ds
+zonectl history | sha256sum >/root/history
+cat /var/lib/kea/kea-dhcp6-serverid >/root/identity
+cd /root
+zonectl-server backup server.tar
+test "$(stat -c '%a %U' /root/server.tar)" = '600 root'
+if zonectl-server backup server.tar >/root/out 2>&1; then exit 1; fi
+INNER
+for f in server.tar ds history identity office/server office/tokens; do docker cp -q "$server:/root/$f" "$work/"; done
+kept=$(renewals)
+begin=$(date +%s)
+docker rm -f -v "$server" >/dev/null
+machine
+for f in server.tar ds history identity server tokens; do docker cp -q "$work/$f" "$server:/root/"; done
+docker exec -i "$server" sh -es <<'INNER'
+cd /root; mkdir office; mv tokens office/
+cp server.tar damaged.tar; printf x | dd of=damaged.tar bs=1 seek=5000 conv=notrunc 2>/dev/null
+if ./server restore damaged.tar >out 2>&1; then echo 'a damaged backup was accepted'; exit 1; fi
+grep -q 'Nothing was changed' out
+./server restore server.tar >out 2>&1 || { cat out; exit 1; }
+tail -2 out
+INNER
+docker exec -i "$server" sh -es <<'INNER'
+cat >/root/as.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/root/office/tokens/$who.token zonectl "$@"; }
+export ZONECTL_TOKEN_FILE=/root/office/tokens/operator.token
+export ZONECTL_SITE=$(zonectl sites | sed 's/},/},\n/g' | grep '"Site":"office"' | sed 's/.*"ID":"\([^"]*\)".*/\1/')
+LIB
+. /root/as.sh
+zonectl history | sha256sum | cmp - /root/history
+runuser -u pdns -- pdnsutil show-zone office.example 2>/dev/null | grep '^DS = ' | sort | cmp - /root/ds
+zonectl device printer-07-001 >/root/out
+grep -q '"Complete":true' /root/out && grep -q '"Drift":\[\]' /root/out || { cat /root/out; exit 1; }
+grep -q '^192.0.2.50,02:00:00:00:00:07,' /var/lib/kea/kea-leases4.csv
+cmp /root/identity /var/lib/kea/kea-dhcp6-serverid
+test "$(systemctl is-active pdns pdns-recursor kea-dhcp4-server kea-dhcp6-server zonectl | sort -u)" = active
+INNER
+for i in $(seq 1 60); do if [ "$(renewals)" -gt "$((kept+1))" ]; then break; fi; sleep 1; done
+test "$(renewals)" -gt "$((kept+1))"
+test "$(docker exec "$client" grep -c '^BOUND' /run/observations)" = 1
+test "$(docker exec "$client" dig +short @192.0.2.10 printer-07.office.example A)" = 192.0.2.50
+test "$(docker exec "$client" dig +short @192.0.2.10 files.corp.example A)" = 198.51.100.7
+docker exec -i "$server" sh -es <<'INNER'
+. /root/as.sh
+zonectl records ACCESS | grep -q '"198.51.100.0/24"'
+zonectl records ntp-servers | grep -q '"Values":\["192.0.2.5"\]'
+# What came from the backup can still change.
+revision(){ zonectl record list | sed 's/.*"ID":"rec-more-02","Revision":"\([0-9a-f]*\)".*/\1/'; }
+as requester record undo rec-more-02 'Closed' rec-more-01 >/root/out || { cat /root/out; exit 1; }
+as approver record approve rec-more-02 "$(revision)" >/root/out || { cat /root/out; exit 1; }
+as operator record publish rec-more-02 "$(revision)" >/root/out || { cat /root/out; exit 1; }
+grep -q '"State":"verified"' /root/out || { cat /root/out; exit 1; }
+test "$(ls /etc/powerdns/recursor.d | grep -c '^zone-')" = 0
+INNER
+test -z "$(docker exec "$client" dig +short @192.0.2.10 files.corp.example A)"
+echo "PASS the server was lost and came back on a new machine from its backup after $(( $(date +%s)-begin )) s, with the same names, signing key, leases, reservation and history. The device kept its address and renewed it"
+
+# The services do not need zonectl.
+docker exec "$server" sh -ec 'dpkg -r zonectl >/dev/null; rm -rf /etc/systemd/system/zonectl.service.d; systemctl restart pdns pdns-recursor kea-dhcp4-server; test ! -e /usr/bin/zonectl'
+kept=$(renewals)
+for i in $(seq 1 60); do if [ "$(renewals)" -gt "$kept" ]; then break; fi; sleep 1; done
+test "$(renewals)" -gt "$kept"
+test "$(docker exec "$client" dig +short @192.0.2.10 printer-07.office.example A)" = 192.0.2.50
+echo 'PASS after zonectl was removed, the services were restarted and went on serving'

@@ -1,6 +1,6 @@
 # Run zonectl on a Linux server
 
-This guide sets zonectl up as a service on Debian 12, or on another Linux with systemd. Run the commands as root unless a line says otherwise.
+This guide sets zonectl up as a service on Debian 12, or on another Linux with systemd. Run the commands as root unless a line says otherwise. If the same computer is to become a new DNS and DHCP server as well, use [the setup for a new server](../README.md#set-up-a-new-dns-and-dhcp-server), which includes all of this.
 
 zonectl has two services, and one program holds both:
 

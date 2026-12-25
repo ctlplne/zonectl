@@ -28,7 +28,7 @@ const RecordState = "record"
 func (c RecordChange) Next(now time.Time) (Attention, bool) {
 	a := Attention{ID: c.ID, Owner: c.Requester, State: RecordState}
 	if len(c.Sets) > 0 {
-		a.Name = Readable(c.Sets[0].Name)
+		a.Name = c.Sets[0].Title()
 		if n := len(c.Sets) - 1; n > 0 {
 			a.Name += fmt.Sprintf(" and %d more", n)
 		}
@@ -45,7 +45,7 @@ func (c RecordChange) Next(now time.Time) (Attention, bool) {
 	case "publishing":
 		a.Role, a.Action = "operator", "The record change stopped partway. Repeat it."
 	case "refused":
-		a.Role, a.Action = "operator", "The DNS provider refused the record change. "+c.Answer+"."
+		a.Role, a.Action = "operator", Sentence(c.Holder()+" refused the record change")+" "+c.Answer+"."
 	case "published":
 		if c.CacheUntil != nil && now.Before(*c.CacheUntil) {
 			return a, false

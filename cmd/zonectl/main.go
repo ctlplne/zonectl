@@ -225,6 +225,8 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 			}
 		}
 		result = list
+	case "POST /v1/forget":
+		s.forget(ctx, w, r, u)
 	case "GET /v1/explain":
 		s.explain(ctx, w, r)
 		return
@@ -287,7 +289,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Signing": len(s.Domains) > 0, "Tickets": s.Tickets != nil, "Policy": s.Provider.Policy, "Access": s.Provider.Access != nil, "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Signing": len(s.Domains) > 0, "Tickets": s.Tickets != nil, "Policy": s.Provider.Policy, "Access": s.Provider.Access != nil, "Forwarding": s.Provider.WritesRecord(ddi.ForwardType), "DHCP": s.Provider.WritesRecord(ddi.DHCPType), "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = s.allChanges(t); return e })
 	case "GET /v1/device":
@@ -400,7 +402,7 @@ func run(args []string) error {
 		return errors.New("use zonectl help for available commands")
 	}
 	switch args[0] {
-	case "init", "schema", "upgrade-sql", "index-sql", "update-sql", "worker-sql", "windows-script", "help", "--help", "-h":
+	case "init", "stack", "schema", "upgrade-sql", "index-sql", "update-sql", "worker-sql", "windows-script", "help", "--help", "-h":
 		return setup(args)
 	}
 	if args[0] == "login" {
@@ -539,6 +541,15 @@ func run(args []string) error {
 		if args[0] == "network" {
 			args = []string{"networks"}
 		}
+	case "forget":
+		if len(args) != 2 {
+			return errors.New("use zonectl forget NAME")
+		}
+		raw, err := json.Marshal(map[string]string{"Name": args[1]})
+		if err != nil {
+			return err
+		}
+		method, body = "POST", bytes.NewReader(raw)
 	case "delegation", "logout":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
@@ -604,13 +615,23 @@ func run(args []string) error {
 		_, err = io.WriteString(os.Stdout, out.Sheet)
 		return err
 	}
-	if _, err = io.Copy(os.Stdout, resp.Body); err != nil {
+	if resp.StatusCode == 200 {
+		_, err = io.Copy(os.Stdout, resp.Body)
 		return err
 	}
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("request failed (%d)", resp.StatusCode)
+	text, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err == nil {
+		_, err = os.Stdout.Write(text)
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	// Someone who sends the output to a file or a pipe sees the reason as well.
+	var why string
+	if out, e := os.Stdout.Stat(); e == nil && out.Mode()&os.ModeCharDevice == 0 && json.Unmarshal(text, &why) == nil {
+		return fmt.Errorf("request failed (%d): %s", resp.StatusCode, why)
+	}
+	return fmt.Errorf("request failed (%d)", resp.StatusCode)
 }
 
 // alive succeeds if the program answers at all. A supervisor can restart one

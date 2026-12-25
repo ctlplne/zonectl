@@ -52,6 +52,12 @@ spec:
       enableServiceLinks: false
       # Running requests get 25 seconds to finish.
       terminationGracePeriodSeconds: 40
+      # If the node is lost, start again elsewhere after a minute. The default is
+      # five. An old copy that still runs there cannot reach the database, and
+      # without it zonectl writes nothing.
+      tolerations:
+        - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 60}
+        - {key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 60}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
