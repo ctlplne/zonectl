@@ -56,7 +56,8 @@ docker run --pull never --rm --network none --entrypoint sh -v "$site:/site" -i 
  chmod 700 /site
 ' <lab/plan.csv
 docker run --pull never --rm --read-only --network none --cap-drop ALL "$initial" schema | docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U postgres
-docker run --pull never --rm --network none --read-only --cap-drop ALL -v "$site:/site" "$initial" init /usr/share/zonectl/site.json /site/identity
+create(){ docker run --pull never --rm --network none --read-only --cap-drop ALL -v "$site:/site" "$initial" init "/usr/share/zonectl/$1" /site/identity; }
+create examples/site.json 2>/dev/null || create site.json # where an earlier release has it
 start(){
  instance=$((instance+1))
  api=$(docker run --pull never --rm -d --name zonectl-install-api-$$-$instance --network none --read-only --cap-drop ALL \

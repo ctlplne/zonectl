@@ -1,6 +1,15 @@
 -- Run in a new database as the bootstrap administrator, never the API user.
 BEGIN;
-CREATE ROLE zonectl_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT;
+-- The login belongs to the whole database server. Another zonectl database, or
+-- an earlier one that was removed, may have left it.
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='zonectl_runtime') THEN
+  CREATE ROLE zonectl_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOINHERIT;
+ ELSIF EXISTS (SELECT FROM pg_roles WHERE rolname='zonectl_runtime' AND (rolsuper OR rolbypassrls OR rolcreaterole)) THEN
+  RAISE EXCEPTION 'the existing role zonectl_runtime has more rights than zonectl may have';
+ END IF;
+END $$;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA zonectl;
 GRANT USAGE ON SCHEMA zonectl TO zonectl_runtime;

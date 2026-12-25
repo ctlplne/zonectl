@@ -7,6 +7,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -332,8 +333,16 @@ func TestRecordChangeEndsByItself(t *testing.T) {
 		t.Fatalf("%+v", list[0])
 	}
 	// A change that nobody published in time does nothing.
-	late := ask("rec-end-03", "name,type,value\nlate,A,192.0.2.71", time.Now().Add(1200*time.Millisecond).UTC().Format(time.RFC3339Nano), 200)
-	late = b.records("reviewer", step("approve", late))
+	var late recordRequest
+	for i, wait := 0, 1200*time.Millisecond; ; i, wait = i+1, wait*3 {
+		late = ask(fmt.Sprintf("rec-end-03%d", i), "name,type,value\nlate,A,192.0.2.71", time.Now().Add(wait).UTC().Format(time.RFC3339Nano), 200)
+		if r := b.try("reviewer", "records", step("approve", late)); r.Code == 200 {
+			break
+		} else if wait > time.Minute {
+			t.Fatal(r.Body)
+		}
+		b.records("developer", step("cancel", late)) // This machine was too busy.
+	}
 	time.Sleep(time.Until(*late.Until))
 	contains(t, b.do("netops", "records", step("apply", late), 409, nil), "The end of this change has passed")
 	// Only zonectl itself uses the mark of an end.

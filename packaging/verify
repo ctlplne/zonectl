@@ -5,6 +5,7 @@
 # changed copy of this script.
 # usage: ./verify /path/to/zonectl-release.pub
 set -eu
+if [ $# -ne 1 ] || [ ! -f "$1" ]; then echo 'usage: sh ./verify /path/to/zonectl-release.pub' >&2; exit 2; fi
 key=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
 cd "$(dirname "$0")"
 here=$(pwd -P)
@@ -14,6 +15,6 @@ openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in SHA256SUMS -sigfile SHA2
 sha256sum --quiet --strict -c SHA256SUMS
 for f in * .[!.]*; do
  case "$f" in SHA256SUMS|SHA256SUMS.sig|'.[!.]*') continue ;; esac
- if ! grep -Fq "  $f" SHA256SUMS; then echo "Unexpected file $f" >&2; exit 1; fi
+ if ! sed 's/^[0-9a-f]*  //' SHA256SUMS | grep -Fxq -- "$f"; then echo "Unexpected file $f" >&2; exit 1; fi
 done
 echo 'The signature and every file match.'

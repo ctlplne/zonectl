@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "siteSecret", "postgresInstance"],
+  "required": ["image", "siteSecret"],
   "properties": {
     "image": {
       "type": "object", "additionalProperties": false, "required": ["repository", "digest"],
@@ -11,11 +11,17 @@
         "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
       }
     },
-    "siteSecret": {"$ref": "#/definitions/label"},
-    "postgresInstance": {"$ref": "#/definitions/label"},
+    "siteSecret": {"type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+    "postgresInstance": {"type": "string", "maxLength": 63, "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"},
+    "databasePort": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "resources": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"requests": {"$ref": "#/definitions/amounts"}, "limits": {"$ref": "#/definitions/amounts"}}
+    },
+    "caBundle": {"type": "string", "maxLength": 100, "pattern": "^([A-Za-z0-9]([-._A-Za-z0-9]*[A-Za-z0-9])?)?$", "not": {"enum": ["server.json", "db-ca.crt", "database"]}},
     "files": {
       "type": "array", "maxItems": 50, "uniqueItems": true,
-      "items": {"type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9]([-._A-Za-z0-9]*[A-Za-z0-9])?$", "not": {"enum": ["server.json", "db-ca.crt", "database"]}}
+      "items": {"$ref": "#/definitions/key"}
     },
     "destinations": {
       "type": "array", "maxItems": 50,
@@ -39,6 +45,10 @@
     }
   },
   "definitions": {
-    "label": {"type": "string", "maxLength": 63, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}
+    "key": {"type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9]([-._A-Za-z0-9]*[A-Za-z0-9])?$", "not": {"enum": ["server.json", "db-ca.crt", "database"]}},
+    "amounts": {
+      "type": "object", "additionalProperties": false,
+      "properties": {"cpu": {"type": ["string", "number"], "pattern": "^[0-9]+(\\.[0-9]+)?m?$"}, "memory": {"type": "string", "pattern": "^[0-9]+(Ki|Mi|Gi|k|M|G)?$"}}
+    }
   }
 }

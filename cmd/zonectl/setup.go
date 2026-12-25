@@ -26,12 +26,16 @@ Installation
   zonectl upgrade-sql             Print the preview subnet isolation migration
   zonectl update-sql              Print updates for a database from an earlier version
   zonectl init PROFILE DIRECTORY  Create a read-only site with private role tokens
-  zonectl ready                   Check API and database readiness on loopback
+  zonectl check CONFIG...         Ask the DNS and DHCP servers once and say what is missing
   zonectl serve CONFIG...         Run one or more sites on 127.0.0.1 port 8771
   zonectl worker CONFIG...        Work beside the servers of remote sites, without a port
+  zonectl ready | alive           Check the running program, with or without its database
   zonectl worker-sql CONFIG LOGIN Print SQL for a database login tied to one site
 
   zonectl windows-script          Print the read-only script for a Windows DNS or DHCP server
+
+  A folder can stand for CONFIG. Each .json file in it is a site. ZONECTL_DB holds
+  the database connection, or ZONECTL_DB_FILE names a private file with it.
 
 Leaving
   zonectl unpack EXPORT.json DIRECTORY
@@ -47,7 +51,8 @@ Use - for an input file to read the body from stdin after any token line.
   preview PLAN.csv | refresh PLAN.csv | capacity WORKSHEET.json
   plan [REVISION.json] (address plan from NetBox or a DDI product)
   challenges | challenge FILE.json | unchallenge FILE.json (certificate validation)
-  device CHANGE_ID (live check) | cancel FILE.json
+  device CHANGE_ID (live check) | cancel FILE.json | bulk FILE.json
+  sighting FILE.json (what a probe elsewhere saw)
   restore [ACCEPT.json] (after a database restore, compare and accept)
   windows | freeze FILE.json | unfreeze FILE.json
   schedule FILE.json | unschedule FILE.json

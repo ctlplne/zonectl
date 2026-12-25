@@ -29,6 +29,10 @@ openssl genpkey -algorithm ed25519 2>/dev/null | openssl pkey -pubout -out /tmp/
 refused /tmp/other.pub 'another key'
 cp /tmp/release.pub key.pub; refused ./key.pub 'the key from the bundle'; rm key.pub
 echo x >extra; refused /tmp/release.pub 'an extra file'; rm extra
+echo x >zonectl; refused /tmp/release.pub 'an extra file with the beginning of a known name'; rm zonectl
+if sh ./verify >/tmp/x 2>&1; then exit 1; fi; grep -q '^usage: ' /tmp/x
+# The guides can be read before anything is installed, as OFFLINE.md says.
+(mkdir /tmp/guides && cd /tmp/guides && tar -xzf /tmp/b/*/zonectl-linux.tar.gz usr/share/zonectl && test -s usr/share/zonectl/README.md && test -s usr/share/zonectl/packaging/LINUX.md && test -s usr/share/zonectl/packaging/helm/README.md)
 cp zonectl.deb /tmp/keep; printf x >>zonectl.deb; refused /tmp/release.pub 'a changed package'; cp /tmp/keep zonectl.deb
 cp SHA256SUMS /tmp/keep; echo "$(sha256sum /etc/hostname | cut -d' ' -f1)  hosts" >>SHA256SUMS; refused /tmp/release.pub 'a changed list'; cp /tmp/keep SHA256SUMS
 mv SHA256SUMS.sig /tmp/sig; refused /tmp/release.pub 'a missing signature'; mv /tmp/sig SHA256SUMS.sig

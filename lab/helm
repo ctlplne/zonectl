@@ -3,7 +3,8 @@
 # node with no route out. Needs docker, kind, helm, kubectl and go. The node and
 # PostgreSQL images must be present. Run make image and make chart first. Name
 # the file with the image ID of a real earlier release in ZONECTL_OLD_IMAGE to
-# upgrade from it, including its database schema.
+# upgrade from it, including its database schema. Its chart must be beside it, so
+# run make image chart in a clone of that release.
 set -eu
 umask 077
 cd "$(dirname "$0")/.."
@@ -17,6 +18,12 @@ previous=
 if [ -n "${ZONECTL_OLD_IMAGE:-}" ]; then previous=$(cat "$ZONECTL_OLD_IMAGE"); test "$previous" != "$image"; docker image inspect "$previous" >/dev/null; fi
 chart=build/chart/$(awk '{print $2}' build/chart/SHA256SUMS)
 (cd build/chart && shasum -a 256 -c SHA256SUMS >/dev/null)
+old_chart=$chart
+if [ -n "$previous" ]; then
+ folder=$(cd "$(dirname "$ZONECTL_OLD_IMAGE")" && pwd)/chart
+ (cd "$folder" && shasum -a 256 -c SHA256SUMS >/dev/null)
+ old_chart=$folder/$(awk '{print $2}' "$folder/SHA256SUMS")
+fi
 for i in "$node_image" "$pg_image" "$image"; do docker image inspect "$i" >/dev/null; done
 if docker inspect "$node" >/dev/null 2>&1 || docker network inspect "$net" >/dev/null 2>&1; then echo "An earlier $name run is still present." >&2; exit 1; fi
 work=$(mktemp -d build/helm-XXXXXX)
@@ -135,7 +142,7 @@ z(){ k exec -i "$(k get pods -l app.kubernetes.io/name=zonectl,app.kubernetes.io
 running(){ k get pods -l app.kubernetes.io/name=zonectl,app.kubernetes.io/instance=bench,pod-template-hash -o jsonpath='{.items[*].spec.containers[0].image}'; }
 secret site-v1
 values "$old" site-v1
-helm install bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null || { k describe pods -l app.kubernetes.io/name=zonectl | tail -25; k logs deployment/bench-zonectl | tail; exit 1; }
+helm install bench "$old_chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null || { k describe pods -l app.kubernetes.io/name=zonectl | tail -25; k logs deployment/bench-zonectl | tail; exit 1; }
 test "$(running)" = "docker.io/library/zonectl@$old"
 test "$(z ready)" = '"ready"'
 z --token-stdin inventory <"$work/site/operator.token" | python3 -c 'import json,sys;assert json.load(sys.stdin)["Snapshot"]["Plan"] is None'
@@ -159,23 +166,6 @@ for x in "inside $decoy 5432" "inside 10.96.0.1 443" "outside $inside 8080"; do
 done
 k exec inside -- nc -z -w 4 127.0.0.1 8080
 echo 'PASS the policy let the pod reach only its database and blocked all incoming traffic. The same connections worked without it'
-# One listed destination opens. Its other ports and everything else stay shut.
-printf 'destinations: [{cidr: %s/32, port: 5432}]\nhosts: [{name: id.example.test, address: %s}]\n' "$decoy" "$decoy" >>"$work/values.yaml"
-helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
-sleep 5
-reach inside "$decoy" 5432; reach outside "$decoy" 5433
-for x in "inside 10.96.0.1 443" "inside $decoy 5433" "outside $inside 8080"; do
- set -- $x
- if reach "$1" "$2" "$3"; then echo "the wider policy allowed $x"; exit 1; fi
-done
-test "$(k get deployment bench-zonectl -o jsonpath='{.spec.template.spec.hostAliases[0].hostnames[0]}')" = id.example.test
-test "$(history)" = "$before"
-values "$old" site-v1
-helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
-sleep 5
-if reach inside "$decoy" 5432; then echo 'the destination stayed open'; exit 1; fi
-echo 'PASS one listed destination opened, nothing else did, and it closed again when it was removed'
-k delete -f lab/helm-policy.yaml --wait=true >/dev/null
 if [ -n "$previous" ]; then
  tables="SELECT string_agg(table_name,' ' ORDER BY table_name) FROM information_schema.tables WHERE table_schema='zonectl'"
  early=$(sql -c "$tables")
@@ -191,6 +181,40 @@ test "$(running)" = "docker.io/library/zonectl@$new"
 test "$(k get deployment bench-zonectl -o jsonpath='{.spec.template.spec.volumes[0].secret.secretName}')" = site-v2
 test "$(history)" = "$before"
 echo 'PASS upgrade changed the image and Secret and kept the history'
+# One listed destination opens. Its other ports and everything else stay shut.
+printf 'destinations: [{cidr: %s/32, port: 5432}]\nhosts: [{name: id.example.test, address: %s}]\n' "$decoy" "$decoy" >>"$work/values.yaml"
+helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
+sleep 5
+reach inside "$decoy" 5432; reach outside "$decoy" 5433
+for x in "inside 10.96.0.1 443" "inside $decoy 5433" "outside $inside 8080"; do
+ set -- $x
+ if reach "$1" "$2" "$3"; then echo "the wider policy allowed $x"; exit 1; fi
+done
+test "$(k get deployment bench-zonectl -o jsonpath='{.spec.template.spec.hostAliases[0].hostnames[0]}')" = id.example.test
+test "$(history)" = "$before"
+values "$new" site-v2
+helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 3m >/dev/null
+sleep 5
+if reach inside "$decoy" 5432; then echo 'the destination stayed open'; exit 1; fi
+echo 'PASS one listed destination opened, nothing else did, and it closed again when it was removed'
+k delete -f lab/helm-policy.yaml --wait=true >/dev/null
+# The console is reached through the cluster's own access control.
+kubectl -n zonectl port-forward deployment/bench-zonectl 8771:8771 >"$work/forward.log" 2>&1 & forward=$!
+for i in $(seq 1 20); do if curl -fs --max-time 2 http://127.0.0.1:8771/v1/ready >/dev/null 2>&1; then break; fi; sleep 1; done
+curl -fs --max-time 5 http://127.0.0.1:8771/v1/ready | grep -qx '"ready"'
+curl -fs --max-time 5 http://127.0.0.1:8771/ | grep -q '<title>'
+kill "$forward"; wait "$forward" 2>/dev/null || true
+echo 'PASS kubectl port-forward opened the console on the same address as everywhere else'
+# Without its database management is not ready, but alive. Nobody restarts it.
+k scale deployment/postgres --replicas=0 >/dev/null
+k wait --for=delete pod -l app.kubernetes.io/name=postgresql --timeout=120s >/dev/null
+if z ready >/dev/null 2>&1; then echo 'ready without a database'; exit 1; fi
+z alive
+test "$(k get pods -l app.kubernetes.io/name=zonectl -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')" = 0
+k scale deployment/postgres --replicas=1 >/dev/null; k rollout status deployment/postgres --timeout=120s >/dev/null
+for i in $(seq 1 40); do if test "$(z ready 2>/dev/null)" = '"ready"'; then break; fi; sleep 2; done
+test "$(history)" = "$before"
+echo 'PASS an outage of the database made management not ready, and it was not restarted'
 values "$new" site-missing
 if helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 25s >/dev/null 2>&1; then echo 'accepted a missing Secret'; exit 1; fi
 helm rollback bench 1 -n zonectl --wait --timeout 3m >/dev/null

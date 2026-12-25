@@ -1,0 +1,53 @@
+# zonectl management as a service. It opens only 127.0.0.1 port 8771.
+# LINUX.md in the folder above explains each file that it needs.
+[Unit]
+Description=zonectl management for DNS and DHCP
+Documentation=file:///usr/share/zonectl/packaging/LINUX.md
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+User=zonectl_runtime
+# Only root reads this file. The service gets a private copy.
+LoadCredential=database:/etc/zonectl/database
+Environment=ZONECTL_DB_FILE=%d/database
+ExecStart=/usr/bin/zonectl serve /etc/zonectl/sites
+Restart=on-failure
+RestartSec=5
+# Running requests get 25 seconds to finish.
+TimeoutStopSec=40
+
+# The lock files and the note of the last change live in /var/lib/zonectl.
+StateDirectory=zonectl
+StateDirectoryMode=0700
+UMask=0077
+
+# Everything else is closed.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

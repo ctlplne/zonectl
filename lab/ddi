@@ -81,7 +81,7 @@ save
 as reviewer approve /run/approve >/dev/null
 echo 'PASS an address that the product holds was skipped, and an edit there stopped the approval'
 product down
-refused 'provider state' zonectl apply /run/approve
+refused 'unavailable' zonectl apply /run/approve
 zonectl evidence printer-07-001 | jq -e 'all(.[]; .Kind!="dispatch")' >/dev/null
 product up
 touch /run/fail-ptr

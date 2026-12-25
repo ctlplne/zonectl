@@ -51,15 +51,15 @@ This counts work, not thinking time or mistakes. zonectl wants a second person f
 ## Where to start
 
 - **Try it.** [The exercise](lab/EXERCISE.md) starts a small site on your machine, with real servers, a client and a browser that you control. It needs Docker, Go, Node and Python, and touches nothing outside its own containers.
-- **Install it.** [Start with a blank database](#start-with-a-blank-database), or use the [package](packaging/README.md), the [files for machines without internet](packaging/OFFLINE.md) or [Kubernetes](packaging/helm/README.md).
-- **Connect your servers.** Begin with read access. Grant writes for one subnet and two zones when the comparison is right.
+- **Install it.** Run it as a service [on a Linux server](packaging/LINUX.md) or in [Kubernetes](packaging/helm/README.md), also [without internet access](packaging/OFFLINE.md). To look at it first, [start with a blank database](#start-with-a-blank-database). [How the packages are built and tested](packaging/README.md).
+- **Connect your servers.** Begin with [PowerDNS and Kea](#connect-powerdns-and-kea), [BIND 9](#connect-an-existing-bind-9-server), [cloud DNS](#connect-cloud-dns) or [Windows](#read-a-windows-dns-or-dhcp-server), and only read. [Allow changes](#allow-changes) for one subnet and two zones when the comparison is right.
 - **Work on zonectl.** [Build and test](#build-and-test).
 
 ## Start with a blank database
 
 Run `./lab/browser offline` after building to rehearse setup without external networking. This creates a fresh PostgreSQL database, runs the commands below, checks the empty console and tries a synthetic CSV. All four observers should report missing data. The two temporary containers are removed on exit.
 
-For manual evaluation use a disposable, isolated Linux environment with a dedicated PostgreSQL 16 cluster and a local Unix socket. Install the Linux binary as `zonectl`. As the database administrator, create an empty database and run the embedded schema once. It creates the cluster role `zonectl_runtime` and tables with forced row-level security. An existing role or schema will cause installation to stop.
+For manual evaluation use a disposable, isolated Linux environment with a dedicated PostgreSQL 16 cluster and a local Unix socket. Install the Linux binary as `zonectl`. As the database administrator, create an empty database and run the embedded schema once. It creates the login `zonectl_runtime`, unless another zonectl database on this server has it already, and tables with forced row-level security. An existing schema, or a login with more rights, stops the installation.
 
 ```sh
 createdb zonectl
@@ -74,7 +74,7 @@ export ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl 
 zonectl serve private/server.json
 ```
 
-The new directory is owner-only. Setup refuses to reuse it and grants no address range or provider write access. Keep each of the four role token files private. The server configuration stores only their digests. From another terminal in the same directory use `export ZONECTL_TOKEN_FILE="$PWD/private/operator.token"` then `zonectl identity` and `zonectl inventory`. Expect an empty plan and a warning against allocation. The embedded console at `http://127.0.0.1:8771/` requires the token contents and a browser in the same isolated network namespace. Do not publish its port.
+Run one management program for each database. The new directory is owner-only. Setup refuses to reuse it and grants no address range or provider write access. Keep each of the four role token files private. The server configuration stores only their digests. From another terminal in the same directory use `export ZONECTL_TOKEN_FILE="$PWD/private/operator.token"` then `zonectl identity` and `zonectl inventory`. Expect an empty plan and a warning against allocation. The embedded console at `http://127.0.0.1:8771/` requires the token contents and a browser in the same isolated network namespace. Do not publish its port.
 
 Run `zonectl ready` from the same namespace. The local GET /v1/ready endpoint takes no token. It returns only `"ready"` when the API can open a scoped transaction with the guarded database role or `"unavailable"` with HTTP 503 on failure. It does not measure provider reachability, DNS answers or lease availability. The command also exits unsuccessfully if the server is unreachable.
 
@@ -91,6 +91,82 @@ A database from an earlier version also needs the current indexes and tables. Ru
 The migration adds the Kea subnet ID to row-level security on observations, jobs and claims. Address and device uniqueness still applies across the routing domain. Start the new API and compare the scoped history and work with the pre-upgrade copy. Keep provider writes disabled until inventory and lease state are reconciled. A return to the original schema requires restoring the pre-upgrade database together with its matching binary and configuration. Keep any newer state separately for reconciliation.
 
 Run `./lab/db-test` for migration and refusal cases. On an existing read-only lab running the original schema, `./lab/upgrade` exercises backup, upgrade rehearsal, cutover and history comparison. After an upgrade or on a fresh lab, run `make tenant-test-bin && ./lab/tenants` before any managed device request. The lab-only test uses the Go HTTP handler and a shared pool limited to one database connection. It sends two tenants' identical device requests to separate scopes, checks each export and verifies that a change of subnet, site, view or routing domain cannot reveal earlier work.
+
+## Connect PowerDNS and Kea
+
+zonectl controls PowerDNS through its API and Kea through its control socket. Both can be used only on the machine where the server runs, so zonectl runs there too, either as a whole or as [a worker](#manage-remote-sites). If PowerDNS and Kea are on two machines, run zonectl beside Kea and bring the API of PowerDNS to 127.0.0.1 there, for example with an SSH tunnel.
+
+1. **PowerDNS:** turn on its API for the machine itself, for example in `/etc/powerdns/pdns.d/api.conf`, and restart it. Write the same key, and nothing else, into the file that you name in `KeyFile`.
+
+```
+api=yes
+api-key=A-LONG-RANDOM-TEXT
+webserver=yes
+webserver-address=127.0.0.1
+webserver-port=8081
+```
+
+2. **Kea:** `kea-dhcp4.conf` needs a control socket and the hook that lists leases. The folder of the hook differs between systems. Restart Kea.
+
+```
+"control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea4-ctrl-socket"},
+"hooks-libraries": [{"library": "/usr/lib/x86_64-linux-gnu/kea/hooks/libdhcp_lease_cmds.so"}],
+```
+
+3. **Access to that socket:** Kea 2.2 keeps the socket for its own account. To share it with Kea's group, run `systemctl edit kea-dhcp4-server`, add the first two lines below, and restart Kea. Then run `systemctl edit zonectl`, or `zonectl-worker`, and add the other two. Whoever is in this group can change everything in Kea.
+
+```
+[Service]
+UMask=0007
+```
+
+```
+[Service]
+SupplementaryGroups=_kea
+```
+
+4. **The profile:** start from [site.json](examples/site.json).
+
+| Field | Value |
+| --- | --- |
+| `Prefix`, `SubnetID` | The subnet and its `id` in Kea |
+| `Zone`, `Reverse` | Both zones, with a dot at the end |
+| `API`, `KeyFile` | `127.0.0.1:8081` and the file with the key |
+| `Socket` | The path of the control socket |
+| `Authority` | The address and port at which PowerDNS answers |
+| `Resolver` | The address and port of the resolver that your clients use |
+| `Tenant`, `Site`, `Domain`, `View` | Names of your choice for the owner, the place, the routing domain and the DNS view. They identify the history, so keep them |
+
+5. **Create and check the site** with `zonectl init` and `zonectl check`. The check asks every server once and names what is missing, such as the hook, a zone or the right to use the socket. It changes nothing.
+
+Neither PowerDNS nor Kea has a key or socket that can only read. zonectl sends no command that changes anything until you allow changes. If the servers themselves have to enforce that, put a filter in front, as [the lab](lab/guard.py) does.
+
+### Allow changes
+
+Compare the plan with the live servers first, until you understand every difference. Then add this to the site's `server.json`, beside `Provider`, and restart zonectl:
+
+```json
+"Delegated": {"First": "192.0.2.50", "Last": "192.0.2.59"},
+"HoldSeconds": 3600,
+"Execution": {
+  "Scope": {
+    "Tenant": "example", "Site": "bench", "Domain": "default", "View": "internal",
+    "Prefix": "192.0.2.0/24", "Zone": "lab.test.", "Reverse": "2.0.192.in-addr.arpa.", "SubnetID": 7
+  },
+  "Exclusive": true,
+  "API": "127.0.0.1:8081",
+  "Socket": "/run/kea/kea4-ctrl-socket",
+  "Lock": "/var/lib/zonectl/kea4.lock"
+}
+```
+
+- `Delegated` is the range from which new devices get their address. Keep it outside every pool, and give nothing in it away by hand.
+- `HoldSeconds` is how long an address rests after a device has gone and its lease and all cached answers have ended.
+- `Scope` repeats that of the site. A grant copied from another site is refused.
+- `Exclusive` states that no other program writes to these zones and this Kea server while the grant exists. zonectl cannot check that.
+- `Lock` is a file that zonectl creates. All sites on one Kea server name the same file. Keep it where a restart does not delete it.
+
+Kea must be able to save its own file. [See what a write does to it](#what-a-write-does-to-the-kea-configuration-file) before the first change. For BIND 9 and cloud DNS the grant [differs](#grant-updates) in two fields.
 
 ## Replay a discrepancy
 
@@ -170,7 +246,7 @@ If Kea grants leases without an end, a retired device keeps its lease until some
 
 With a grant, zonectl adds and removes reservations in the running configuration and then lets Kea save it with `config-write`. Kea [does not keep comments and writes included files into one file](https://kea.readthedocs.io/en/kea-2.6.3/arm/config.html). Keep a copy of the original file, move comments into `user-context`, and do not let another tool such as Ansible own the same file. If you need that, leave out the grant and use zonectl to compare only. zonectl refuses to write if Kea shows a password as asterisks, because the real one would be lost.
 
-**Kea must be allowed to write its own file.** Debian and Ubuntu give `/etc/kea/kea-dhcp4.conf` to root, while Kea runs as `_kea`. Then `config-write` fails, and a new reservation would be gone after a restart of Kea. zonectl shows Kea's reason and leaves the change unfinished. Give the file to Kea with `chown _kea:_kea /etc/kea/kea-dhcp4.conf`, check whether an AppArmor or SELinux profile forbids it too, and repeat the step. Try it once before the first real change: send `{"command": "config-write"}` to the control socket and expect `"result": 0`. Keep a copy of the file first.
+**Kea must be allowed to write its own file.** Debian and Ubuntu give `/etc/kea/kea-dhcp4.conf` to root, while Kea runs as `_kea`. Then `config-write` fails, and a new reservation would be gone after a restart of Kea. zonectl shows Kea's reason and leaves the change unfinished. Give the file to Kea with `chown _kea:_kea /etc/kea/kea-dhcp4.conf`. On Debian and Ubuntu, AppArmor also has to allow it: add the line `/etc/kea/kea-dhcp4.conf w,` to the profile `/etc/apparmor.d/usr.sbin.kea-dhcp4` and load it with `apparmor_parser -r /etc/apparmor.d/usr.sbin.kea-dhcp4`. Then repeat the step. Try it once before the first real change: send `{"command": "config-write"}` to the control socket and expect `"result": 0`. Keep a copy of the file first.
 
 ### What invalidates an approval
 
@@ -642,10 +718,10 @@ Run `./lab/login` after a fresh `./lab/run managed` to rehearse this with Keyclo
 
 zonectl never stores a credential in its database, history or exports. The configuration names files, and zonectl reads them at each use. To rotate a credential, replace the file. No restart is needed.
 
-- A credential file must belong to the service account and must not be open to other users. Use `chmod 600`, or 440 with a private group. zonectl refuses to start with an exposed file, and it stops using a file that becomes exposed later. The command line applies the same rule to `ZONECTL_TOKEN_FILE`.
+- A credential file must not be open to other users. Give it to the service account with `chmod 600`, or to root and the private group of the service account with 640 or 440. zonectl refuses to start with an exposed file, and it stops using a file that becomes exposed later. The command line applies the same rule to `ZONECTL_TOKEN_FILE`.
 - Other users must not be able to change the server configuration, because it decides who may do what. It holds only digests of tokens.
 - systemd credentials and mounted Kubernetes or container secrets are ordinary files here and work without extra settings. A vault or trstctl can write the files.
-- Keep the database password out of the environment where you can. PostgreSQL accepts `passfile=/run/zonectl/pgpass` in `ZONECTL_DB`, or local peer authentication without a password.
+- The database connection can stand in a private file too. Name it in `ZONECTL_DB_FILE` in place of `ZONECTL_DB`. On one machine, local peer authentication needs no password at all.
 
 ## Move to another DNS provider
 

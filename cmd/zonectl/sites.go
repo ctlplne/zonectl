@@ -14,10 +14,13 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -435,7 +438,29 @@ func warnOutdated(ctx context.Context, db store.DB) {
 	}
 }
 
+// siteFiles lets one name stand for a folder. Each .json file in it is a site,
+// so a further site needs no change of the service that starts zonectl.
+func siteFiles(paths []string) ([]string, error) {
+	var out []string
+	for _, path := range paths {
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			out = append(out, path)
+			continue
+		}
+		found, err := filepath.Glob(filepath.Join(path, "*.json"))
+		if err != nil || len(found) == 0 {
+			return nil, fmt.Errorf("%s holds no site configuration that ends in .json", path)
+		}
+		out = append(out, found...)
+	}
+	return out, nil
+}
+
 func loadServers(paths []string, atSite bool) ([]*Server, error) {
+	paths, err := siteFiles(paths)
+	if err != nil {
+		return nil, err
+	}
 	var servers []*Server
 	for _, path := range paths {
 		s, err := loadSite(path, atSite)
@@ -447,10 +472,34 @@ func loadServers(paths []string, atSite bool) ([]*Server, error) {
 	return servers, nil
 }
 
+// databaseSetting returns the connection string. It can hold a password, so it
+// may stand in a protected file in place of the environment.
+func databaseSetting() (string, error) {
+	text, file := os.Getenv("ZONECTL_DB"), os.Getenv("ZONECTL_DB_FILE")
+	switch {
+	case text != "" && file != "":
+		return "", errors.New("set either ZONECTL_DB or ZONECTL_DB_FILE, not both")
+	case file != "":
+		raw, err := secret.Read(file)
+		if err != nil {
+			return "", fmt.Errorf("ZONECTL_DB_FILE: %w", err)
+		}
+		text = string(raw)
+	}
+	if text = strings.TrimSpace(text); text == "" {
+		return "", errors.New("name the database in ZONECTL_DB, or the file that holds this setting in ZONECTL_DB_FILE")
+	}
+	return text, nil
+}
+
 // openPool connects with up to want connections, within what the database
 // allows. An explicit pool_max_conns stays as the operator set it.
 func openPool(ctx context.Context, want int) (*pgxpool.Pool, error) {
-	conf, err := pgxpool.ParseConfig(os.Getenv("ZONECTL_DB"))
+	connection, err := databaseSetting()
+	if err != nil {
+		return nil, err
+	}
+	conf, err := pgxpool.ParseConfig(connection)
 	if err != nil {
 		return nil, errors.New("invalid database config")
 	}
@@ -459,7 +508,7 @@ func openPool(ctx context.Context, want int) (*pgxpool.Pool, error) {
 		_, err := c.Exec(ctx, "SET ROLE zonectl_runtime")
 		return err
 	}
-	if !strings.Contains(os.Getenv("ZONECTL_DB"), "pool_max_conns") {
+	if !strings.Contains(connection, "pool_max_conns") {
 		allowed, err := databaseLimit(ctx, conf)
 		if err != nil {
 			return nil, databaseProblem(err)
@@ -477,7 +526,7 @@ func openPool(ctx context.Context, want int) (*pgxpool.Pool, error) {
 }
 
 func serve(paths []string) error {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	jsonLog()
 	servers, err := loadServers(paths, false)
 	if err != nil {
 		return err
@@ -486,7 +535,8 @@ func serve(paths []string) error {
 	if err != nil {
 		return err
 	}
-	ctx := context.Background()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
 	// Keep connections beyond every site's limit for readiness checks and
 	// cross-site reads.
 	hooks := 0
@@ -546,6 +596,53 @@ func serve(paths []string) error {
 		}
 	}
 	slog.Info("serving", "sites", len(servers), "address", endpoint)
-	api := http.Server{Addr: endpoint, Handler: estate, ReadTimeout: 10 * time.Second, WriteTimeout: 70 * time.Second, IdleTimeout: time.Minute}
-	return api.ListenAndServe()
+	api := &http.Server{Addr: endpoint, Handler: estate, ReadTimeout: 10 * time.Second, WriteTimeout: 70 * time.Second, IdleTimeout: time.Minute}
+	asked, done := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
+	defer done()
+	err = estate.untilAsked(asked, api, api.ListenAndServe)
+	stop() // before the pool closes, which waits for its connections
+	return err
 }
+
+// stopTime is what running work gets when the program is asked to stop. A change
+// that does not finish in it continues after the next start.
+const stopTime = 25 * time.Second
+
+// untilAsked serves until the context ends. Then it takes no new work and lets
+// running requests and scheduled changes finish.
+func (e *Estate) untilAsked(ctx context.Context, api *http.Server, listen func() error) error {
+	failed := make(chan error, 1)
+	go func() { failed <- listen() }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	slog.Info("stopping")
+	last, cancel := context.WithTimeout(context.Background(), stopTime)
+	defer cancel()
+	err := api.Shutdown(last)
+	// All work of a site holds one of its slots, also what no request asked for.
+	for _, s := range e.sites {
+		for range cap(s.slots) {
+			select {
+			case s.slots <- struct{}{}:
+			case <-last.Done():
+				err = last.Err()
+			}
+		}
+	}
+	if err != nil {
+		slog.Warn("stopped before all work was finished. It continues after the next start")
+	}
+	return nil
+}
+
+// jsonLog is the log of a program that keeps running.
+func jsonLog() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	running = true
+}
+
+// running tells that errors belong into that log.
+var running bool

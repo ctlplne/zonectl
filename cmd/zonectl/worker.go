@@ -278,7 +278,7 @@ func (s *Server) keep(ctx context.Context, holder string, tick time.Duration) {
 // program. It opens no port. Management elsewhere reaches it only through the
 // database.
 func runWorker(paths []string) error {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
+	jsonLog()
 	servers, err := loadServers(paths, true)
 	if err != nil {
 		return err

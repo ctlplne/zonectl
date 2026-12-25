@@ -4,8 +4,18 @@ image:
   digest: ""
 # A pre-existing Secret in the same namespace. Do not supply credentials to Helm.
 siteSecret: ""
-# Label app.kubernetes.io/instance of the database in this namespace.
+# Label app.kubernetes.io/instance of a database in this namespace, and the port
+# of its pod. For a database elsewhere, leave the label empty and list the
+# address and port of the database under destinations.
 postgresInstance: ""
+databasePort: 5432
+# Memory grows with the number of sites and records.
+resources:
+  requests: {cpu: 50m, memory: 128Mi}
+  limits: {memory: 1Gi}
+# Key of the Secret with the certificate authorities to trust for HTTPS, such as
+# those of a cloud provider. The image contains none.
+caBundle: ""
 # Further keys of the Secret to place in /etc/zonectl, such as the client secret
 # of an organization sign-in, webhook secrets or their CA certificates.
 files: []

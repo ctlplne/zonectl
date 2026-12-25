@@ -4,7 +4,7 @@ console:
 	npm --prefix web run build
 test: console
 	go test ./...
-check: test no-host-dns license-tags
+check: test no-host-dns license-tags links
 	go vet ./...
 	go test -race ./...
 	go build -trimpath -o build/zonectl ./cmd/zonectl
@@ -53,6 +53,9 @@ chart:
 .PHONY: license-tags
 license-tags:
 	python3 -B packaging/licenses.py .
+.PHONY: links
+links:
+	python3 -B packaging/links.py .
 .PHONY: no-host-dns
 no-host-dns:
 	@! grep -rnE 'ListenPacket|dns\.ListenAndServe|dns\.Server\{[^}]*(Addr|PacketConn)|net\.Listen\("(tcp|udp)' --include='*.go' cmd internal lab terraform | grep -v 'net\.Listen("tcp", endpoint)'

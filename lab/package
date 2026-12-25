@@ -50,7 +50,9 @@ else
  install_tools /transfer/zonectl.deb
 fi
 zonectl schema | runuser -u postgres -- psql -Xq -v ON_ERROR_STOP=1 -d zonectl
-runuser -u zonectl_runtime -- zonectl init "/$doc/site.json" /var/lib/zonectl/site
+profile=/$doc/examples/site.json
+if [ ! -f "$profile" ]; then profile=/$doc/site.json; fi # an earlier release
+runuser -u zonectl_runtime -- zonectl init "$profile" /var/lib/zonectl/site
 export ZONECTL_TOKEN_FILE=/var/lib/zonectl/site/operator.token
 start_api(){
  runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql dbname=zonectl user=zonectl_runtime sslmode=disable' zonectl serve /var/lib/zonectl/site/server.json >/tmp/api.log 2>&1 &

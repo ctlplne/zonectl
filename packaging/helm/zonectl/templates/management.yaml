@@ -1,5 +1,8 @@
 {{- $name := printf "%s-zonectl" .Release.Name -}}
 {{- $labels := dict "app.kubernetes.io/name" "zonectl" "app.kubernetes.io/instance" .Release.Name -}}
+{{- if and (not .Values.postgresInstance) (not .Values.destinations) }}
+{{- fail "Name the database in this namespace with postgresInstance, or list the address and port of another one under destinations." }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -11,6 +14,7 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
+{{- if .Values.postgresInstance }}
     - to:
         - podSelector:
             matchLabels:
@@ -18,7 +22,8 @@ spec:
               app.kubernetes.io/instance: {{ .Values.postgresInstance | quote }}
       ports:
         - protocol: TCP
-          port: 5432
+          port: {{ .Values.databasePort }}
+{{- end }}
 {{- range .Values.destinations }}
     - to:
         - ipBlock:
@@ -45,6 +50,8 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      # Running requests get 25 seconds to finish.
+      terminationGracePeriodSeconds: 40
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -65,16 +72,27 @@ spec:
           imagePullPolicy: Never
           args: ["serve", "/etc/zonectl/server.json"]
           env:
-            - name: ZONECTL_DB
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.siteSecret | quote }}
-                  key: database
+            - name: ZONECTL_DB_FILE
+              value: /etc/zonectl/database
+{{- with .Values.caBundle }}
+            - name: SSL_CERT_FILE
+              value: {{ printf "/etc/zonectl/%s" . | quote }}
+{{- end }}
           readinessProbe:
             exec:
               command: ["/usr/bin/zonectl", "ready"]
             timeoutSeconds: 4
             periodSeconds: 10
+          # This asks only whether the program answers. A restart does not help
+          # while the database is away.
+          livenessProbe:
+            exec:
+              command: ["/usr/bin/zonectl", "alive"]
+            initialDelaySeconds: 60
+            timeoutSeconds: 6
+            periodSeconds: 30
+            failureThreshold: 5
+          resources: {{ .Values.resources | toJson }}
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -94,6 +112,12 @@ spec:
                 path: server.json
               - key: db-ca.crt
                 path: db-ca.crt
+              - key: database
+                path: database
+{{- with .Values.caBundle }}
+              - key: {{ . | quote }}
+                path: {{ . | quote }}
+{{- end }}
 {{- range .Values.files }}
               - key: {{ . | quote }}
                 path: {{ . | quote }}

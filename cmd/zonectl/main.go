@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -414,17 +415,29 @@ func run(args []string) error {
 		}
 		return unpackTo(args[1], args[2], os.Stdout)
 	}
+	if args[0] == "check" {
+		if len(args) < 2 {
+			return errors.New("provide one server configuration for each site, or a folder of them")
+		}
+		return check(args[1:], os.Stdout)
+	}
 	if args[0] == "worker" {
 		if len(args) < 2 {
-			return errors.New("provide one server configuration for each site")
+			return errors.New("provide one server configuration for each site, or a folder of them")
 		}
 		return runWorker(args[1:])
 	}
 	if args[0] == "serve" {
 		if len(args) < 2 {
-			return errors.New("provide one server configuration for each site")
+			return errors.New("provide one server configuration for each site, or a folder of them")
 		}
 		return serve(args[1:])
+	}
+	if args[0] == "alive" {
+		if len(args) != 1 {
+			return errors.New("unexpected command arguments")
+		}
+		return alive(http.DefaultTransport)
 	}
 	stream := args[0] == "--token-stdin"
 	if stream {
@@ -599,8 +612,25 @@ func run(args []string) error {
 	}
 	return nil
 }
+
+// alive succeeds if the program answers at all. A supervisor can restart one
+// that does not, and leaves it alone while only the database is away.
+func alive(way http.RoundTripper) error {
+	client := http.Client{Timeout: 5 * time.Second, Transport: way}
+	resp, err := client.Get("http://" + endpoint + "/v1/ready")
+	if err != nil {
+		return errors.New("zonectl does not answer on " + endpoint)
+	}
+	resp.Body.Close()
+	return nil
+}
+
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if running {
+			slog.Error(err.Error())
+			os.Exit(1)
+		}
 		log.Fatal(err)
 	}
 }

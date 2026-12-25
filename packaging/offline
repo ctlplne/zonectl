@@ -51,7 +51,19 @@ if [ -n "${ZONECTL_RELEASE_KEY:-}" ]; then
 else
  echo 'Not signed. Set ZONECTL_RELEASE_KEY to sign.' >&2
 fi
-find "$dir" -exec touch -t "$(python3 -c 'import sys,time; print(time.strftime("%Y%m%d%H%M.%S",time.localtime(int(sys.argv[1]))))' "$epoch")" {} +
-COPYFILE_DISABLE=1 tar -C "$out" --uid 0 --gid 0 -cf "$out/$name.tar" "$name"
+# The tar programs of Linux and macOS take different options for this.
+python3 - "$out" "$name" "$epoch" <<'PY'
+import pathlib,sys,tarfile
+out,name,epoch=pathlib.Path(sys.argv[1]),sys.argv[2],int(sys.argv[3])
+with tarfile.open(out/(name+'.tar'),'w',format=tarfile.USTAR_FORMAT) as tar:
+    for path in [out/name,*sorted((out/name).iterdir())]:
+        entry=tar.gettarinfo(path,str(path.relative_to(out)))
+        entry.uid=entry.gid=0
+        entry.uname=entry.gname='root'
+        entry.mtime=epoch
+        if path.is_file():
+            with path.open('rb') as f: tar.addfile(entry,f)
+        else: tar.addfile(entry)
+PY
 rm -rf "${dir:?}"
 (cd "$out" && shasum -a 256 "$name.tar")

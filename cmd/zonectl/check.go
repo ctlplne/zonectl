@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/miekg/dns"
+	"zonectl/internal/provider"
+)
+
+// check asks every server of each site once and says what is missing. It needs
+// no database and changes nothing, so it comes before the first start.
+func check(paths []string, out io.Writer) error {
+	servers, err := loadServers(paths, true)
+	if err != nil {
+		return err
+	}
+	failed := 0
+	for _, s := range servers {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		failed += s.check(ctx, out)
+		cancel()
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d checks failed. Until they pass, the site shows incomplete data and accepts no changes", failed)
+	}
+	return nil
+}
+
+func (s *Server) check(ctx context.Context, out io.Writer) (failed int) {
+	c := s.Provider
+	fmt.Fprintf(out, "Site %s: %s, %s and %s\n", c.Scope.Site, c.Scope.Prefix, c.Scope.Zone, c.Scope.Reverse)
+	line := func(what, problem, found string) {
+		if problem == "" {
+			fmt.Fprintf(out, "  ok      %s%s\n", what, found)
+			return
+		}
+		failed++
+		fmt.Fprintf(out, "  FAILED  %s: %s\n", what, problem)
+		if tip := hint(problem); tip != "" {
+			fmt.Fprintf(out, "          %s\n", tip)
+		}
+	}
+	snap := c.CollectServices(ctx, nil)
+	records := map[string]int{}
+	for _, r := range snap.Records {
+		records[r.Zone]++
+	}
+	for i, src := range snap.Sources {
+		found := ""
+		switch i {
+		case 0:
+			found = fmt.Sprintf(", %d record sets", records[c.Scope.Zone])
+		case 1:
+			found = fmt.Sprintf(", %d record sets", records[c.Scope.Reverse])
+		case 2:
+			found = fmt.Sprintf(", %d pools and %d reservations", len(snap.Network.Pools), len(snap.Network.Reservations))
+		case 3:
+			found = fmt.Sprintf(", %d leases", len(snap.Network.Leases))
+		}
+		line(src.System, src.Problem, found)
+	}
+	for _, server := range []struct {
+		role, address string
+		authority     bool
+	}{{"Authority", c.Authority, true}, {"Resolver", c.Resolver, false}} {
+		for _, zone := range []string{c.Scope.Zone, c.Scope.Reverse} {
+			a := c.Lookup(ctx, server.authority, zone, dns.TypeA)
+			problem := a.Source.Problem
+			if problem == "" && a.Status != "NOERROR" {
+				problem = "it answers " + a.Status + ", so it does not know this zone"
+			}
+			line(fmt.Sprintf("%s %s for %s", server.role, server.address, zone), problem, "")
+		}
+	}
+	now := time.Now()
+	if c.PeerSocket != "" {
+		line("Kea peer", snap.PeerProblem(now), "")
+	}
+	if c.PlanSystem() != "" {
+		_, err := c.ReadPlan(ctx, s.Delegated)
+		problem := ""
+		if err != nil {
+			problem = err.Error()
+		}
+		line(c.PlanSystem()+" address plan", problem, "")
+	}
+	for _, r := range snap.Network.Restricts {
+		fmt.Fprintf(out, "  note    %s. Device changes are blocked.\n", r)
+	}
+	if s.Execution == (provider.Grant{}) {
+		fmt.Fprintln(out, "  note    zonectl only reads here, because there is no Execution grant.")
+	} else if snap.Network.Pools != nil {
+		if _, _, err := s.Delegated.Addresses(c.Scope, snap.Network.Pools); err != nil {
+			line("Delegated range "+s.Delegated.First+" to "+s.Delegated.Last, err.Error(), "")
+		}
+	}
+	return failed
+}
+
+// hint names the usual cause of a problem that a first installation meets.
+func hint(problem string) string {
+	for text, tip := range map[string]string{
+		"Kea socket unavailable": "Check that Kea runs, that its configuration has this control-socket, and that this user may write to the socket.",
+		"command not supported":  "Kea answers this only with the hook library libdhcp_lease_cmds.so.",
+		"Kea scope mismatch":     "Compare SubnetID and Prefix with the subnet in Kea.",
+		"PowerDNS unavailable":   "Check that PowerDNS has api=yes and webserver=yes, and that API names its webserver-address and webserver-port.",
+		"PowerDNS HTTP 401":      "The key in KeyFile is not the api-key of PowerDNS.",
+		"PowerDNS HTTP 404":      "PowerDNS does not have this zone. Compare Zone and Reverse with its zones.",
+		"missing API key":        "The KeyFile is missing or empty, or this user may not read it.",
+	} {
+		if strings.Contains(problem, text) {
+			return tip
+		}
+	}
+	return ""
+}

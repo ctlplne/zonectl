@@ -1,0 +1,123 @@
+#!/bin/sh
+# Run zonectl as a systemd service with the commands of packaging/LINUX.md. The
+# machine is a disposable container without any network. PostgreSQL runs in a
+# second one, and both share only a Unix socket. Run make deb first. The node
+# image of kind serves as the machine, because it contains systemd.
+set -eu
+cd "$(dirname "$0")/.."
+umask 077
+package=${ZONECTL_PACKAGE:-build/package}
+(cd "$package" && shasum -a 256 -c SHA256SUMS >/dev/null)
+machine_image=kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+pg_image=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+machine=zonectl-service-machine-$$
+db=zonectl-service-db-$$
+socket=$(docker volume create --label "org.zonectl.test=service-$$")
+cleanup(){
+ docker rm -f -v "$machine" "$db" >/dev/null 2>&1 || true
+ if [ "$(docker volume inspect --format '{{index .Labels "org.zonectl.test"}}' "$socket")" = "service-$$" ]; then docker volume rm "$socket" >/dev/null; fi
+}
+trap cleanup EXIT
+docker run -d --pull never --network none --name "$db" --label org.zonectl.test=service -v "$socket:/var/run/postgresql" -e POSTGRES_HOST_AUTH_METHOD=trust "$pg_image" -c listen_addresses= >/dev/null
+# A real machine shares its mounts from the start. In a container that has to be
+# said, or systemd cannot show a service its credentials.
+docker run -d --pull never --network none --name "$machine" --label org.zonectl.test=service --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
+ -v "$socket:/run/postgresql" --entrypoint sh "$machine_image" -c 'mount --make-rshared /; systemctl mask containerd.service kubelet.service >/dev/null 2>&1; exec /sbin/init' >/dev/null
+test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}}' "$machine")" = 'none 0'
+on(){ docker exec -i "$machine" sh -eu; }
+sql(){ docker exec -i -u postgres "$db" psql -qtAX -v ON_ERROR_STOP=1 "$@"; }
+for i in $(seq 1 60); do if docker exec "$machine" systemctl is-system-running 2>/dev/null | grep -q 'running\|degraded' && docker exec "$db" sh -c 'test "$(cat /proc/1/comm)" = postgres && pg_isready -q'; then break; fi; sleep 1; done
+docker exec "$machine" systemctl is-system-running | grep -q 'running\|degraded'
+echo "PASS $(docker exec "$machine" systemctl --version | head -1) on $(docker exec "$machine" sh -c '. /etc/os-release; echo "$PRETTY_NAME"') without a network"
+
+docker cp "$package/zonectl.deb" "$machine:/root/zonectl.deb"
+on <<'INNER'
+dpkg -i /root/zonectl.deb >/dev/null
+systemd-sysusers
+systemctl daemon-reload
+systemd-analyze verify /usr/lib/systemd/system/zonectl.service /usr/lib/systemd/system/zonectl-worker.service
+test "$(systemctl is-enabled zonectl 2>/dev/null || true) $(systemctl is-active zonectl || true)" = 'disabled inactive'
+test "$(getent passwd zonectl_runtime | cut -d: -f6,7)" = /var/lib/zonectl:/usr/sbin/nologin
+echo 'PASS the package started nothing, and both units are valid'
+INNER
+# PostgreSQL recognizes the account of the service by its name, as on one machine.
+id=$(docker exec "$machine" id -u zonectl_runtime)
+docker exec "$db" adduser -D -H -u "$id" zonectl_runtime
+docker exec -u postgres "$db" createdb zonectl
+docker exec "$machine" zonectl schema | sql -d zonectl 2>/dev/null
+docker exec "$db" sh -ec 'sed -i "s/^local  *all  *all  *trust/local all all peer/" /var/lib/postgresql/data/pgdata/pg_hba.conf 2>/dev/null || sed -i "s/^local  *all  *all  *trust/local all all peer/" "$PGDATA/pg_hba.conf"'
+sql -c 'SELECT pg_reload_conf()' >/dev/null
+on <<'INNER'
+install -d -m 0750 -g zonectl_runtime /etc/zonectl /etc/zonectl/sites
+install -m 0600 /dev/null /etc/zonectl/database
+echo 'host=/var/run/postgresql user=zonectl_runtime dbname=zonectl' > /etc/zonectl/database
+umask 077
+zonectl init /usr/share/zonectl/examples/site.json /root/bench
+install -m 0640 -g zonectl_runtime /root/bench/server.json /etc/zonectl/sites/bench.json
+if runuser -u zonectl_runtime -- zonectl check /etc/zonectl/sites >/root/check 2>&1; then echo 'found servers that do not exist'; exit 1; fi
+grep -q 'FAILED  Kea leases: Kea socket unavailable' /root/check
+grep -q 'FAILED  PowerDNS lab.test.: missing API key' /root/check
+grep -q '8 checks failed' /root/check
+systemctl enable --now zonectl 2>/dev/null
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+zonectl ready | grep -qx '"ready"' || { journalctl -u zonectl --no-pager | tail; exit 1; }
+export ZONECTL_TOKEN_FILE=/root/bench/operator.token
+zonectl refresh /usr/share/zonectl/lab/plan.csv >/dev/null
+zonectl history | sha256sum >/root/history
+journalctl -u zonectl --no-pager -o cat | grep -q '"msg":"serving","sites":1,"address":"127.0.0.1:8771"'
+echo 'PASS the commands of the guide created a site, the check named each missing server, and the service answered'
+
+pid=$(systemctl show -P MainPID zonectl)
+test "$(ps -o user= -p "$pid" | cut -c1-7)" = zonectl
+for want in 'CapEff:	0000000000000000' 'CapBnd:	0000000000000000' 'NoNewPrivs:	1' 'Seccomp:	2'; do grep -qx "$want" "/proc/$pid/status" || { echo "not limited: $want"; exit 1; }; done
+if nsenter -t "$pid" -m -- touch /etc/zonectl/x 2>/dev/null || nsenter -t "$pid" -m -- touch /usr/bin/x 2>/dev/null; then echo 'the service can write outside its folder'; exit 1; fi
+nsenter -t "$pid" -m -- touch /var/lib/zonectl/x; rm /var/lib/zonectl/x
+test "$(stat -c '%a %U' /var/lib/zonectl /etc/zonectl/database | tr '\n' ' ')" = '700 zonectl_runtime 600 root '
+if tr '\0' '\n' <"/proc/$pid/environ" | grep -q 'user=zonectl_runtime'; then echo 'the connection stands in the environment'; exit 1; fi
+ss -Hltn 2>/dev/null | awk '{print $4}' | sort -u >/root/ports || true
+systemd-analyze security --no-pager zonectl | tail -1
+level=$(systemd-analyze security --no-pager zonectl | tail -1 | grep -o '[0-9][0-9]*\.[0-9]')
+awk -v x="$level" 'BEGIN{exit !(x<2)}'
+echo "PASS the service has no rights of an administrator, writes only to its own folder, and systemd rates its exposure $level of 10"
+
+kill -KILL "$pid"
+for i in $(seq 1 30); do if test "$(systemctl show -P NRestarts zonectl)" = 1 && zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+test "$(systemctl show -P NRestarts zonectl)" = 1
+zonectl history | sha256sum | cmp - /root/history
+begin=$(date +%s)
+systemctl stop zonectl
+test "$(( $(date +%s)-begin ))" -lt 15
+test "$(systemctl show -P Result zonectl)" = success
+journalctl -u zonectl --no-pager -o cat | tail -5 | grep -q '"msg":"stopping"'
+echo 'PASS systemd restarted a killed service, and a stop was clean'
+INNER
+docker stop -t 10 "$db" >/dev/null
+docker exec "$machine" systemctl start zonectl
+sleep 8
+on <<'INNER'
+test "$(systemctl show -P NRestarts zonectl)" -ge 1
+if zonectl ready >/dev/null 2>&1; then exit 1; fi
+journalctl -u zonectl --no-pager -o cat | tail -20 | grep '"level":"ERROR"' | grep -q 'cannot use the database'
+INNER
+docker start "$db" >/dev/null
+on <<'INNER'
+export ZONECTL_TOKEN_FILE=/root/bench/operator.token
+for i in $(seq 1 60); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+zonectl history | sha256sum | cmp - /root/history
+echo 'PASS without a database the service logged an error and tried again until it was back'
+dpkg -i /root/zonectl.deb >/dev/null
+INNER
+docker exec "$machine" zonectl update-sql | sql -d zonectl 2>/dev/null
+on <<'INNER'
+export ZONECTL_TOKEN_FILE=/root/bench/operator.token
+systemctl daemon-reload
+systemctl restart zonectl
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+zonectl history | sha256sum | cmp - /root/history
+systemctl disable --now zonectl 2>/dev/null
+dpkg -r zonectl >/dev/null
+test ! -e /usr/bin/zonectl; test ! -e /usr/lib/systemd/system/zonectl.service
+test -s /etc/zonectl/sites/bench.json; test -d /var/lib/zonectl
+echo 'PASS an upgrade kept the history, and the removal left the settings, the locks and the database'
+INNER
+test "$(sql -d zonectl -c 'SELECT count(*)>0 FROM zonectl.events')" = t

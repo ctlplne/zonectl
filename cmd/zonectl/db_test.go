@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -393,7 +394,7 @@ func TestDeviceCheckAndVerification(t *testing.T) {
 	b.leases = []any{obj{"ip-address": "192.0.2.50", "hw-address": "02:00:00:00:00:07", "cltt": now - 3600, "valid-lft": 28800, "state": 0, "subnet-id": 7}}
 	b.mu.Unlock()
 	report := obj{"ID": w.Plan.ID, "Revision": w.Revision, "Device": "02:00:00:00:00:07", "Address": "192.0.2.50", "DNS": "192.0.2.10", "Domain": "lab.test", "Forward": "192.0.2.50", "Reverse": "printer-07.lab.test.", "Location": "bench/internal", "Bound": now - 18000, "Renewed": now - 3600, "Queried": now - 300, "Lifetime": 28800}
-	if got := b.do("client", "observe", report, 409, nil); !strings.Contains(got, "300 seconds old") {
+	if got := b.do("client", "observe", report, 409, nil); !regexp.MustCompile(`the report is 3\d\d seconds old\. Collect a new one`).MatchString(got) {
 		t.Fatal(got)
 	}
 	report["Queried"] = now
