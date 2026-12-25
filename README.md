@@ -1132,8 +1132,8 @@ A class that only adds options does not stop device changes. The approver sees i
 
 - `reservations-in-subnet` is off, or an older `reservation-mode` ignores the subnet's reservations
 - `host-reservation-identifiers` leaves out the MAC address, or the DUID for DHCPv6
-- `client-class` limits the subnet or its shared network to some clients
-- a class named `DROP`
+- `client-class`, or `client-classes` in Kea 3, limits the subnet, its shared network or one of its DNS options to some clients
+- a class named `DROP` or `REJECT`
 - a class that sets lease times or anything zonectl does not know
 - a class that sets DNS servers or a domain name which the subnet itself does not set
 

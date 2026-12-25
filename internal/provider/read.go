@@ -58,7 +58,13 @@ type Zone struct {
 		}
 	}
 }
-type option4 struct{ Name, Data string }
+type option4 struct {
+	Name, Data string
+	// Classes limits the option to some clients, from Kea 3 on.
+	Classes []string `json:"client-classes"`
+	// Never keeps the option from every client, whatever another level says.
+	Never bool `json:"never-send"`
+}
 type relay4 struct {
 	Addresses []string `json:"ip-addresses"`
 	Legacy    string   `json:"ip-address"`
@@ -79,6 +85,20 @@ func (r hostRules) over(use bool) bool {
 		return r.Mode == "all" || r.Mode == "out-of-pool"
 	}
 	return use
+}
+
+// guards are the classes that a subnet or shared network is kept for. Kea 3 has
+// a list in place of the single name. A client needs one of them.
+type guards struct {
+	One  string   `json:"client-class"`
+	Many []string `json:"client-classes"`
+}
+
+func (g guards) names() []string {
+	if g.One != "" {
+		return []string{g.One}
+	}
+	return g.Many
 }
 
 // class4 keeps the names of the keys that zonectl does not know.
@@ -109,7 +129,7 @@ func (c *class4) UnmarshalJSON(b []byte) error {
 
 type network4 struct {
 	hostRules
-	Guard   string `json:"client-class"`
+	guards
 	Name    string
 	Options []option4 `json:"option-data"`
 	Relay   relay4
@@ -117,7 +137,7 @@ type network4 struct {
 }
 type subnet4 struct {
 	hostRules
-	Guard        string    `json:"client-class"`
+	guards
 	Lifetime     int       `json:"valid-lifetime"`
 	Renew        int       `json:"renew-timer"`
 	Rebind       int       `json:"rebind-timer"`
@@ -692,6 +712,9 @@ func (conf Config4) updatePolicy(d *ddi.DHCP) error {
 func options4(opts []option4) map[string]string {
 	out := map[string]string{}
 	for _, opt := range opts {
+		if len(opt.Classes) > 0 {
+			continue // Not every client gets it.
+		}
 		switch opt.Name {
 		case "domain-name", "domain-name-servers", "routers", "ntp-servers", "dns-servers", "domain-search", "dhcp-server-identifier":
 			out[opt.Name] = opt.Data
@@ -702,9 +725,16 @@ func options4(opts []option4) map[string]string {
 func (conf Config4) policy(in network4, sub subnet4, d *ddi.DHCP) error {
 	// An option of the subnet replaces that of its shared network, which
 	// replaces the global one.
-	d.Options = options4(conf.Dhcp4.Options)
-	maps.Copy(d.Options, options4(in.Options))
-	maps.Copy(d.Options, options4(sub.Options))
+	levels := [][]option4{conf.Dhcp4.Options, in.Options, sub.Options}
+	d.Options = map[string]string{}
+	for _, list := range levels {
+		maps.Copy(d.Options, options4(list))
+	}
+	for _, o := range slices.Concat(levels...) {
+		if o.Never {
+			delete(d.Options, o.Name)
+		}
+	}
 	// Kea uses the relays of the shared network only if the subnet has none.
 	relay := sub.Relay
 	if len(relay.Addresses) == 0 && relay.Legacy == "" {
@@ -754,17 +784,30 @@ func (conf Config4) restricts(in network4, sub subnet4) (out []string) {
 	if list := conf.Dhcp4.Identifiers; len(list) > 0 && !slices.Contains(list, id) {
 		out = append(out, "Kea does not look up reservations by "+id)
 	}
-	for _, guard := range []string{sub.Guard, in.Guard} {
-		if guard != "" {
-			out = append(out, "Kea serves this subnet only to clients of class "+guard)
+	for _, names := range [][]string{sub.names(), in.names()} {
+		if len(names) > 0 {
+			out = append(out, "Kea serves this subnet only to clients of class "+strings.Join(names, " or "))
+		}
+	}
+	for _, list := range [][]option4{conf.Dhcp4.Options, in.Options, sub.Options} {
+		for _, o := range list {
+			switch o.Name {
+			case "domain-name", "domain-name-servers", "dns-servers", "domain-search":
+				if len(o.Classes) > 0 {
+					out = append(out, "Kea sends "+o.Name+" only to clients of class "+strings.Join(o.Classes, " or "))
+				}
+			}
 		}
 	}
 	// Options of the subnet win over those of a class. Options from any other
 	// level may not.
 	own := options4(sub.Options)
 	for _, class := range conf.Dhcp4.Classes {
-		if class.Name == "DROP" {
+		switch class.Name {
+		case "DROP":
 			out = append(out, "Kea drops the clients of class DROP")
+		case "REJECT": // from Kea 3.2 on
+			out = append(out, "Kea turns the clients of class REJECT away")
 		}
 		for _, k := range class.Other {
 			out = append(out, "Class "+class.Name+" sets "+k)
@@ -774,7 +817,7 @@ func (conf Config4) restricts(in network4, sub subnet4) (out []string) {
 			case "":
 				out = append(out, "Class "+class.Name+" sets an option without a name")
 			case "domain-name", "domain-name-servers", "dns-servers", "domain-search":
-				if own[o.Name] == "" {
+				if own[o.Name] == "" || o.Never {
 					out = append(out, "Class "+class.Name+" can replace "+o.Name)
 				}
 			}
@@ -797,7 +840,9 @@ func (c Config) Leases(ctx context.Context) ([]ddi.Lease, error) {
 			continue // A delegated prefix is not an address in this subnet.
 		}
 		ip, e := netip.ParseAddr(l.IP)
-		if l.ID != c.Scope.SubnetID || e != nil || !netip.MustParsePrefix(c.Scope.Prefix).Contains(ip) || l.CLTT <= 0 || l.Lifetime <= 0 {
+		// A lifetime of 0 is right. From 2.4 on, Kea keeps the lease of a device
+		// that signed off, and ends it at once.
+		if l.ID != c.Scope.SubnetID || e != nil || !netip.MustParsePrefix(c.Scope.Prefix).Contains(ip) || l.CLTT <= 0 || l.Lifetime < 0 {
 			return nil, errors.New("unexpected lease")
 		}
 		device := l.MAC

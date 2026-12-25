@@ -94,6 +94,23 @@ func TestConfigurationHashIsNotSentBack(t *testing.T) {
 	}
 }
 
+// From 2.4 on, Kea keeps the lease of a device that signed off, with a lifetime
+// of 0. One such device must not make a whole site unreadable.
+func TestReleasedLease(t *testing.T) {
+	const lease = `{"ip-address":"192.0.2.%d","hw-address":"02:00:00:00:00:%02d","cltt":1700000000,"valid-lft":%s,"state":%d,"subnet-id":7}`
+	for i, state := range []int{0, 3} {
+		socket, _ := keaStub(t, `{"test-leases":[`+fmt.Sprintf(lease, 60, 60, "3600", 0)+","+fmt.Sprintf(lease, 61, 61, "0", state)+`]}`)
+		l, err := keaSite(socket).Leases(context.Background())
+		if err != nil || len(l) != 2 || l[1].End != l[1].Start || l[1].State != state {
+			t.Fatal(i, l, err)
+		}
+	}
+	socket, _ := keaStub(t, `{"test-leases":[`+fmt.Sprintf(lease, 60, 60, "-1", 0)+`]}`)
+	if _, err := keaSite(socket).Leases(context.Background()); err == nil {
+		t.Fatal("accepted a lifetime that cannot be")
+	}
+}
+
 func TestManyLeases(t *testing.T) {
 	var b strings.Builder
 	pad := strings.Repeat("x", 900) // stands for user-context and long client IDs

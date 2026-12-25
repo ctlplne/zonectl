@@ -25,6 +25,13 @@ func TestRestricts(t *testing.T) {
 		"drop":                   {`"client-classes":[{"name":"DROP","test":"x"}]`, ``, dns4, "class DROP"},
 		"guarded subnet":         {``, ``, dns4 + `,"client-class":"KNOWN"`, "only to clients of class KNOWN"},
 		"guarded network":        {``, `"client-class":"Print"`, dns4, "only to clients of class Print"},
+		"guarded subnet, Kea 3":  {``, ``, dns4 + `,"client-classes":["KNOWN","Print"]`, "only to clients of class KNOWN or Print"},
+		"guarded network, Kea 3": {``, `"client-classes":["Print"]`, dns4, "only to clients of class Print"},
+		"option for some, Kea 3": {``, ``, `"option-data":[{"name":"domain-name-servers","data":"192.0.2.10"},{"name":"domain-name","data":"lab.test","client-classes":["Print"]}]`, "sends domain-name only to clients of class Print"},
+		"class takes it, Kea 3":  {`"client-classes":[{"name":"Print","option-data":[{"name":"domain-name","never-send":true}]}]`, ``, dns4, "Class Print can replace domain-name"},
+		"rejected, Kea 3":        {`"client-classes":[{"name":"REJECT","test":"x"}]`, ``, dns4, "class REJECT"},
+		"other option, Kea 3":    {``, ``, dns4[:len(dns4)-1] + `,{"name":"ntp-servers","data":"192.0.2.10","client-classes":["Print"]}]`, ""},
+		"no guard, Kea 3":        {``, `"client-classes":[]`, dns4 + `,"client-classes":[]`, ""},
 		"ignored everywhere":     {`"reservations-in-subnet":false`, ``, dns4, "ignores the reservations"},
 		"ignored, old name":      {``, ``, dns4 + `,"reservation-mode":"disabled"`, "ignores the reservations"},
 		"only global, old name":  {``, `"reservation-mode":"global"`, dns4, "ignores the reservations"},
@@ -80,6 +87,13 @@ func TestRelayProjection(t *testing.T) {
 		}
 	}
 	c.Dhcp4.Subnets[0].Relay.Addresses = nil
+	// Kea 3 can keep an option from everyone, or give it to some clients only.
+	c.Dhcp4.Options = []option4{{Name: "domain-name", Data: "lab.test"}, {Name: "domain-search", Data: "lab.test"}, {Name: "ntp-servers", Data: "192.0.2.9", Classes: []string{"LabPrint"}}}
+	c.Dhcp4.Subnets[0].Options = []option4{{Name: "domain-name", Never: true}}
+	d = ddi.DHCP{}
+	if err := c.policy(network4{}, c.Dhcp4.Subnets[0], &d); err != nil || len(d.Options) != 1 || d.Options["domain-search"] != "lab.test" {
+		t.Fatal(d.Options, err)
+	}
 	c.Dhcp4.Classes = append(c.Dhcp4.Classes, c.Dhcp4.Classes[0])
 	if c.policy(network4{}, c.Dhcp4.Subnets[0], &ddi.DHCP{}) == nil {
 		t.Fatal("accepted duplicate class")

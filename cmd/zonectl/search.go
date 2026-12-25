@@ -147,9 +147,9 @@ func inventoryEntries(s ddi.Snapshot, jobs []store.Work, now time.Time) []invent
 		add(s.DHCPSource()+" reservation", "Configured reservation", "", a)
 	}
 	for _, l := range s.Network.Leases {
-		detail := fmt.Sprintf("State %d", l.State)
-		if l.State == 1 {
-			detail = "Declined"
+		detail, known := map[int]string{1: "Declined", 2: "Expired and reclaimed", 3: "Released by the device", 4: "Registered by the device"}[l.State]
+		if !known {
+			detail = fmt.Sprintf("State %d", l.State)
 		}
 		if l.State == 0 {
 			detail = "Expired"

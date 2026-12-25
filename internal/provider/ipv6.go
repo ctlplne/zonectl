@@ -99,7 +99,7 @@ func (list leases6) validate(s ddi.V6Scope) ([]ddi.V6Lease, error) {
 	out := []ddi.V6Lease{}
 	for _, lease := range list.Leases {
 		value, err := s.Resource(lease.IP, lease.Type, lease.Length)
-		if err != nil || lease.ID != s.SubnetID || lease.CLTT <= 0 || lease.Preferred < 0 || lease.Valid <= 0 || lease.Preferred > lease.Valid || lease.Valid > 4294967295 {
+		if err != nil || lease.ID != s.SubnetID || lease.CLTT <= 0 || lease.Preferred < 0 || lease.Valid < 0 || lease.Preferred > lease.Valid || lease.Valid > 4294967295 {
 			return nil, errors.New("invalid or out-of-scope IPv6 lease")
 		}
 		out = append(out, ddi.V6Lease{Resource: value, Type: lease.Type, IAID: lease.IAID, Start: lease.CLTT, PreferredUntil: lease.CLTT + lease.Preferred, End: lease.CLTT + lease.Valid, State: lease.State})

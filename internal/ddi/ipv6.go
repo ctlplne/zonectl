@@ -102,7 +102,7 @@ func (v IPv6) Usage(now time.Time) (DelegationUse, error) {
 	use.Total = new(big.Int).Lsh(big.NewInt(1), uint(v.Scope.DelegatedBits-pool.Bits())).String()
 	seen := map[string]bool{}
 	for _, l := range v.Leases {
-		if seen[l.Resource] || l.Start > now.Unix() || l.Start <= 0 || l.End <= l.Start || l.PreferredUntil < l.Start || l.PreferredUntil > l.End {
+		if seen[l.Resource] || l.Start > now.Unix() || l.Start <= 0 || l.End < l.Start || l.PreferredUntil < l.Start || l.PreferredUntil > l.End {
 			return DelegationUse{}, errors.New("duplicate or inconsistent IPv6 lease")
 		}
 		seen[l.Resource] = true

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -470,13 +471,24 @@ func TestNetworkTrouble(t *testing.T) {
 	}
 }
 
+// used returns the processor time of this process. Wall-clock time would blame
+// the code for everything else that runs on a busy machine.
+func used(t *testing.T) time.Duration {
+	t.Helper()
+	var r syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &r); err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(r.Utime.Nano() + r.Stime.Nano())
+}
+
 func TestLargeNetworkPlan(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("domain,prefix,kind,name\nd,,domain,\nd,10.0.0.0/8,container,\n")
 	for i := range 4000 {
 		fmt.Fprintf(&b, "d,10.%d.%d.0/24,network,Net %d\n", i/256, i%256, i)
 	}
-	start := time.Now()
+	start := used(t)
 	n := planned(t, b.String())
 	e, err := n.Change(steps(t, "action,domain,prefix,length\nnext,d,10.0.0.0/8,24"), nil)
 	if err != nil || e.Rows[0].After.Prefix != "10.15.160.0/24" {
@@ -485,7 +497,7 @@ func TestLargeNetworkPlan(t *testing.T) {
 	if view := n.View(func(Block) bool { return true }); len(view) != 4002 || view[1].Percent != 6 {
 		t.Error(len(view), view[1])
 	}
-	if took := time.Since(start); took > patience*10*time.Second {
+	if took := used(t) - start; took > patience*10*time.Second {
 		t.Error("4000 networks took", took)
 	}
 	// Many requests for the next network in one very full container.
@@ -497,11 +509,11 @@ func TestLargeNetworkPlan(t *testing.T) {
 		big.domains["d"] = append(big.domains["d"], netEntry{p, Block{Domain: "d", Prefix: p.String(), Kind: Subnet}})
 	}
 	sheet := "action,domain,prefix,length\n" + strings.Repeat("next,d,10.0.0.0/8,24\n", 100)
-	start = time.Now()
+	start = used(t)
 	if _, err := big.Change(steps(t, sheet), nil); err != nil {
 		t.Fatal(err)
 	}
-	took := time.Since(start)
+	took := used(t) - start
 	t.Log("100 times the next network among 60000:", took)
 	if took > patience*10*time.Second {
 		t.Error("too slow", took)

@@ -23,6 +23,11 @@ func TestLeaseScopeAndMinimization(t *testing.T) {
 	if e != nil || len(l) != 1 || l[0].End != 1060 || l[0].Resource != "2001:db8:7100:ffff::/64" {
 		t.Fatal(l, e)
 	}
+	// Kea keeps the lease of a device that signed off, and ends it at once.
+	released := strings.NewReplacer(`"preferred-lft":50`, `"preferred-lft":0`, `"valid-lft":60`, `"valid-lft":0,"state":3`).Replace(fixture)
+	if l, err := parse(released); err != nil || l[0].End != 1000 || l[0].State != 3 {
+		t.Fatal(l, err)
+	}
 	b, _ := json.Marshal(l)
 	if strings.Contains(string(b), "synthetic-identifier") {
 		t.Fatal("raw DUID retained")
