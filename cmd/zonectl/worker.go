@@ -29,6 +29,7 @@ var needsSite = []string{
 	"GET /v1/views", "GET /v1/validation", "GET /v1/dhcp6", "POST /v1/delegation",
 	"POST /v1/request", "POST /v1/approve", "POST /v1/apply", "POST /v1/observe", "POST /v1/retire", "POST /v1/review", "POST /v1/withdraw", "POST /v1/release",
 	"POST /v1/challenge", "POST /v1/unchallenge", "GET /v1/move", "POST /v1/move", "POST /v1/bulk", "GET /v1/restore", "POST /v1/restore",
+	"GET /v1/records", "POST /v1/records", "GET /v1/signing", "POST /v1/signing", "GET /v1/explain",
 }
 
 const (
@@ -168,8 +169,10 @@ func (s *Server) hold(ctx context.Context, holder string, tick time.Duration) er
 	var running sync.WaitGroup
 	if site.Execution.Exclusive {
 		running.Go(func() { site.scheduler(work, slots, scheduleEvery) })
+		running.Go(func() { site.recordWatch(work, slots, recordTick) })
 	}
 	running.Go(func() { site.domainWatch(work, slots, domainTick) })
+	running.Go(func() { site.keyWatch(work, slots, keyTick) })
 	if site.Watch != nil {
 		running.Go(func() { site.watch(work, slots, watchTick) })
 	}

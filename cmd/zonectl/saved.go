@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"sync/atomic"
 	"time"
@@ -37,8 +38,69 @@ type siteCache struct {
 	entries atomic.Pointer[entriesEntry]
 	list    atomic.Pointer[listEntry]
 	use     atomic.Pointer[useEntry]
+	// records holds the open record and key changes.
+	records atomic.Pointer[recordEntry]
 	// networks is set only at the site that looks after the network plan.
 	networks atomic.Pointer[netState]
+}
+
+// recordEntry lists the open record and key changes, valid for the number of
+// their last event.
+type recordEntry struct {
+	seq       int64
+	open      []ddi.RecordChange
+	temporary []ddi.RecordChange // live changes with an approved end
+	keys      []ddi.KeyChange
+}
+
+// recordsAt returns the open record and key changes. A fresh head that names
+// their last event saves the way to the database.
+func (s *Server) recordsAt(ctx context.Context, h *store.Head) (open *recordEntry, err error) {
+	if h != nil && s.cache != nil {
+		if h.Records == 0 {
+			return &recordEntry{}, nil
+		}
+		if c := s.cache.records.Load(); c != nil && c.seq == h.Records {
+			return c, nil
+		}
+	}
+	err = s.DB.Do(ctx, false, func(t *store.Tx) (e error) { open, e = s.openRecords(t); return e })
+	return open, err
+}
+
+func (s *Server) openRecords(t *store.Tx) (*recordEntry, error) {
+	seq, err := t.RecordSeq()
+	if err != nil || seq == 0 {
+		return &recordEntry{}, err
+	}
+	if s.cache != nil {
+		if c := s.cache.records.Load(); c != nil && c.seq == seq {
+			return c, nil
+		}
+	}
+	all, err := t.RecordChanges()
+	if err != nil {
+		return nil, err
+	}
+	keys, err := t.KeyChanges()
+	if err != nil {
+		return nil, err
+	}
+	e := &recordEntry{seq: seq, temporary: ddi.Temporary(all)}
+	for _, c := range keys {
+		if c.Open() {
+			e.keys = append(e.keys, c)
+		}
+	}
+	for _, c := range all {
+		if !c.Closed() {
+			e.open = append(e.open, c)
+		}
+	}
+	if s.cache != nil {
+		s.cache.records.Store(e)
+	}
+	return e, nil
 }
 
 // listEntry is the complete change list as sent to clients.

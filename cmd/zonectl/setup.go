@@ -51,7 +51,14 @@ Use - for an input file to read the body from stdin after any token line.
   restore [ACCEPT.json] (after a database restore, compare and accept)
   windows | freeze FILE.json | unfreeze FILE.json
   schedule FILE.json | unschedule FILE.json
+  explain NAME [TYPE] [CLIENT_ADDRESS] (what a client gets for a name, and why)
   domains | register FILE.csv | delegation
+  signing | key sign | roll | unsign ID ZONE REASON
+  key approve | next | check ID REVISION
+  key stop | cancel | abandon ID REVISION REASON
+  records [TERM] | record check SHEET.csv | record ask ID REASON SHEET.csv [END]
+  record approve | publish | verify ID REVISION | record cancel ID REVISION REASON
+  record undo NEW_ID REASON PUBLISHED_ID | record list
   networks [ADDRESS, PREFIX, VLAN OR TEXT] | network sheet | network check SHEET.csv
   network ask ID REASON SHEET.csv | network approve ID REVISION
   network withdraw ID REVISION REASON | renumber NEW_NETWORK (rehearsal only)

@@ -160,6 +160,8 @@ function resetSite(){
  resetPlan()
  resetV6()
  resetNetworks()
+ resetRecords()
+ resetSigning()
  input('search').value=''
  input('csv').value=''
  input('report').value=''
@@ -585,6 +587,217 @@ el('move-read').onclick=async()=>{
  el('move-next').textContent='Reading both providers.'
  try{drawMove(await api('move') as MoveReport)}catch(e){el('move-next').textContent=(e as Error).message}
 }
+type SetState={TTL:number,Values:string[]}
+type RecordSet={Zone:string,Name:string,Type:string,Before?:SetState,After?:SetState}
+type RecordChange={ID:string,Revision:string,Reason:string,State:string,Requester:string,Approver:string,Proposed:string,Undoes?:string,Until?:string,Ends?:string,Prolongs?:string,Sets:RecordSet[],Notes:string[],Views:string[],Published?:string,CacheUntil?:string,Answer?:string,May:string[],Next:string,Answers:{Server:string,Name:string,Type:string,State:string,Values:string[],TTL:number,Problem?:string}[]}
+type RecordList={Requests:RecordChange[],Writes:boolean,Next:string}
+type ZoneList={Checked:string,Total:number,Matches:number,Sets:{Name:string,Shown:string,Type:string,TTL:number,Values:string[],Keeper:string}[]}
+const recordCall=(Action:string,x:{ID?:string,Of?:string,Rows?:string,Revision?:string,Reason?:string,Until?:string}={})=>api('records',JSON.stringify({Action,ID:'',Of:'',Rows:'',Revision:'',Reason:'',Until:'',...x})) as Promise<RecordChange>
+let recordSheet='',recordID='',recordUntil='',recordSequence=0
+const undoIDs=new Map<string,string>() // a repeated click asks for nothing new
+const recentRecords=new Set<string>() // what this person just did stays in view
+let policyZone=''
+// A rule is about a name of others. Its place in the policy zone helps nobody.
+const recordName=(s:{Name:string,Type:string})=>s.Type==='POLICY'&&policyZone&&s.Name.endsWith('.'+policyZone)?s.Name.slice(0,-policyZone.length-1):s.Name
+function resetRecords(){
+ recordSequence++
+ recordSheet=''
+ undoIDs.clear()
+ recentRecords.clear()
+ for(const id of ['records-next','records-status','records-list','records-requests','records-preview'])el(id).replaceChildren()
+ for(const id of ['records-find','records-change','records-sheet','records-submit'])(el(id) as HTMLFormElement).reset()
+ input('records-until').value=''
+ el('records-submit').hidden=true
+ el('records-panel').hidden=true
+ ;(el('explain-form') as HTMLFormElement).reset()
+ for(const id of ['explain-result','explain-steps'])el(id).replaceChildren()
+}
+type Explained={Name:string,Type:string,Result:string,Checked:string,Steps:{Part:string,Text:string}[]}
+let explainSequence=0
+el('explain-form').onsubmit=async e=>{
+ e.preventDefault()
+ const data=new FormData(el('explain-form') as HTMLFormElement),started=session,sequence=++explainSequence,q=new URLSearchParams()
+ for(const k of ['name','type','from']){const v=String(data.get(k)??'').trim();if(v)q.set(k,v)}
+ el('explain-steps').replaceChildren()
+ el('explain-result').textContent='Asking the resolver and the zones.'
+ try{
+  const x=await api('explain?'+q) as Explained
+  if(started!==session||sequence!==explainSequence)return
+  el('explain-result').textContent=x.Name+' '+x.Type+'. '+x.Result
+  table('explain-steps',['Part','What it does here'],x.Steps.map(s=>[s.Part,s.Text]))
+ }catch(err){if(started===session&&sequence===explainSequence)el('explain-result').textContent=(err as Error).message}
+}
+const setText=(s?:SetState)=>s?s.Values.join('\n')+(s.TTL?'\nTTL '+s.TTL:''):'None'
+const setRows=(id:string,sets:RecordSet[])=>table(id,['Record','Now','After the change'],sets.map(s=>[recordName(s)+'\n'+s.Type,setText(s.Before),setText(s.After)]))
+// line puts a field and the button that belongs to it on one line.
+function line(panel:HTMLElement,field:HTMLElement){
+ const row=document.createElement('div')
+ row.className='action'
+ row.append(field)
+ panel.append(row)
+ return row
+}
+function lines(items:string[]){
+ const ul=document.createElement('ul')
+ for(const text of items){const li=document.createElement('li');li.textContent=text;ul.append(li)}
+ return ul
+}
+async function drawRecordChanges(role:string){
+ const sequence=++recordSequence
+ const r=await api('recordchanges') as RecordList
+ if(sequence!==recordSequence)return
+ el('records-next').textContent=r.Next
+ el('records-panel').hidden=!r.Writes||!['requester','operator'].includes(role)
+ const refocus=keepFocus(),dest=el('records-requests')
+ const opened=new Set([...dest.querySelectorAll<HTMLDetailsElement>('details[open]')].map(d=>d.id))
+ dest.replaceChildren()
+ const closed=(c:RecordChange)=>['verified','replaced','cancelled'].includes(c.State)&&!recentRecords.has(c.ID),old=r.Requests.filter(closed)
+ const group=document.createElement('details'),name=document.createElement('summary')
+ group.id='records-closed'
+ group.open=opened.has(group.id)
+ name.textContent=old.length===1?'One closed change':'The last '+old.length+' closed changes'
+ group.append(name)
+ for(const c of r.Requests){
+  const panel=document.createElement('details'),title=document.createElement('summary'),about=document.createElement('p'),rows=document.createElement('div'),result=document.createElement('div')
+  panel.id='record:'+c.ID // no ID contains a colon
+  panel.open=opened.has(panel.id)||c.May.includes('approve')||c.May.includes('apply')
+  title.textContent=[recordName(c.Sets[0])+' '+c.Sets[0].Type+(c.Sets.length>1?' and '+(c.Sets.length-1)+' more':''),c.State,c.ID].join(' · ')
+  about.textContent=c.Requester+': '+c.Reason+'\n'+(c.Undoes?'Takes back '+c.Undoes+'.\n':'')+(c.Prolongs?'Keeps '+c.Prolongs+' for longer.\n':'')+(c.Until?'Ends by itself at '+c.Until+'.\n':'')+'Asked '+c.Proposed+(c.Approver?'\nApproved by '+c.Approver:'')+(c.Published?'\nPublished '+c.Published:'')+(c.Answer?'\n'+c.Answer:'')+'\n'+c.Next
+  about.className='lines'
+  rows.id='record-rows:'+c.ID
+  result.id='record-result:'+c.ID
+  panel.append(title,about)
+  if(c.Notes.length+c.Views.length)panel.append(lines([...c.Notes,...c.Views]))
+  panel.append(rows,result)
+  ;(closed(c)?group:dest).append(panel)
+  if(closed(c)&&c===old[0])dest.append(group)
+  setRows(rows.id,c.Sets)
+  const act=(label:string,Action:string,reason?:HTMLInputElement,into:HTMLElement=panel)=>{
+   const b=document.createElement('button')
+   b.type='button'
+   b.textContent=label
+   b.onclick=async()=>{
+    if(reason&&!reason.reportValidity())return
+    b.disabled=true
+    try{
+     const undo=Action==='undo',key=c.ID+' '+(reason?.value??'')
+     if(undo&&!undoIDs.has(key))undoIDs.set(key,'rec-'+crypto.randomUUID().slice(0,13))
+     const done=await recordCall(Action,undo?{ID:undoIDs.get(key),Of:c.ID,Reason:reason!.value}:{ID:c.ID,Revision:c.Revision,Reason:reason?.value??''})
+     if(reason)drafts.delete(reason.dataset.draft!)
+     recentRecords.add(done.ID)
+     await drawRecordChanges(role)
+     if(!el('estate').hidden)await drawEstate()
+     if(done.Answers.length){
+      const now=el('record-result:'+done.ID)
+      if(now)table(now.id,['Server','Record','Answer'],done.Answers.map(a=>[a.Server,recordName(a)+'\n'+a.Type,a.Problem?'No usable answer: '+a.Problem:({new:'As approved',old:'Still the old answer',other:'Another answer',none:'No such record',unclear:'No such name. That can be the real answer by now'}[a.State]??a.State)+(a.Values.length?'\n'+a.Values.join('\n'):'')+(a.State!=='new'&&a.TTL?'\nIn caches for up to '+a.TTL+' s':'')]))
+     }
+     message(done.ID+' · '+done.State+'. '+done.Next)
+    }catch(err){message((err as Error).message);await drawRecordChanges(role).catch(()=>{});b.disabled=false}
+   }
+   into.append(b)
+  }
+  if(c.May.includes('approve'))act('Approve these records','approve')
+  if(c.May.includes('apply'))act(c.State==='approved'?'Publish these records':'Compare and continue','apply')
+  if(c.May.includes('check'))act('Ask every server again','check')
+  if(c.May.includes('cancel')){
+   const {field,wrap}=textField('Reason to cancel '+c.ID,'record-cancel/'+c.ID)
+   act(c.May.includes('approve')?'Reject '+c.ID:'Cancel '+c.ID,'cancel',field,line(panel,wrap))
+  }
+  if(c.May.includes('undo')&&r.Writes){
+   const {field,wrap}=textField('Reason to take back '+c.ID,'record-undo/'+c.ID)
+   act('Ask to take back '+c.ID,'undo',field,line(panel,wrap))
+  }
+ }
+ refocus()
+}
+el('records-find').onsubmit=async e=>{
+ e.preventDefault()
+ const term=input('records-term').value.trim(),started=session
+ el('records-list').replaceChildren()
+ el('records-status').textContent='Reading both zones.'
+ try{
+  const z=await api('records'+(term?'?q='+encodeURIComponent(term):'')) as ZoneList
+  if(started!==session)return
+  el('records-status').textContent=z.Matches+' of '+z.Total+' record sets'+(term?' match '+term:'')+(z.Sets.length<z.Matches?', and the first '+z.Sets.length+' are shown':'')+'. Read '+z.Checked+'.'
+  if(!z.Sets.length)return
+  table('records-list',['Record','Lifetime','Values','Kept by','Change'],z.Sets.map(s=>[s.Shown+(s.Shown===s.Name||s.Type==='POLICY'?'':'\n'+s.Name),s.TTL+' s',s.Type+'\n'+s.Values.join('\n'),s.Keeper||'Record changes','']))
+  if(el('records-panel').hidden)return
+  const rows=el('records-list').querySelectorAll<HTMLTableRowElement>('tbody tr')
+  z.Sets.forEach((s,i)=>{
+   if(s.Keeper)return
+   const b=document.createElement('button')
+   b.type='button'
+   b.textContent='Change'
+   b.setAttribute('aria-label','Change '+s.Shown+' '+s.Type)
+   b.onclick=()=>{
+    const form=(el('records-change') as HTMLFormElement).elements,put=(name:string,value:string)=>(form.namedItem(name) as HTMLInputElement).value=value
+    put('action','set');put('name',s.Name);put('type',s.Type);put('ttl',String(s.TTL));put('value',s.Values.join('\n'))
+    chooseRecordAction()
+    ;(el('records-panel') as HTMLDetailsElement).open=true
+    ;(form.namedItem('value') as HTMLElement).focus()
+   }
+   rows[i].cells[4].append(b)
+  })
+ }catch(err){if(started===session)el('records-status').textContent=(err as Error).message}
+}
+function chooseRecordAction(){
+ const form=(el('records-change') as HTMLFormElement).elements,value=form.namedItem('value') as HTMLTextAreaElement
+ const gone=(form.namedItem('action') as HTMLSelectElement).value==='delete'
+ el('records-values').hidden=gone
+ value.required=!gone
+}
+chooseRecordAction()
+;((el('records-change') as HTMLFormElement).elements.namedItem('action') as HTMLSelectElement).onchange=chooseRecordAction
+async function checkRecordSheet(rows:string){
+ const started=session,Until=input('records-until').value.trim()
+ recordSheet=''
+ el('records-submit').hidden=true
+ el('records-preview').replaceChildren()
+ try{
+  const c=await recordCall('preview',{Rows:rows,Until})
+  if(started!==session)return
+  recordSheet=rows
+  recordUntil=Until
+  recordID='rec-'+crypto.randomUUID().slice(0,13)
+  const place=document.createElement('div')
+  place.id='records-preview-rows'
+  el('records-preview').append(lines([...c.Notes,...c.Views,...(c.Until?['zonectl takes this back at '+c.Until+' without another approval.']:[])]),place)
+  setRows(place.id,c.Sets)
+  el('records-submit').hidden=false
+  message('This is what would change. Give a reason to ask for it.')
+ }catch(err){if(started===session)message((err as Error).message)}
+}
+el('records-change').onsubmit=e=>{
+ e.preventDefault()
+ const data=new FormData(el('records-change') as HTMLFormElement),get=(k:string)=>String(data.get(k)??'').trim()
+ const cell=(v:string)=>'"'+v.replaceAll('"','""')+'"'
+ const values=get('action')==='delete'?['']:get('value').split('\n').map(v=>v.trim()).filter(Boolean)
+ void checkRecordSheet(['action,name,type,ttl,value',...values.map(v=>[get('action'),get('name'),get('type'),get('action')==='delete'?'':get('ttl'),v].map(cell).join(','))].join('\n'))
+}
+el('records-sheet').onsubmit=async e=>{
+ e.preventDefault()
+ const file=input('records-csv').files?.[0]
+ if(file)await checkRecordSheet(await file.text())
+}
+el('records-submit').onsubmit=async e=>{
+ e.preventDefault()
+ const form=el('records-submit') as HTMLFormElement,button=form.querySelector('button')!,started=session
+ button.disabled=true
+ try{
+  const c=await recordCall('propose',{ID:recordID,Rows:recordSheet,Until:recordUntil,Reason:String(new FormData(form).get('reason'))})
+  if(started!==session)return
+  form.reset()
+  form.hidden=true
+  recordSheet=''
+  input('records-until').value=''
+  el('records-preview').replaceChildren()
+  ;(el('records-change') as HTMLFormElement).reset()
+  chooseRecordAction()
+  await changes()
+  message(c.ID+' waits for approval by another person.')
+ }catch(err){if(started===session)message((err as Error).message)}
+ finally{button.disabled=false}
+}
 type NetBlock={Domain:string,Prefix:string,Kind:string,Name:string,Owner:string,VLAN?:number,Group?:string,Team?:string[],Reviewers?:string[],Fields?:Record<string,string>,Note?:string}
 type NetRow=NetBlock&{Depth:number,Largest?:string,Percent:number,Hosts:string,Ask:boolean,Sites:{Site:string,Devices:number,Percent:number,Problem:string,Saved:string|null}[]}
 type NetDiff={Before?:NetBlock,After?:NetBlock}
@@ -814,6 +1027,116 @@ function drawDomains(d:DomainReport,role:string){
   a.State==='fixed'?'Fixed '+a.Fixed:'Open since '+a.Since+(a.Confirmed?'':'\nThe last check could not confirm it')]))
  else el('domains-alerts').replaceChildren()
 }
+type KeyStep={Do:string,Text:string,Until?:string,Parent:string[]|null,Needs:boolean}
+type KeyChange={ID:string,Revision:string,Zone:string,Kind:string,Reason:string,State:string,Step:string,Requester:string,Approver:string,Proposed:string,Until?:string,Answer?:string,New?:{DS:string},Old:{DS:string}[],May:string[],Next:KeyStep,Sheet:string}
+type SignedZone={Text:string,Sheet:string,May:string[],KeyProblem:string,Check:{Name:string,Validation?:string,Parents:{Server:string,Problem:string,DS:string[]}[],Servers:{Server:string,Problem:string,Published:string[],Data:string[]}[]}}
+type SigningReport={Checked:string,Zones:SignedZone[],Changes:KeyChange[],Next:string}
+const keyKinds:Record<string,string>={sign:'Sign this domain',roll:'Replace its key',unsign:'End signing'}
+let keyID='key-'+crypto.randomUUID().slice(0,13) // stays the same until the request is stored or changed
+let signingSequence=0
+function resetSigning(){
+ signingSequence++
+ for(const id of ['signing-next','signing-changes','signing-zones'])el(id).replaceChildren()
+ ;(el('signing-form') as HTMLFormElement).reset()
+ el('signing-panel').hidden=true
+}
+const keyTags=(list:string[])=>list.map(ds=>ds.split(' ')[0]).join(', ')||'None'
+function dsText(sheet:string){
+ const box=document.createElement('div'),about=document.createElement('p'),code=document.createElement('pre')
+ const rows=sheet.trim().split('\n').slice(1).map(r=>r.split(','))
+ about.textContent='For the parent zone. Give this to whoever keeps it, or use the sheet with a record change there.'
+ code.textContent=rows.map(r=>r[0]==='delete'?r[1]+' has no DS record':r[1]+' DS '+r[4]).join('\n')+'\n\n'+sheet.trim()
+ box.append(about,code)
+ return box
+}
+async function drawSigning(){
+ const sequence=++signingSequence
+ el('signing-next').textContent='Asking every name server, the parent zone and the validating resolver.'
+ const r=await api('signing') as SigningReport
+ if(sequence!==signingSequence)return
+ el('signing-next').textContent=r.Next+' Checked '+r.Checked+'.'
+ const refocus=keepFocus()
+ el('signing-changes').replaceChildren()
+ for(const c of r.Changes){
+  const panel=document.createElement('details'),title=document.createElement('summary'),about=document.createElement('p'),next=document.createElement('p')
+  panel.open=!['verified','stopped','cancelled','abandoned'].includes(c.State)
+  title.textContent=[c.Zone,keyKinds[c.Kind]??c.Kind,c.State,c.ID].join(' · ')
+  about.className='lines'
+  about.textContent=c.Requester+': '+c.Reason+'\nAsked '+c.Proposed+(c.Approver?'\nApproved by '+c.Approver:'')+(c.Old.length?'\nKey before '+keyTags(c.Old.map(k=>k.DS)):'')+(c.New?'\nNew key '+keyTags([c.New.DS]):'')+(c.Answer?'\n'+c.Answer:'')
+  next.textContent=c.Next.Text
+  panel.append(title,about,next)
+  if(c.Sheet)panel.append(dsText(c.Sheet))
+  const act=(label:string,Action:string,reason?:HTMLInputElement,into:HTMLElement=panel)=>{
+   const b=document.createElement('button')
+   b.type='button'
+   b.textContent=label
+   b.onclick=async()=>{
+    if(reason&&!reason.reportValidity())return
+    b.disabled=true
+    const started=session
+    try{
+     const done=await api('signing',JSON.stringify({Action,ID:c.ID,Zone:'',Kind:'',Revision:c.Revision,Reason:reason?.value??''})) as KeyChange
+     if(reason)drafts.delete(reason.dataset.draft!)
+     if(started!==session)return
+     message(done.ID+' · '+done.State+'. '+done.Next.Text)
+    }catch(err){if(started===session)message((err as Error).message)}
+    if(started===session)await drawSigning().catch(err=>{el('signing-next').textContent=(err as Error).message})
+   }
+   into.append(b)
+  }
+  if(c.May.includes('approve'))act('Approve this key change','approve')
+  if(c.May.includes('next'))act('Take the next step','next')
+  if(c.May.includes('check'))act('Look again','check')
+  for(const [action,label] of [['stop','Go back to the state before'],['abandon','Give up and leave the keys as they are'],['cancel',c.May.includes('approve')?'Reject this key change':'Cancel this key change']])if(c.May.includes(action)){
+   const {field,wrap}=textField(label+', reason','key-'+action+'/'+c.ID)
+   act(label,action,field,line(panel,wrap))
+  }
+  el('signing-changes').append(panel)
+ }
+ el('signing-zones').replaceChildren()
+ for(const z of r.Zones){
+  const title=document.createElement('h3'),about=document.createElement('p'),rows=document.createElement('div')
+  title.textContent=z.Check.Name
+  about.textContent=[z.Text,z.KeyProblem].filter(Boolean).join(' ')
+  rows.id='signing-rows:'+z.Check.Name
+  el('signing-zones').append(title,about,rows)
+  if(z.Sheet)el('signing-zones').append(dsText(z.Sheet))
+  table(rows.id,['Server','Keys it names','Keys that sign'],[
+   ...z.Check.Parents.map(p=>['Parent '+p.Server,p.Problem||keyTags(p.DS),'']),
+   ...z.Check.Servers.map(s=>['Name server '+s.Server,s.Problem||keyTags(s.Published),s.Problem?'':keyTags(s.Data)])])
+ }
+ const can=r.Zones.filter(z=>z.May.length),form=(el('signing-form') as HTMLFormElement).elements
+ const zone=form.namedItem('zone') as HTMLSelectElement,kind=form.namedItem('kind') as HTMLSelectElement
+ const fill=(s:HTMLSelectElement,list:[string,string][])=>{const old=s.value;s.replaceChildren(...list.map(([v,text])=>new Option(text,v)));if(list.some(([v])=>v===old))s.value=old}
+ const kinds=()=>fill(kind,(can.find(z=>z.Check.Name===zone.value)?.May??[]).map(k=>[k,keyKinds[k]]))
+ el('signing-panel').hidden=!can.length
+ fill(zone,can.map(z=>[z.Check.Name,z.Check.Name]))
+ zone.onchange=kinds
+ kinds()
+ refocus()
+}
+el('signing-form').oninput=()=>{keyID='key-'+crypto.randomUUID().slice(0,13)}
+el('signing-read').onclick=async()=>{
+ const button=el('signing-read') as HTMLButtonElement,started=session
+ button.disabled=true
+ try{await drawSigning()}
+ catch(e){if(started===session)el('signing-next').textContent=(e as Error).message}
+ finally{button.disabled=false}
+}
+el('signing-form').onsubmit=async e=>{
+ e.preventDefault()
+ const form=el('signing-form') as HTMLFormElement,data=new FormData(form),button=form.querySelector('button')!,started=session
+ button.disabled=true
+ try{
+  const c=await api('signing',JSON.stringify({Action:'propose',ID:keyID,Zone:String(data.get('zone')),Kind:String(data.get('kind')),Revision:'',Reason:String(data.get('reason'))})) as KeyChange
+  keyID='key-'+crypto.randomUUID().slice(0,13)
+  if(started!==session)return
+  form.reset()
+  message(c.ID+' waits for approval by another person.')
+  await drawSigning()
+ }catch(err){if(started===session)message((err as Error).message)}
+ finally{button.disabled=false}
+}
 el('domains-check').onclick=async()=>{
  const button=el('domains-check') as HTMLButtonElement
  button.disabled=true
@@ -938,6 +1261,18 @@ async function changes(){
  el('move').hidden=!user.Move
  el('renumber').hidden=user.Role!=='operator'
  el('networks').hidden=!user.Networks
+ el('signing').hidden=!user.Signing
+ policyZone=user.Policy??''
+ el('records-hint').hidden=!user.Policy&&!user.Access
+ el('records-hint').textContent=[user.Policy?'To block or allow a name of others, choose the type POLICY and one of the values block, empty, allow, drop, tcp or redirect ADDRESS.':'',user.Access?'To change who may ask the resolver, choose the name resolver, the type ACCESS and a network as value.':''].filter(Boolean).join(' ')
+ for(const [on,type] of [[user.Policy,'POLICY'],[user.Access,'ACCESS']] as const){
+  const list=el('record-types'),old=[...list.querySelectorAll('option')].find(o=>o.value===type)
+  if(on&&!old)list.append(new Option(type,type))
+  if(!on)old?.remove()
+ }
+ // Silent servers take seconds, so nothing else waits for this look.
+ if(user.Signing){const started=session;void drawSigning().catch(err=>{if(started===session)el('signing-next').textContent=(err as Error).message})}
+ await drawRecordChanges(user.Role).catch(err=>{el('records-next').textContent=(err as Error).message})
  // The rest of this site must stay usable while the plan cannot be read.
  if(user.Networks)await drawNetworks().catch(err=>{el('networks-next').textContent=(err as Error).message})
  moveUser=user

@@ -11,7 +11,7 @@ import signal
 
 REVERSE6='0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.'
 SIX='yes' in (os.getenv('DUAL'),os.getenv('RELAY'))
-ZONES=('lab.test.','2.0.192.in-addr.arpa.',REVERSE6)
+ZONES=('lab.test.','2.0.192.in-addr.arpa.',REVERSE6,'policy.test.')
 
 def trace(value):
     with open('/run/read-trace','a') as out:
@@ -73,7 +73,49 @@ if SIX:
     os.chown(sock6,os.stat('/run/zc').st_uid,-1)
     threading.Thread(target=server6.serve_forever,daemon=True).start()
 
+def kill_management():
+    parent=int(Path('/run/api.pid').read_text())
+    children=Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
+    for child in children:
+        if Path(f'/proc/{child}/comm').read_text().strip()=='zonectl':
+            os.kill(int(child),signal.SIGKILL)
+
 class Writer(Power):
+    # Only a site with signing keys lets anything near them, and nothing can ask
+    # for a private key.
+    def keys(self):
+        base='/api/v1/servers/localhost/zones/lab.test./'
+        below=self.path.removeprefix(base)
+        number=below.removeprefix('cryptokeys/')
+        allowed={'GET':below=='cryptokeys','POST':below=='cryptokeys','PUT':below=='rectify','DELETE':number!=below and number.isdigit()}
+        if os.getenv('SIGNED')!='yes' or not self.path.startswith(base) or not allowed[self.command]:
+            self.send_error(403)
+            return
+        body=self.rfile.read(int(self.headers.get('content-length') or 0))
+        conn=http.client.HTTPConnection('127.0.0.1',8081,timeout=5)
+        conn.request(self.command,self.path,body=body,headers={'X-API-Key':self.headers['X-API-Key'],'Content-Type':'application/json'})
+        response=conn.getresponse()
+        data=response.read()
+        if self.command!='GET' and 200<=response.status<300:
+            trace('accepted '+self.command+' '+below)
+        fault=Path('/run/interrupt-after-key')
+        if self.command=='POST' and fault.exists():
+            fault.unlink()
+            kill_management()
+            return
+        self.send_response(response.status)
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.endswith('/cryptokeys'):
+            self.keys()
+        else:
+            super().do_GET()
+
+    do_POST=do_PUT=do_DELETE=keys
+
     def do_PATCH(self):
         if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ZONES]:
             self.send_error(403)
@@ -92,11 +134,7 @@ class Writer(Power):
             fault=Path('/run/interrupt-after-A')
             if typ in ('A','AAAA') and fault.exists():
                 fault.unlink()
-                parent=int(Path('/run/api.pid').read_text())
-                children=Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
-                for child in children:
-                    if Path(f'/proc/{child}/comm').read_text().strip()=='zonectl':
-                        os.kill(int(child),signal.SIGKILL)
+                kill_management()
                 return
         self.send_response(response.status)
         self.end_headers()

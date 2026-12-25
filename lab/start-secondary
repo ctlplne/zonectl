@@ -21,6 +21,11 @@ query-cache-ttl=0
 negquery-cache-ttl=0
 security-poll-suffix=
 END
+if [ "${SIGNED:-no}" = yes ];then
+ ip address add 192.0.2.15/24 dev ddi0
+ sed -i -e 's/^local-address=.*/local-address=192.0.2.12,192.0.2.15:53/' -e 's|^allow-notify-from=.*|allow-notify-from=192.0.2.10/32|' "$base/pdns.conf"
+ echo gsqlite3-dnssec=yes >>"$base/pdns.conf"
+fi
 for zone in lab.test 2.0.192.in-addr.arpa; do
  pdnsutil --config-dir="$base" create-secondary-zone "$zone" 192.0.2.10:5300
 done

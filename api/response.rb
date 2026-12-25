@@ -69,7 +69,7 @@ if __FILE__==$0
     response = DOC.fetch('paths').fetch('/export').fetch('get').fetch('responses').fetch('200')
   when 'domains', 'move', 'restore'
     response = DOC.fetch('components').fetch('responses').fetch(kind.capitalize)
-  when 'overview', 'find', 'windows', 'device', 'challenges', 'networks', 'networksheet'
+  when 'overview', 'find', 'windows', 'device', 'challenges', 'networks', 'networksheet', 'records', 'recordchanges', 'signing', 'explain'
     response = DOC.fetch('paths').fetch('/'+ARGV[0]).fetch('get').fetch('responses').fetch('200')
   when 'sites'
     response = DOC.fetch('paths').fetch('/sites').fetch('get').fetch('responses').fetch('200')
@@ -77,10 +77,12 @@ if __FILE__==$0
     response = DOC.fetch('paths').fetch('/plan').fetch('get').fetch('responses').fetch('200')
   when 'capacity', 'renumber'
     response = DOC.fetch('paths').fetch('/'+kind).fetch('post').fetch('responses').fetch('200')
-  when 'network'
-    response = DOC.fetch('paths').fetch('/networks').fetch('post').fetch('responses').fetch('200')
+  when 'key'
+    response = DOC.fetch('paths').fetch('/signing').fetch('post').fetch('responses').fetch('200')
+  when 'network', 'record'
+    response = DOC.fetch('paths').fetch('/'+kind+'s').fetch('post').fetch('responses').fetch('200')
   else
-    abort 'Use inventory, sites, overview, find, windows, device, challenges, plan, capacity, networks, networksheet, network, renumber or export and pipe the response on stdin'
+    abort 'Use inventory, sites, overview, find, windows, device, challenges, plan, capacity, networks, networksheet, network, renumber, records, recordchanges, record, signing, key, explain or export and pipe the response on stdin'
   end
   begin
     value = JSON.parse(STDIN.binmode.read.force_encoding('UTF-8'))

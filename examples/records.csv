@@ -1,0 +1,15 @@
+action,name,type,ttl,value
+set,intranet,CNAME,60,plotter.lab.test
+set,@,MX,60,10 plotter.lab.test
+set,@,TXT,60,v=spf1 mx -all
+set,@,CAA,60,"0 issue ""ca.example"""
+set,Bücher,A,60,192.0.2.46
+set,*.apps,A,60,192.0.2.46
+set,_ldap._tcp,SRV,60,0 5 389 plotter.lab.test
+set,_ipp._tcp,PTR,60,Office-Printer._ipp._tcp.lab.test
+set,Office-Printer._ipp._tcp,SRV,60,0 0 631 plotter.lab.test
+set,Office-Printer._ipp._tcp,TXT,60,"""txtvers=1"" ""ty=Office Printer"""
+set,odd,TYPE65280,60,\# 4 0a0000ff
+set,child,NS,60,ns.child.lab.test
+set,ns.child,A,60,192.0.2.13
+set,192.0.2.46,PTR,60,plotter.lab.test

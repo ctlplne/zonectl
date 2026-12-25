@@ -45,5 +45,13 @@ th{background:#e4eeeb;font-size:.9rem}pre{overflow:auto}summary{cursor:pointer}
 #networks-requests details{margin-bottom:.75rem}#networks-requests p,.lines{white-space:pre-line}#renumber{margin-bottom:1.75rem}#renumber>summary{font-weight:600}#renumber-problems{color:#803411;font-weight:600}
 #renumber ul:empty{display:none}select{font:inherit;border:1px solid #829ea3;background:white;padding:.52rem;border-radius:.35rem}
 @media(max-width:650px){#networks-change{grid-template-columns:1fr}}
+#records{margin-bottom:2rem}#records-next{font-weight:600}#records-list,#records-preview,#records-requests details>div{overflow:auto;margin:1rem 0}#records-list td,#records-requests td{overflow-wrap:anywhere}
+#records-term{flex:1;min-width:12rem}#records-change{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;margin:1rem 0}#records-change label{display:grid;gap:.35rem}
+#records-change input,#records-change select,#records-change textarea{min-width:0;font:inherit}#records-change textarea{padding:.52rem;border:1px solid #829ea3;border-radius:.35rem;resize:vertical}#records-change button{justify-self:start}#records-requests details{margin-bottom:.75rem}
+@media(max-width:650px){#records-change{grid-template-columns:1fr}}
+#explain,#signing{margin-bottom:2rem}#explain-result,#signing-next{font-weight:600}#explain-steps,#signing-zones>div,#signing pre{overflow:auto;margin:1rem 0}#signing h3{margin:1.25rem 0 .25rem}
+#explain-form,#signing-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:end;gap:.75rem;margin:1rem 0}#explain-form label,#signing-form label{display:grid;gap:.35rem}#explain-form button,#signing-form button{justify-self:start}
+#signing-changes details{margin-bottom:.75rem}#signing pre{background:#eef4f2;padding:.75rem;border-radius:.35rem}.action{display:flex;flex-wrap:wrap;align-items:center;gap:.75rem;margin:.75rem 0}.action label{display:flex;flex:1 1 20rem;align-items:center;gap:.5rem}.action input{flex:1;min-width:8rem}#records-list button{white-space:nowrap;overflow-wrap:normal}#records-end{display:grid;gap:.35rem;max-width:26rem;margin:1rem 0}#records-requests>details>details{margin:.75rem 0 0}
+@media(max-width:650px){#explain-form,#signing-form{grid-template-columns:1fr}}
 #sign-in{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}#signed-in{font-weight:600}
 #proposals details>p{white-space:pre-line}

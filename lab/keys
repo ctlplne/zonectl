@@ -1,0 +1,256 @@
+#!/bin/sh
+# Signs a zone, replaces its key, goes back halfway and ends signing, while a
+# client asks a validating resolver all the time. The parent zone, the second
+# name server and the resolver are real servers. Run after ./lab/run signed and
+# ./lab/client discrepancy, then finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+phase(){
+ { cat; echo "echo $2 >/run/keys-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$1" sh -es
+ test "$(docker exec "$1" cat /run/keys-phase)" = "$2"
+}
+watched(){ # The number of answers that must have been seen at least
+ docker exec "$client" sh -ec 'touch /run/watch-stop; sleep 4
+  if grep -v "ok$" /run/watched | grep -q .;then echo "a client was refused or got an unproven answer:"; grep -v "ok$" /run/watched | head; exit 1;fi
+  n=$(wc -l </run/watched); test "$n" -ge "$1"; echo "PASS the client got $n proven answers in a row, each for a real name and for a missing one"' sh "$1"
+}
+docker cp lab/. "$server:/lab/"
+docker cp lab/watch-answers "$client:/run/watch-answers"
+phase "$server" setup <<'INNER'
+umask 077
+base=/run/above
+mkdir -p $base/parent $base/validator $base/child
+for ip in 20 22 13; do ip address add 192.0.2.$ip/24 dev ddi0; done
+schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
+for role in parent child; do
+ ip=20; if [ $role = child ];then ip=13;fi
+ sqlite3 $base/$role/zones.db <"$schema"
+ cat >$base/$role/pdns.conf <<END
+launch=gsqlite3
+gsqlite3-database=$base/$role/zones.db
+gsqlite3-dnssec=yes
+local-address=192.0.2.$ip
+socket-dir=$base/$role
+disable-axfr=yes
+default-ttl=10
+cache-ttl=0
+query-cache-ttl=0
+negquery-cache-ttl=0
+dnssec-key-cache-ttl=0
+domain-metadata-cache-ttl=0
+security-poll-suffix=
+END
+done
+{
+p="pdnsutil --config-dir=$base/parent"
+$p create-zone test ns.test.
+$p replace-rrset test @ SOA 10 "ns.test. hostmaster.test. 1 60 30 3600 10"
+$p add-record test ns A 10 192.0.2.20
+$p replace-rrset test lab NS 10 ns.lab.test. ns2.lab.test.
+$p add-record test ns.lab A 10 192.0.2.14
+$p add-record test ns2.lab A 10 192.0.2.15
+$p secure-zone test
+$p rectify-zone test
+c="pdnsutil --config-dir=$base/child"
+$c create-zone child.lab.test ns.child.lab.test.
+$c replace-rrset child.lab.test @ SOA 10 "ns.child.lab.test. hostmaster.child.lab.test. 1 60 30 3600 10"
+$c add-record child.lab.test ns A 10 192.0.2.13
+$c add-record child.lab.test www A 10 192.0.2.77
+$c secure-zone child.lab.test
+$c rectify-zone child.lab.test
+} >/dev/null 2>&1
+cat >$base/validator/recursor.conf <<END
+local-address=192.0.2.22
+socket-dir=$base/validator
+allow-from=192.0.2.0/24
+forward-zones=test=192.0.2.20
+dnssec=validate
+dnssec-log-bogus=yes
+lua-config-file=$base/validator/anchors.lua
+hint-file=no
+dont-query=
+max-negative-ttl=10
+max-cache-bogus-ttl=5
+security-poll-suffix=
+END
+$p show-zone test 2>/dev/null | awk '/ IN DS / { for (i=1;i<=NF;i++) if ($i=="DS" && $(i+3)==2) printf "addTA(\"test.\", \"%s %s %s %s\")\n",$(i+1),$(i+2),$(i+3),$(i+4) }' >$base/validator/anchors.lua
+test "$(wc -l <$base/validator/anchors.lua)" = 1
+for role in parent child; do
+ pdns_server --config-dir=$base/$role --daemon=no --guardian=no >$base/$role/log 2>&1 &
+ echo $! >$base/$role/pid
+done
+cat >/run/keys-lib.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+validator(){ if [ -f /run/above/validator/pid ];then kill "$(cat /run/above/validator/pid)"; sleep 1;fi; pdns_recursor --config-dir=/run/above/validator --daemon=no >>/run/above/validator/log 2>&1 & echo $! >/run/above/validator/pid; sleep 2; }
+above(){ # The zone above is in other hands
+ if [ $# = 0 ];then pdnsutil --config-dir=/run/above/parent delete-rrset test lab DS; else pdnsutil --config-dir=/run/above/parent replace-rrset test lab DS 10 "$@"; fi >/dev/null 2>&1
+ pdnsutil --config-dir=/run/above/parent rectify-zone test >/dev/null 2>&1
+}
+rev(){ zonectl signing | jq -r --arg id "$1" '.Changes[]|select(.ID==$id).Revision'; }
+key(){ zonectl key "$1" "$2" "$(rev "$2")" >/run/key || { cat /run/key; return 1; }; }
+reach(){ # ID ACTION CONDITION
+ for i in $(seq 1 90);do key "$2" "$1"; if jq -e "$3" /run/key >/dev/null;then return 0;fi; sleep 1;done
+ cat /run/key; return 1
+}
+ds(){ jq -r .Sheet /run/key | tail -n +2 | cut -d, -f5; }
+start(){ as developer key "$1" "$2" lab.test "$3" >/run/key || { cat /run/key; return 1; }; as reviewer key approve "$2" "$(jq -r .Revision /run/key)" >/run/key; jq -e '.State=="approved"' /run/key >/dev/null; }
+keys(){ sqlite3 /run/pdns/zone.db 'select count(*) from cryptokeys'; }
+refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -q "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+proven(){ dig +tries=1 +time=3 +dnssec @192.0.2.22 "$1" A >/run/proven || return 1; grep -Eq 'flags:.* ad[ ;]' /run/proven && grep -q "$2" /run/proven; }
+LIB
+. /run/keys-lib.sh
+validator
+for i in $(seq 1 30);do if [ "$(dig +short +tries=1 +time=2 @192.0.2.22 plotter.lab.test A)" = 192.0.2.46 ];then break;fi; sleep 1;done
+test "$(dig +short +tries=1 +time=2 @192.0.2.22 plotter.lab.test A)" = 192.0.2.46
+if proven plotter.lab.test 192.0.2.46;then exit 1;fi
+zonectl signing >/run/signing
+jq -e '.Zones[0]|.Text=="Not signed." and .Check.Validation=="insecure" and .May==["sign"]' /run/signing >/dev/null || { jq . /run/signing; exit 1; }
+INNER
+phase "$server" sign <<'INNER'
+. /run/keys-lib.sh
+refused 'Your role' as client key sign key-sign-01 lab.test 'Prove our answers'
+start sign key-sign-01 'Prove our answers'
+test "$(keys)" = 0
+key next key-sign-01
+reach key-sign-01 check '.Step=="served"'
+test "$(keys)" = 1
+# Not before every cache has forgotten the time without signatures.
+jq -e '.Next.Until!=null and .Sheet=="" and (.Next.Text|test("Caches can hold older answers"))' /run/key >/dev/null
+reach key-sign-01 check '.Next.Needs'
+above "$(ds)"
+reach key-sign-01 next '.State=="verified"'
+echo 'PASS the zone was signed after one approval. The parent got its DS record only when every name server and cache was ready, and the validating resolver confirms the chain'
+INNER
+docker exec -d "$client" sh /run/watch-answers
+phase "$server" roll <<'INNER'
+. /run/keys-lib.sh
+old=$(sqlite3 /run/pdns/zone.db 'select id from cryptokeys')
+start roll key-roll-01 'Yearly change'
+# Management dies right after the DNS server made the key.
+touch /run/interrupt-after-key
+if key next key-roll-01 >/dev/null 2>&1;then echo 'a dead process answered'; exit 1;fi
+sleep 1; test ! -e /run/interrupt-after-key; test "$(keys)" = 2
+restart
+# The second name server stands still, so nothing goes on.
+kill -STOP "$(cat /run/secondary/pid)"
+reach key-roll-01 next '.Step=="added"'
+test "$(keys)" = 2
+sleep 15
+key next key-roll-01
+jq -e '.Step=="added" and (.Next.Text|test("name server 192.0.2.15:53 cannot be read"))' /run/key >/dev/null
+kill -CONT "$(cat /run/secondary/pid)"
+reach key-roll-01 check '.Step=="served"'
+reach key-roll-01 check '.Next.Needs'
+test "$(ds | grep -c .)" = 1
+above "$(ds)"
+reach key-roll-01 next '.Step=="delegated"'
+jq -e '.Next.Text|test("Caches can hold the old DS record until")' /run/key >/dev/null
+test "$(keys)" = 2
+reach key-roll-01 next '.State=="verified"'
+test "$(keys)" = 1; test "$(sqlite3 /run/pdns/zone.db 'select id from cryptokeys')" != "$old"
+echo 'PASS the key was replaced. Management died in between and made no second key, and a silent name server held the change until it answered again'
+INNER
+phase "$server" back <<'INNER'
+. /run/keys-lib.sh
+old=$(sqlite3 /run/pdns/zone.db 'select id from cryptokeys')
+start roll key-back-01 'Changed our mind'
+key next key-back-01
+reach key-back-01 check '.Next.Needs'
+above "$(ds)"
+reach key-back-01 check '.Step=="delegated"'
+zonectl key stop key-back-01 "$(rev key-back-01)" 'Wrong time' >/run/key
+key next key-back-01
+jq -e '.State=="stopping" and .Next.Needs' /run/key >/dev/null
+test "$(keys)" = 2
+above "$(ds)"
+reach key-back-01 next '.State=="stopped"'
+test "$(sqlite3 /run/pdns/zone.db 'select id from cryptokeys')" = "$old"
+echo 'PASS a change that was stopped after the parent had moved went back in the safe order'
+# Ordinary changes go on in a signed zone, and the proofs follow.
+printf 'name,type,ttl,value\nweb,A,10,192.0.2.80\n' >/run/web.csv
+as developer record ask rec-signed-01 'Web server' /run/web.csv >/run/asked
+as reviewer record approve rec-signed-01 "$(jq -r .Revision /run/asked)" >/dev/null
+zonectl record publish rec-signed-01 "$(jq -r .Revision /run/asked)" >/dev/null
+for i in $(seq 1 30);do if proven web.lab.test 192.0.2.80;then break;fi; sleep 1;done
+proven web.lab.test 192.0.2.80
+echo 'PASS a new record in the signed zone was proven as well'
+INNER
+watched 40
+phase "$server" broken <<'INNER'
+. /run/keys-lib.sh
+start roll key-broken-1 'Broken on purpose'
+key next key-broken-1
+reach key-broken-1 check '.Next.Needs'
+above "4711 13 2 $(printf %064d 0 | tr 0 A)"
+validator # A new resolver has nothing in its cache
+key next key-broken-1
+jq -e '.Next.Do=="" and (.Next.Text|test("Validating resolvers refuse this zone now. Nothing more happens until that is repaired. The parent zone must publish"))' /run/key >/dev/null || { cat /run/key; exit 1; }
+test "$(keys)" = 2
+zonectl delegation >/dev/null
+zonectl domains | jq -e '[.Alerts[]|select(.State=="open" and .Level=="urgent")|.Problem]|any(test("A validating resolver refuses this domain")) and any(test("No published key matches the DS record"))' >/dev/null
+zonectl overview | jq -e '.[0].Attention|any(.State=="key" and .ID=="key-broken-1")' >/dev/null
+INNER
+docker exec "$client" sh -c 'dig +tries=1 +time=3 @192.0.2.22 plotter.lab.test A | grep -q "status: SERVFAIL"'
+phase "$server" repaired <<'INNER'
+. /run/keys-lib.sh
+above "$(jq -r '.Old[0].DS' /run/key)"
+validator
+reach key-broken-1 check '.Next.Needs'
+above "$(ds)"
+reach key-broken-1 next '.State=="verified"'
+zonectl delegation >/dev/null
+zonectl domains | jq -e '[.Alerts[]|select(.State=="open" and .Level=="urgent")]|length==0' >/dev/null
+echo 'PASS a wrong DS record at the parent stopped the change, clients were refused, and the way back that zonectl showed repaired it'
+INNER
+phase "$server" child <<'INNER'
+. /run/keys-lib.sh
+# This zone is itself the parent of another signed zone.
+publish(){ as developer record ask "$1" "$2" "$3" >/run/asked || { cat /run/asked; exit 1; }; as reviewer record approve "$1" "$(jq -r .Revision /run/asked)" >/dev/null; zonectl record publish "$1" "$(jq -r .Revision /run/asked)" >/dev/null; }
+printf 'name,type,ttl,value\nchild,NS,10,ns.child.lab.test\nns.child,A,10,192.0.2.13\n' >/run/child.csv
+publish rec-child-001 'Hand over child' /run/child.csv
+printf 'name,type,ttl,value\nchild,DS,10,4711 13 2 %s\n' "$(printf %064d 0 | tr 0 A)" >/run/wrong.csv
+refused 'No key of child.lab.test. fits these DS records' as developer record check /run/wrong.csv
+ds=$(pdnsutil --config-dir=/run/above/child show-zone child.lab.test 2>/dev/null | awk '/ IN DS / { for (i=1;i<=NF;i++) if ($i=="DS" && $(i+3)==2) print $(i+1),$(i+2),$(i+3),$(i+4) }')
+printf 'name,type,ttl,value\nchild,DS,10,%s\n' "$ds" >/run/right.csv
+publish rec-child-002 'Sign child' /run/right.csv
+for i in $(seq 1 30);do if proven www.child.lab.test 192.0.2.77;then break;fi; sleep 1;done
+proven www.child.lab.test 192.0.2.77
+echo 'PASS a DS record that fits no key was refused, and the right one completed the chain to a delegated zone'
+zonectl signing >/run/signing
+INNER
+docker exec "$server" cat /run/signing | ruby api/response.rb signing
+docker exec "$server" cat /run/key | ruby api/response.rb key
+browser=$(docker run -d --pull never --rm --name zonectl-keys-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 600)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/keys.cjs "$browser:/tmp/keys.cjs"
+for role in netops developer reviewer; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/keys.cjs
+phase "$server" unsign <<'INNER'
+. /run/keys-lib.sh
+id=$(zonectl signing | jq -r '.Changes[]|select(.Kind=="unsign").ID')
+key check "$id"
+jq -e '.Next.Needs and (.Sheet|test("delete,lab.test.,DS"))' /run/key >/dev/null
+above
+reach "$id" next '.Step=="delegated"'
+test "$(keys)" = 1
+reach "$id" next '.State=="verified"'
+test "$(keys)" = 0
+test "$(dig +short @192.0.2.22 plotter.lab.test A)" = 192.0.2.46
+zonectl signing | jq -e '.Zones[0].Text=="Not signed."' >/dev/null
+echo 'PASS signing ended in the opposite order: first the DS record, then the keys'
+runuser -u postgres -- psql -At -d zonectl -c 'select body from zonectl.events' >/run/bodies
+if grep -Eqi 'private-?key' /run/bodies /run/api.log;then echo 'a private key left the DNS server'; exit 1;fi
+if grep -q '^accepted GET' /run/read-trace;then exit 1;fi
+echo 'PASS no private key reached the history or the log'
+for role in parent child validator;do kill "$(cat /run/above/$role/pid)";done
+sleep 1
+for ip in 20 22 13; do ip address del 192.0.2.$ip/24 dev ddi0; done
+INNER
+./lab/run verify

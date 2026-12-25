@@ -51,6 +51,7 @@ type cloudAPI interface {
 	list(context.Context, cloudZone) ([]ddi.Record, error)
 	create(context.Context, cloudZone, ddi.Record) error
 	replace(ctx context.Context, zone cloudZone, before, after ddi.Record) error
+	apply(context.Context, cloudZone, []ddi.SetChange) error
 }
 
 func (c Cloud) validate() error {

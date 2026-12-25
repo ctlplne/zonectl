@@ -516,12 +516,7 @@ func storeProblem(err error) error {
 }
 
 // sentence makes an error text fit to stand alone.
-func sentence(s string) string {
-	if s = strings.TrimSuffix(s, "."); s == "" {
-		return ""
-	}
-	return strings.ToUpper(s[:1]) + s[1:] + "."
-}
+func sentence(s string) string { return ddi.Sentence(s) }
 
 // decideNetworks approves or withdraws one request. An approval changes the
 // plan in the same transaction, exactly as the request shows it.
@@ -775,24 +770,29 @@ func networkCall(args []string, input io.Reader) ([]byte, error) {
 	for i, name := range forms[args[1]] {
 		body[name] = args[i+2]
 	}
-	if path := body["Rows"]; path != "" {
-		file := input
-		if path != "-" {
-			f, err := os.Open(path)
-			if err != nil {
-				return nil, err
-			}
-			defer f.Close()
-			file = f
-		}
-		raw, err := io.ReadAll(io.LimitReader(file, maxSheet+1))
-		if err != nil {
+	if body["Rows"] != "" {
+		var err error
+		if body["Rows"], err = readSheet(body["Rows"], input); err != nil {
 			return nil, err
 		}
-		if len(raw) > maxSheet {
-			return nil, errors.New("this sheet is larger than zonectl reads at once. Load it in parts")
-		}
-		body["Rows"] = string(raw)
 	}
 	return json.Marshal(body)
+}
+
+// readSheet reads a CSV file, or the rest of the input for a hyphen. It refuses
+// a file that is too large, because a cut one could still look complete.
+func readSheet(path string, input io.Reader) (string, error) {
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		input = f
+	}
+	raw, err := io.ReadAll(io.LimitReader(input, maxSheet+1))
+	if err == nil && len(raw) > maxSheet {
+		err = errors.New("this sheet is larger than zonectl reads at once. Load it in parts")
+	}
+	return string(raw), err
 }

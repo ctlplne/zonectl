@@ -501,11 +501,13 @@ func serve(paths []string) error {
 			continue // The worker runs schedules and domain checks.
 		}
 		go site.domainWatch(ctx, site.slots, domainTick)
+		go site.keyWatch(ctx, site.slots, keyTick)
 		if site.Watch != nil {
 			go site.watch(ctx, site.slots, watchTick)
 		}
 		if site.Execution.Exclusive {
 			go site.scheduler(ctx, site.slots, scheduleEvery)
+			go site.recordWatch(ctx, site.slots, recordTick)
 		}
 	}
 	slog.Info("serving", "sites", len(servers), "address", endpoint)

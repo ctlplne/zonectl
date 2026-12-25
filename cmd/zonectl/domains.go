@@ -65,6 +65,15 @@ func (s *Server) readDomains(t *store.Tx) (domainState, error) {
 	}
 	// A domain that is no longer watched has no current evidence.
 	for _, c := range run.Checks {
+		for i := range c.Servers {
+			// A check that an earlier release stored has no such lists.
+			v := &c.Servers[i]
+			for _, list := range []*[]string{&v.Published, &v.Signing, &v.Data, &v.Wanted} {
+				if *list == nil {
+					*list = []string{}
+				}
+			}
+		}
 		for _, w := range s.Domains {
 			if w.Name == c.Name {
 				out.checks = append(out.checks, c)

@@ -1,0 +1,15 @@
+#!/bin/sh
+# In the client guest. Ask the validating resolver again and again for a name
+# that exists and for one that nobody asked for before, and keep every result.
+rm -f /run/watch-stop /run/watched
+n=0
+while [ ! -f /run/watch-stop ];do
+ n=$((n+1))
+ a=$(dig +tries=1 +time=3 +dnssec @192.0.2.22 plotter.lab.test A)
+ b=$(dig +tries=1 +time=3 +dnssec @192.0.2.22 "none$n.lab.test" A)
+ result=refused
+ if echo "$a" | grep -q 'status: NOERROR' && echo "$a" | grep -Eq 'flags:.* ad[ ;]' && echo "$a" | grep -q '192\.0\.2\.46' &&
+    echo "$b" | grep -q 'status: NXDOMAIN' && echo "$b" | grep -Eq 'flags:.* ad[ ;]';then result=ok;fi
+ echo "$(date +%T) $(echo "$a" | grep -o 'status: [A-Z]*') $(echo "$b" | grep -o 'status: [A-Z]*') $result" >>/run/watched
+ sleep 0.5
+done

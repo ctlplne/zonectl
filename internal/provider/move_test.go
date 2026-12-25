@@ -48,3 +48,11 @@ func TestAnswersOfTheNewAuthority(t *testing.T) {
 		t.Fatal("a silent server passed")
 	}
 }
+
+func TestValuesHaveNoHeader(t *testing.T) {
+	for typ, values := range map[string][2]string{"TYPE65280": {`\# 4 0A0000FF`, `\# 4 0a0000ff`}, "TXT": {`"a" "b"`, `"a" "b"`}, "MX": {"10 Mail.lab.test.", "10 mail.lab.test."}, "CAA": {`0 issue "ca.example"`, `0 issue "ca.example"`}} {
+		if got := shared(ddi.Record{Name: "x.lab.test.", Type: typ, TTL: 60, Values: []string{values[0]}}); len(got) != 1 || got[0] != values[1] {
+			t.Errorf("%s: %q, want %q", typ, got, values[1])
+		}
+	}
+}

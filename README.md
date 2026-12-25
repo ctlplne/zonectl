@@ -71,6 +71,19 @@ To add tags, append a fifth column called `tags` to the CSV. Use up to 32 space-
 
 Run `./lab/search` after `./lab/browser journey` to check direct and related results, preview isolation, keyboard navigation and disconnect. Follow with `./lab/export`, `./lab/proof`, `./lab/run clean` and `./lab/restore` to compare the tagged plan after a clean reconstruction.
 
+## Explain a name
+
+"It does not work" can have many reasons in DNS. **Explain a name** in the console, or `zonectl explain`, tells what a client gets now and which part decides:
+
+```sh
+zonectl explain www.example.com
+zonectl explain mail.example.com MX 10.20.0.7
+```
+
+It looks at the view, who may ask the resolver, the [response policy](#block-or-allow-names-of-others), the site's own zone with its aliases, wildcards and delegations, forwarding, signatures, and what the resolver still remembers. If the resolver and the authoritative server differ, it says when an older answer in the cache ends. Everyone at the site may use it. It changes nothing.
+
+Access and forwarding need the API of a PowerDNS Recursor. Without it, the explanation leaves them out.
+
 ## Run several sites
 
 One zonectl process can serve up to 64 sites. A site is one IPv4 subnet with its forward zone, reverse zone and view. Create each site with `zonectl init` in its own directory, then pass every configuration to one command.
@@ -586,6 +599,116 @@ Use `BIND`, `Cloud`, or `API` and `KeyFile`, exactly as for a site of that kind.
 
 zonectl does not move SOA and apex NS records, DNSSEC keys, comments, tags or DHCP settings. For a signed zone, remove the DS record at the parent and wait for its TTL before the change. Run `./lab/move` after a fresh `./lab/run managed` to rehearse a move from PowerDNS to BIND and back with a client.
 
+## Change DNS records
+
+Aliases, mail, text, services, delegations and other records of a site's zones change under approval too. Names of devices stay with their [device changes](#request-and-review), and zonectl refuses to touch them here. The site needs a write grant for its DNS server.
+
+1. A requester or operator opens **DNS records**, fills in **Ask for a record change** or chooses a sheet, and checks it. The check stores nothing. It shows every record set now and afterwards, and says what the change means for others.
+2. The person asks for it with a reason. Another person, an approver, approves exactly these sets.
+3. An operator publishes them. zonectl reads the zones again first. If anyone changed one of the sets meanwhile, it stops and overwrites nothing.
+4. zonectl asks every authoritative server and the resolver. The change is **verified** once all of them answer as approved. Until then it shows who still gives the old answer, and how long caches can keep it.
+
+A sheet has one value in each line. See [the example](examples/records.csv).
+
+```csv
+action,name,type,ttl,value
+set,www,CNAME,3600,web.example.com
+add,web,A,,192.0.2.81
+delete,old,TXT,,
+```
+
+| Action | Result |
+| --- | --- |
+| `set` | The set has exactly the values in this sheet. |
+| `add`, `remove` | One value more or less. The others stay. |
+| `delete` | The whole set goes. |
+
+```sh
+zonectl records www
+zonectl record check records.csv
+zonectl record ask rec-2027-001 "New web server" records.csv
+zonectl record approve rec-2027-001 REVISION
+zonectl record publish rec-2027-001 REVISION
+zonectl record list
+```
+
+- **Names** without the zone at their end belong to the forward zone, and `@` is the zone itself. A `PTR` record also takes an address as its name. Names inside values must be complete.
+- **International names** such as `bücher.example.com` are stored in their ASCII form, which the check shows.
+- **Services** can carry a name for people, such as `Office-Printer._ipp._tcp`. Only BIND 9 also takes spaces and other characters there. The programming interfaces of PowerDNS and the cloud providers refuse them.
+- **An empty lifetime** keeps the current one, or means 3600 seconds for a new set.
+- **Text** needs no quotes. zonectl splits long text itself.
+- **Rules for the resolver** use the types `POLICY` and `ACCESS`. See [Block or allow names of others](#block-or-allow-names-of-others).
+- **Unknown types** are written as `TYPE65280` with a value such as `\# 4 0a0000ff`, on PowerDNS and BIND 9.
+
+zonectl refuses what would break a zone: an alias beside other records or in a circle, mail or name servers that point to an alias, a delegation without the address of its name server or over existing names, records below a delegation, and the loss of a name server's address. It never changes the SOA record, signatures, the name servers of the zone itself, records that a DHCP server updates, or sets that the provider answers by its own rules.
+
+**Take a change back** with `zonectl record undo NEW_ID REASON PUBLISHED_ID` or in the console. This is a new request with its own approval, and it is refused if someone changed one of the sets after it.
+
+If a step ends without a clear answer, repeat it. zonectl compares first and writes only what is missing. PowerDNS, BIND 9, Route 53 and Google Cloud DNS store all sets of a zone together or none. Azure DNS stores one set after the other, and zonectl writes only address and PTR records there. On BIND 9 the update key needs a policy that allows these types, for example `grant zonectl-update zonesub ANY;`. A key that may write addresses only gets a clear refusal, and nothing is stored.
+
+For a DS record, zonectl asks the name servers of the delegated zone first, on port 53. It refuses a list that fits no key there, because every resolver that validates would refuse that zone. If none of them answers, it refuses as well.
+
+If the same zone has another view at a second site, the check names the records that this site answers itself. They stay as they are.
+
+If a change cannot be finished, for example because someone else changed a set after half of it was published, cancel it. zonectl then lists what is published and stays.
+
+Run `./lab/records` after a fresh `./lab/run managed` and `./lab/client discrepancy` to rehearse this with a real client and a delegated zone. On BIND 9, run `./lab/bind-managed start` before the client.
+
+### Let a change end by itself
+
+A change can have an end. Fill in **End by itself at (UTC)**, or add the time to the command:
+
+```sh
+zonectl record ask rec-2027-007 "Guest printer" records.csv 2027-01-31T18:00Z
+```
+
+The approval covers this end, so zonectl takes the change back within a minute of that time. Nobody has to approve or click again. A freeze delays it. If someone else changed one of the sets meanwhile, zonectl overwrites nothing and asks an operator for a decision.
+
+To keep the records longer, ask with the same sheet and a later end before the first one passes. To end earlier, take the change back.
+
+### Block or allow names of others
+
+Resolvers such as PowerDNS Recursor, BIND 9 and Unbound can load a [response policy zone](https://datatracker.ietf.org/doc/html/draft-vixie-dnsop-dns-rpz-00): rules for names that are not yours, such as sites that steal passwords. If your PowerDNS or BIND 9 server holds that zone, name it in the site configuration:
+
+```json
+"Provider": {"Policy": "policy.example.com."}
+```
+
+Rules then change like any other record, with the type `POLICY` and the plain name:
+
+```csv
+action,name,type,ttl,value
+set,fraud.example,POLICY,300,block
+set,*.fraud.example,POLICY,300,block
+set,shop.fraud.example,POLICY,300,allow
+```
+
+| Value | What clients get |
+| --- | --- |
+| `block` | The name does not exist. |
+| `empty` | An empty answer. |
+| `allow` | The real answer, even if a wider rule blocks it. |
+| `redirect ADDRESS` or `redirect NAME` | Another goal. |
+| `drop`, `tcp` | No answer at all, or a request to ask again over TCP. |
+
+The check tells how far a rule reaches, which closer rules win and what decides once a rule goes. It refuses rules that would hide names of your own zones. After publishing, zonectl asks the resolver for the name itself and compares the answer with the rule. An exception with an end is an `allow` rule with an end.
+
+A resolver needs a moment to follow. It loads the policy zone at its own pace, and PowerDNS Recursor can repeat a blocked answer for a minute after that. The change stays **published** until a client really gets the new answer. If a name does not exist anyway, its answer cannot show this. zonectl then asks the resolver which version of the policy it has loaded, or waits five minutes if that is not possible.
+
+Rules about addresses, clients or name servers are shown and stay with the DNS server. On BIND 9, the keys for transfers and updates must cover the policy zone as well.
+
+### Decide who may ask the resolver
+
+With the API of a PowerDNS Recursor, zonectl also shows and changes the networks that may use it:
+
+```json
+"Provider": {"Access": {"API": "127.0.0.1:8084", "KeyFile": "/etc/zonectl/recursor.key"}}
+```
+
+The one set has the name `resolver` and the type `ACCESS`, for example `add,resolver,ACCESS,,10.20.0.0/16`. zonectl refuses to open the resolver to everyone or to shut out the devices of this site. The Recursor needs `api-config-dir`, and `include-dir` with the same directory, so that the list survives a restart.
+
+Run `./lab/policy` after a fresh `./lab/run managed` and `./lab/client discrepancy` to rehearse rules, an exception and access with a real resolver.
+
 ## Track domains and delegation
 
 zonectl can watch the registered domains that your names depend on. It compares three things: your register, the parent zone and the domain's own servers. It never renews, pays for or transfers a domain, and it changes nothing at a registrar or parent.
@@ -614,6 +737,52 @@ The check runs every six hours. Run it at once with `zonectl delegation`, and re
 - a DS record that matches no key, and key signatures that are invalid or end soon
 
 Each problem names the responsible owner. It opens once, appears in **All sites** and in [webhooks](#webhooks), and is repeated only when it becomes more or less serious. It counts as fixed only after a check in which every configured server answered. Run `./lab/domains` after a fresh `./lab/run managed` to rehearse this with a signed parent and child.
+
+## Sign a zone and replace its key
+
+With DNSSEC, resolvers can prove that an answer is genuine. The danger lies in the order of the steps: a key or DS record that changes too early makes a domain unreachable for everyone who validates. zonectl leads through the steps. It never holds a private key. The keys stay in the DNS server.
+
+Add a validating resolver to a watched domain. zonectl then also reports when that resolver refuses the domain.
+
+```json
+"Domains": [{"Name": "example.com.", "Parents": ["192.0.2.1:53"], "Servers": ["198.51.100.1:53", "198.51.100.2:53"], "Validator": "192.0.2.53:53"}]
+```
+
+`zonectl signing`, or **Domain signatures** in the console, asks every one of these servers now. It shows which keys each name server publishes, which ones sign, and what the parent names.
+
+To change keys, the zone must belong to a PowerDNS site with a write grant that also has `"Keys": true`. PowerDNS needs a backend with DNSSEC enabled, such as `gsqlite3-dnssec=yes`.
+
+```sh
+zonectl key roll key-2027-001 example.com "Yearly change"
+zonectl key approve key-2027-001 REVISION
+zonectl key next key-2027-001 REVISION
+```
+
+| Kind | Course |
+| --- | --- |
+| `sign` | New key, wait, DS record at the parent, check |
+| `roll` | New key beside the old one, wait, other DS record at the parent, wait, old key removed, check |
+| `unsign` | No DS record at the parent, wait, keys removed, check |
+
+One person asks and another approves the whole course. An operator then takes each step with `next`. A step is refused, with the reason, until all of this is true:
+
+- Every name server shows the step before it, with valid signatures.
+- Every parent server gives the same DS records, and they are the right ones.
+- Caches had time to forget older answers. zonectl counts from the moment the last server was right and shows the end of the wait.
+- The validating resolver accepts the zone. If it refuses the zone, everything stops, and zonectl shows the DS records that must come back.
+- Nobody else changed the keys.
+
+The DS record is changed by whoever keeps the parent zone. zonectl shows the exact record, and the same as a sheet. If the parent zone is one of your own sites, use that sheet for a [record change](#change-dns-records) there.
+
+`zonectl key stop ID REVISION REASON` goes back until the old key starts to go. This also takes the safe order: first the old DS record at the parent, then a wait, then the new key goes. If a step ends without a clear answer, repeat it. It never makes a second key.
+
+If someone else changed the keys and a change can neither go on nor back, `zonectl key abandon` closes it and touches nothing. Then compare the keys at the DNS server with the DS records at the parent yourself.
+
+Other DNS servers replace their keys themselves, for example BIND 9 with a `dnssec-policy`. If such a zone asks its parent for another DS record ([RFC 7344](https://www.rfc-editor.org/rfc/rfc7344)), zonectl shows that and prepares the sheet.
+
+PowerDNS signs answers when they are asked for, but a second name server that copies the zone keeps the signatures it got. Set the zone's [`SOA-EDIT`](https://doc.powerdns.com/authoritative/domainmetadata.html#soa-edit) metadata, for example to `INCEPTION-INCREMENT`, so that it copies fresh ones in time. zonectl warns three days before a signature ends.
+
+Run `./lab/keys` after `./lab/run signed` and `./lab/client discrepancy` to rehearse all of this. A client asks a real validating resolver the whole time.
 
 ## Request several devices
 
@@ -926,7 +1095,7 @@ The routed fixture enables IPv6 forwarding inside the DHCP client container and 
 
 On the isolated dual-stack fixture after `./lab/dual`, run `./lab/dnssec`, `./lab/rollover`, then `./lab/browser signed`. The lab creates a separate signed.test parent and edge.signed.test child in PowerDNS, with an independent validating resolver anchored at the synthetic parent. DNSSEC material stays in those engines' disposable storage. No public delegation or host resolver changes. The local signed test has a different view and explicit trust anchor from the initial unsigned lab.test demonstration.
 
-`zonectl validation` and GET /v1/validation report parent DS tags, child public keys, matching SHA-256 delegations, A signature tags and the trusted resolver's authenticated result. The check is for one configured name, answer, view and time. A matching tag alone is insufficient. If the chain is incomplete or validation fails, hold promotion, inspect both authoritative servers and restore the last verified parent DS when still valid. Never disable validation to proceed. The isolated harness tests a wrong parent DS and recovery, followed by a two-key overlap and retirement. It waits for the serving engine to publish the replacement before measuring the DNS cache window. The harness exercises engine operations directly. This build does not provide production signing-key administration.
+`zonectl validation` and GET /v1/validation report parent DS tags, child public keys, matching SHA-256 delegations, A signature tags and the trusted resolver's authenticated result. The check is for one configured name, answer, view and time. A matching tag alone is insufficient. If the chain is incomplete or validation fails, hold promotion, inspect both authoritative servers and restore the last verified parent DS when still valid. Never disable validation to proceed. The isolated harness tests a wrong parent DS and recovery, followed by a two-key overlap and retirement. It waits for the serving engine to publish the replacement before measuring the DNS cache window. This harness operates the engine directly. For key changes under approval, see [Sign a zone and replace its key](#sign-a-zone-and-replace-its-key).
 
 The local observer follows the [PowerDNS Recursor trust-anchor interface](https://docs.powerdns.com/recursor/lua-config/dnssec.html) and [PowerDNS Authoritative signing guidance](https://doc.powerdns.com/authoritative/dnssec/operational.html).
 

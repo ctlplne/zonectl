@@ -143,6 +143,50 @@
 </form>
 <p>Copying never changes a record that already exists at the new provider. Clients keep using the current provider until you change the delegation or forwarding.</p>
 </section>
+<section id="explain" aria-labelledby="explain-title">
+<h2 id="explain-title">Explain a name</h2>
+<p>What a client of this site gets for a name now, and which part decides: access, policy, zone, forwarding, signatures or a cache.</p>
+<form id="explain-form">
+<label>Name to explain <input name="name" required maxlength="253" autocomplete="off" placeholder="www.example.com, or an address"></label>
+<label>Record type to explain <select name="type"><option>A<option>AAAA<option>CNAME<option>MX<option>TXT<option>SRV<option>PTR<option>NS<option>CAA</select></label>
+<label>Client address, if you know it <input name="from" autocomplete="off" placeholder="192.0.2.46"></label>
+<button>Explain this name</button></form>
+<p id="explain-result" role="status"></p>
+<div id="explain-steps"></div>
+</section>
+<section id="records" aria-labelledby="records-title">
+<h2 id="records-title">DNS records</h2>
+<p>Aliases, mail, services, text and other records of this site's zones. Names of devices belong to the device changes below.</p>
+<p id="records-next" role="status"></p>
+<div id="records-requests"></div>
+<form id="records-find"><label for="records-term">Find records</label>
+<input type="search" id="records-term" maxlength="256" autocomplete="off" placeholder="Name, type or value. Empty for all"><button>Read the zones</button></form>
+<p id="records-status" role="status"></p>
+<div id="records-list"></div>
+<details id="records-panel" hidden><summary>Ask for a record change</summary>
+<p>First check what a change would do. Another person then approves exactly the sets you see, and an operator publishes them.</p>
+<p id="records-hint" hidden></p>
+<label id="records-end">End by itself at (UTC) <input id="records-until" autocomplete="off" placeholder="Empty for no end, or 2027-01-31T18:00Z"></label>
+<form id="records-change">
+<label>Kind of change <select name="action">
+<option value="set">Set exactly these values</option>
+<option value="add">Add values to what is there</option>
+<option value="remove">Remove values</option>
+<option value="delete">Delete the whole set</option></select></label>
+<label>Record name <input name="name" required autocomplete="off" placeholder="www, or @ for the zone itself"></label>
+<label>Record type <input name="type" required autocomplete="off" list="record-types" placeholder="CNAME"></label>
+<datalist id="record-types"><option>A<option>AAAA<option>CNAME<option>MX<option>TXT<option>SRV<option>CAA<option>NS<option>DS<option>PTR</datalist>
+<label>Lifetime in seconds <input name="ttl" type="number" min="1" max="604800" step="1" placeholder="Empty keeps it, or 3600"></label>
+<label id="records-values">Values, one in each line<textarea name="value" rows="3"></textarea></label>
+<button>Check this record change</button>
+</form>
+<form id="records-sheet"><label>Record sheet <input id="records-csv" type="file" accept=".csv" required></label>
+<button>Check this record sheet</button></form>
+<div id="records-preview"></div>
+<form id="records-submit" hidden><label>Reason for this record change <input name="reason" required maxlength="500" autocomplete="off"></label>
+<button>Ask for this record change</button></form>
+</details>
+</section>
 <section id="domains" aria-labelledby="domains-title">
 <h2 id="domains-title">Domains and delegation</h2>
 <p>The registered domains your names depend on: who is responsible, when the registration ends, and whether the parent zone still points to your servers.</p>
@@ -156,6 +200,22 @@
 <button>Save this register</button></form>
 <p>The file has the columns domain, registrar, owner, expires, renewal and nameservers. It replaces the whole register. zonectl never renews, pays for or transfers a domain.</p>
 </div>
+</section>
+<section id="signing" aria-labelledby="signing-title" hidden>
+<h2 id="signing-title">Domain signatures</h2>
+<p>With DNSSEC, resolvers can prove that an answer is genuine. The keys stay in the DNS server. A key change goes on only when every name server, the parent zone and a validating resolver show that it is safe.</p>
+<p id="signing-next" role="status"></p>
+<button id="signing-read" type="button">Look at every server now</button>
+<div id="signing-changes"></div>
+<div id="signing-zones"></div>
+<details id="signing-panel" hidden><summary>Ask for a key change</summary>
+<form id="signing-form">
+<label>Domain to sign <select name="zone" required></select></label>
+<label>Kind of key change <select name="kind" required></select></label>
+<label>Reason for this key change <input name="reason" required maxlength="500" autocomplete="off"></label>
+<button>Ask for this key change</button></form>
+<p>Another person approves the whole course. The steps then take as long as caches may keep older answers.</p>
+</details>
 </section>
 <section id="windows" aria-labelledby="windows-title">
 <h2 id="windows-title">Change windows</h2>

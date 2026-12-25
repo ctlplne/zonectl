@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -182,7 +183,7 @@ func (b *bench) serveDNS() {
 			found = true
 			if s.Type == dns.TypeToString[x.Qtype] {
 				for _, v := range s.Values {
-					if rr, err := dns.NewRR(s.Name + " 20 IN " + s.Type + " " + v); err == nil {
+					if rr, err := dns.NewRR(fmt.Sprintf("%s %d IN %s %s", s.Name, s.TTL, s.Type, v)); err == nil {
 						m.Answer = append(m.Answer, rr)
 					}
 				}

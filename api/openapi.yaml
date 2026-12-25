@@ -91,7 +91,7 @@ paths:
                           Name: {type: string}
                           Address: {type: string, description: Address of the device. Empty for a domain}
                           Owner: {type: string}
-                          State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain, alert one that the site watch found, and network a request to change the network plan}
+                          State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain, alert one that the site watch found, network a request to change the network plan, and record a record change}
                           Role: {type: string, enum: [operator, requester, approver, observer]}
                           Action: {type: string}
                           Due: {type: string, description: Retirement date when it is near or past}
@@ -183,6 +183,9 @@ paths:
                   Validation: {type: boolean}
                   Move: {type: boolean, description: A next provider is configured}
                   Networks: {type: boolean, description: This site looks after the network plan}
+                  Signing: {type: boolean, description: 'This site watches domains, so their signatures can be checked'}
+                  Policy: {type: string, description: Response policy zone of the resolver or an empty string}
+                  Access: {type: boolean, description: zonectl can change who may ask the resolver}
                   Identifier: {type: string, enum: [MAC address, DUID], description: What identifies a device at this site}
                   Templates:
                     type: array
@@ -577,6 +580,166 @@ paths:
                 Reason: {type: string, minLength: 1, maxLength: 500}
       responses:
         '200': {$ref: '#/components/responses/Move'}
+        default: {$ref: '#/components/responses/Error'}
+  /records:
+    get:
+      operationId: records
+      summary: The record sets of both zones as the DNS server has them now
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 256}
+          description: A type such as MX, or a part of a name or value
+      responses:
+        '200':
+          description: Up to 500 matching sets
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Checked, Zones, Total, Matches, Sets]
+                properties:
+                  Checked: {type: string, format: date-time}
+                  Zones: {type: array, items: {type: string}}
+                  Total: {type: integer, minimum: 0}
+                  Matches: {type: integer, minimum: 0}
+                  Sets:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [Zone, Name, Type, Shown, TTL, Values, Keeper]
+                      properties:
+                        Zone: {type: string}
+                        Name: {type: string}
+                        Type: {type: string}
+                        Shown: {type: string, description: An international or service name as people write it}
+                        TTL: {type: integer, minimum: 0}
+                        Values: {type: array, items: {type: string}}
+                        Keeper: {type: string, description: Who decides about this set. Empty if a record change can}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: record
+      summary: Preview, request, approve, publish, check, take back or cancel a change of DNS records
+      description: A requester or operator previews and asks. An approver, never the same person, approves exactly the listed sets, and only while the zones are as the request shows them. An operator publishes them. The write fails if anyone else changed a set, and repeating it never writes twice. The change is verified once every authoritative server and the resolver answer as approved. Taking a change back is a new request. Names of devices, validation values, signatures, the SOA record and the name servers of the zone itself are refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Action, ID, Of, Rows, Revision, Reason, Until]
+              properties:
+                Action: {type: string, enum: [preview, propose, approve, apply, check, undo, cancel]}
+                ID: {type: string, description: Your ID for the request, with 8 to 80 letters, digits, hyphens or underscores. Empty for a preview}
+                Of: {type: string, description: The published change to take back for undo. Empty otherwise}
+                Rows: {type: string, description: 'The record sheet as CSV for preview and propose. The columns are action, name, type, ttl and value, with one value in each line. The action is set, add, remove or delete. The type POLICY is a rule of the response policy zone, with the value block, empty, allow, drop, tcp or redirect and a goal. The type ACCESS with the name resolver lists the networks that may ask the resolver. Empty otherwise'}
+                Revision: {type: string, description: Revision of the request for approve, apply, check and cancel. Empty otherwise}
+                Reason: {type: string, maxLength: 500, description: 'Needed to propose, undo and cancel'}
+                Until: {type: string, description: 'For preview and propose. A UTC time within two years at which zonectl takes the change back by itself. The approval covers this end. With a sheet that changes nothing it moves the end of an earlier change. Empty for no end'}
+      responses:
+        '200':
+          description: The change as it is now, or the preview
+          content: {application/json: {schema: {$ref: '#/components/schemas/RecordChange'}}}
+        default: {$ref: '#/components/responses/Error'}
+  /recordchanges:
+    get:
+      operationId: recordChanges
+      summary: Open record changes and the last 20 closed ones. Contacts no DNS server
+      responses:
+        '200':
+          description: Open changes first, each group newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Requests, Writes, Next]
+                properties:
+                  Requests: {type: array, items: {$ref: '#/components/schemas/RecordChange'}}
+                  Writes: {type: boolean, description: Record changes are possible at this site}
+                  Next: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /explain:
+    get:
+      operationId: explain
+      summary: What a client of this site gets for a name now, and which part decides
+      description: Asks the resolver, and for names of this site the authoritative server. Reads the zones, the response policy and the access list. Changes nothing.
+      parameters:
+        - {name: name, in: query, required: true, schema: {type: string, minLength: 1, maxLength: 253}, description: 'A name, or an address for its PTR record. A single label belongs to the forward zone'}
+        - {name: type, in: query, required: false, schema: {type: string, enum: [A, AAAA, CNAME, MX, TXT, SRV, PTR, NS, CAA]}}
+        - {name: from, in: query, required: false, schema: {type: string}, description: Address of a client}
+      responses:
+        '200':
+          description: The result and the parts that led to it
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Name, Type, From, Checked, Result, Steps]
+                properties:
+                  Name: {type: string}
+                  Type: {type: string}
+                  From: {type: string}
+                  Checked: {type: string, format: date-time}
+                  Result: {type: string}
+                  Steps:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [Part, Text]
+                      properties:
+                        Part: {type: string, enum: [View, Access, Policy, Zone, Forwarding, Answer, Signatures, Authority, Cache]}
+                        Text: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /signing:
+    get:
+      operationId: signing
+      summary: Look at the keys and signatures of every watched domain now, with the key changes
+      description: Asks the name servers, the parent servers and the validating resolver of each watched domain. Changes nothing.
+      responses:
+        '200':
+          description: Every domain, then open key changes and the last 10 closed ones
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Checked, Zones, Changes, Next]
+                properties:
+                  Checked: {type: string, format: date-time}
+                  Zones: {type: array, items: {$ref: '#/components/schemas/SignedZone'}}
+                  Changes: {type: array, items: {$ref: '#/components/schemas/KeyChange'}}
+                  Next: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: changeKeys
+      summary: Ask for, approve and carry out a change of signing keys
+      description: Another person approves the whole course. Each call of next stores what every server shows and takes at most one step at the DNS server. It takes none while a server, the parent zone, a cache time or the validating resolver speaks against it. A repeated call never makes a second key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Action, ID, Zone, Kind, Revision, Reason]
+              properties:
+                Action: {type: string, enum: [propose, approve, next, check, stop, cancel, abandon]}
+                ID: {$ref: '#/components/schemas/ID'}
+                Zone: {type: string, description: Only for propose. A watched domain that is a zone of this site}
+                Kind: {type: string, enum: ['', sign, roll, unsign], description: Only for propose}
+                Revision: {type: string, description: Empty for propose}
+                Reason: {type: string, maxLength: 500, description: 'For propose, stop, cancel and abandon'}
+      responses:
+        '200':
+          description: The key change as it is now
+          content: {application/json: {schema: {$ref: '#/components/schemas/KeyChange'}}}
         default: {$ref: '#/components/responses/Error'}
   /networks:
     get:
@@ -1312,6 +1475,130 @@ components:
         State: {type: string, enum: [pending, published, removing, removed]}
         Updated: {type: string, format: date-time}
     Names: {type: array, items: {type: string}}
+    SetState:
+      type: object
+      additionalProperties: false
+      required: [TTL, Values]
+      properties:
+        TTL: {type: integer, minimum: 0}
+        Values: {type: array, items: {type: string}}
+    RecordChange:
+      type: object
+      additionalProperties: false
+      required: [ID, Revision, Reason, State, Requester, Approver, Proposed, Sheet, Sets, Notes, Views, May, Answers, Next]
+      properties:
+        ID: {type: string}
+        Revision: {type: string, description: Empty for a preview}
+        Reason: {type: string}
+        State: {type: string, enum: [preview, proposed, approved, publishing, refused, published, verified, replaced, cancelled]}
+        By: {type: string, description: The later change that replaced this one before every server had confirmed it}
+        Sent: {type: string, format: date-time, description: The last write}
+        Already: {type: array, items: {type: string}, description: Rules whose effect a client saw before they were published}
+        Stays: {type: array, items: {type: string}, description: Published sets of a change that was left unfinished}
+        Requester: {type: string}
+        Approver: {type: string}
+        Proposed: {type: string, format: date-time}
+        Sheet: {type: string, description: Identifies the sheet and reason of a repeated request}
+        Undoes: {type: string, description: The change that this one takes back}
+        Until: {type: string, format: date-time, description: When zonectl takes this change back by itself}
+        Ends: {type: string, description: The change whose approved end this is. No person asked for it}
+        Prolongs: {type: string, description: An earlier change whose end this one replaces}
+        Sets:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [Zone, Name, Type]
+            properties:
+              Zone: {type: string}
+              Name: {type: string}
+              Type: {type: string}
+              Before: {$ref: '#/components/schemas/SetState'}
+              After: {$ref: '#/components/schemas/SetState'}
+        Notes: {type: array, items: {type: string}, description: What the change means for the zones. An approval needs these to be unchanged}
+        Views: {type: array, items: {type: string}, description: Other open requests for the same sets and other views of the same names}
+        Published: {type: string, format: date-time}
+        CacheUntil: {type: string, format: date-time, description: Caches can hold older answers until then}
+        Answer: {type: string, description: Why it was cancelled or what the DNS provider said when it refused}
+        May: {type: array, items: {type: string, enum: [approve, apply, check, undo, cancel]}, description: What this person can do with it now}
+        Answers:
+          type: array
+          description: What each server answered, if this reply made a check
+          items:
+            type: object
+            additionalProperties: false
+            required: [Server, Name, Type, State, Values, TTL]
+            properties:
+              Server: {type: string}
+              Name: {type: string}
+              Type: {type: string}
+              State: {type: string, enum: ['', new, old, other, none, unclear]}
+              Values: {type: array, items: {type: string}}
+              TTL: {type: integer, minimum: 0}
+              Problem: {type: string}
+        Next: {type: string}
+    SigningKey:
+      type: object
+      additionalProperties: false
+      required: [ID, Role, Algorithm, Active, Published, DS, Digests]
+      properties:
+        ID: {type: string, description: Number at the DNS server}
+        Role: {type: string, enum: [csk, ksk, zsk]}
+        Algorithm: {type: integer, minimum: 1, maximum: 255}
+        Active: {type: boolean}
+        Published: {type: boolean}
+        DS: {type: string, description: Identifies the key. A parent zone publishes this value for it}
+        Digests: {type: array, items: {type: string}, description: The same key in every kind of digest that a parent zone may use}
+    SignedZone:
+      type: object
+      additionalProperties: false
+      required: [Check, Writes, Keys, KeyProblem, LongestTTL, Text, Sheet, May]
+      properties:
+        Check: {$ref: '#/components/schemas/DomainCheck'}
+        Writes: {type: boolean, description: zonectl may change the keys}
+        Keys: {type: array, items: {$ref: '#/components/schemas/SigningKey'}, description: Only for zones whose keys zonectl may change}
+        KeyProblem: {type: string}
+        LongestTTL: {type: integer, minimum: 0}
+        Text: {type: string}
+        Sheet: {type: string, description: 'What the zone asks its parent for, as a sheet for a record change. Empty if they agree'}
+        May: {type: array, items: {type: string, enum: [sign, roll, unsign]}, description: What this person can ask for now}
+    KeyChange:
+      type: object
+      additionalProperties: false
+      required: [ID, Revision, Zone, Reason, Kind, State, Requester, Approver, Proposed, Old, Parent, ParentTTL, Algorithm, Step, May, Next, Sheet]
+      properties:
+        ID: {type: string}
+        Revision: {type: string}
+        Zone: {type: string}
+        Reason: {type: string}
+        Kind: {type: string, enum: [sign, roll, unsign]}
+        State: {type: string, enum: [proposed, approved, working, stopping, verified, stopped, cancelled, abandoned]}
+        Requester: {type: string}
+        Approver: {type: string}
+        Proposed: {type: string, format: date-time}
+        Old: {type: array, items: {$ref: '#/components/schemas/SigningKey'}, description: The keys at the time of the request}
+        Parent: {type: array, items: {type: string}, description: The DS records at the time of the request}
+        ParentTTL: {type: integer, minimum: 0}
+        Algorithm: {type: integer, minimum: 1, maximum: 255}
+        Step: {type: string, enum: ['', added, served, delegated, removed, returned, undone], description: The last finished step}
+        Known: {type: array, items: {type: string}, description: Keys before the new one was made}
+        New: {$ref: '#/components/schemas/SigningKey'}
+        Seen: {type: integer, minimum: 1, description: How long caches keep the DS record of the new key}
+        Told: {type: boolean, description: zonectl asked people to name the new key at the parent before someone stopped this change}
+        Until: {type: string, format: date-time, description: No next step before this}
+        Answer: {type: string, description: 'Why it was stopped, cancelled or abandoned'}
+        May: {type: array, items: {type: string, enum: [approve, next, check, stop, cancel, abandon]}}
+        Next:
+          type: object
+          additionalProperties: false
+          required: [Do, Text, Parent, Needs]
+          properties:
+            Do: {type: string, enum: ['', add, remove, back, removed, gone, served, delegated, returned, verified, stopped], description: Empty while people must act or wait}
+            Text: {type: string}
+            Until: {type: string, format: date-time}
+            Parent: {type: array, items: {type: string}, description: What the parent zone must publish now}
+            Needs: {type: boolean, description: The parent zone must be changed}
+        Sheet: {type: string, description: The change that the parent zone needs now, as a sheet for a record change}
     NetBlock:
       type: object
       additionalProperties: false
@@ -1430,7 +1717,7 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [Server, Problem, Delegated, Nameservers, Glue, DS]
+            required: [Server, Problem, Delegated, Nameservers, Glue, DS, DSTTL]
             properties:
               Server: {type: string}
               Problem: {type: string}
@@ -1438,12 +1725,13 @@ components:
               Nameservers: {$ref: '#/components/schemas/Names'}
               Glue: {$ref: '#/components/schemas/AddressMap'}
               DS: {$ref: '#/components/schemas/Names'}
+              DSTTL: {type: integer, minimum: 0}
         Servers:
           type: array
           items:
             type: object
             additionalProperties: false
-            required: [Server, Problem, Serial, Nameservers, Addresses, Keys, Matched, Linked]
+            required: [Server, Problem, Serial, Nameservers, Addresses, Keys, Matched, Linked, Published, Signing, Data, KeyTTL, Wanted]
             properties:
               Server: {type: string}
               Problem: {type: string}
@@ -1454,6 +1742,12 @@ components:
               Matched: {type: array, items: {type: string}, description: DS values that belong to a published key}
               Linked: {type: array, items: {type: string}, description: Matched values whose key also signs the key set now}
               SignedUntil: {type: string, format: date-time}
+              Published: {type: array, items: {type: string}, description: 'Every published key, named by its DS value'}
+              Signing: {type: array, items: {type: string}, description: Keys that sign the key set now}
+              Data: {type: array, items: {type: string}, description: Keys that sign the zone now}
+              KeyTTL: {type: integer, minimum: 0}
+              Wanted: {type: array, items: {type: string}, description: DS values that the zone asks its parent for}
+        Validation: {type: string, enum: [secure, insecure, bogus], description: What the validating resolver finds. Missing without a usable answer}
         Registry:
           type: object
           additionalProperties: false

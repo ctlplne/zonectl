@@ -25,6 +25,8 @@ type DomainWatch struct {
 	Parents, Servers []string
 	RDAP             string `json:",omitempty"`
 	RDAPCAFile       string `json:",omitempty"`
+	// Validator is a resolver that validates answers for this domain.
+	Validator string `json:",omitempty"`
 }
 
 func ValidateDomains(list []DomainWatch) error {
@@ -40,6 +42,9 @@ func ValidateDomains(list []DomainWatch) error {
 		seen[name] = true
 		if len(w.Parents) == 0 || len(w.Parents) > 8 || len(w.Servers) == 0 || len(w.Servers) > 13 || endpoints(w.Parents...) != nil || endpoints(w.Servers...) != nil {
 			return errors.New(w.Name + " needs 1 to 8 parent servers and 1 to 13 of its own servers as distinct address:port values")
+		}
+		if w.Validator != "" && endpoints(w.Validator) != nil {
+			return errors.New(w.Name + " needs its validating resolver as address:port")
 		}
 		if w.RDAP != "" && !RestrictedURL(w.RDAP) || w.RDAPCAFile != "" && (w.RDAP == "" || !strings.HasPrefix(w.RDAPCAFile, "/")) {
 			return errors.New(w.Name + " needs an https RDAP address and an absolute certificate path")
@@ -128,7 +133,7 @@ func readParent(ctx context.Context, server, name string) (ddi.ParentView, []*dn
 	for _, rr := range r.Answer {
 		if d, ok := rr.(*dns.DS); ok && strings.EqualFold(d.Hdr.Name, name) {
 			list = append(list, d)
-			out.DS = append(out.DS, dsText(d))
+			out.DS, out.DSTTL = append(out.DS, dsText(d)), d.Hdr.Ttl
 		}
 	}
 	slices.Sort(out.DS)
@@ -136,19 +141,27 @@ func readParent(ctx context.Context, server, name string) (ddi.ParentView, []*dn
 }
 
 func readServer(ctx context.Context, server, name string, parent []*dns.DS, now time.Time) ddi.ServerView {
-	out := ddi.ServerView{Server: server, Nameservers: []string{}, Addresses: map[string][]string{}, Matched: []string{}, Linked: []string{}}
+	out := ddi.ServerView{Server: server, Nameservers: []string{}, Addresses: map[string][]string{}, Matched: []string{}, Linked: []string{}, Published: []string{}, Signing: []string{}, Data: []string{}, Wanted: []string{}}
 	fail := func(why string) ddi.ServerView { out.Problem = why; return out }
 	r, err := askDirect(ctx, server, name, dns.TypeSOA)
 	if err != nil {
 		return fail(err.Error())
 	}
-	found := false
+	var data []dns.RR
+	var dataSignatures []*dns.RRSIG
 	for _, rr := range r.Answer {
-		if soa, ok := rr.(*dns.SOA); ok && strings.EqualFold(soa.Hdr.Name, name) {
-			out.Serial, found = soa.Serial, true
+		switch x := rr.(type) {
+		case *dns.SOA:
+			if strings.EqualFold(x.Hdr.Name, name) {
+				out.Serial, data = x.Serial, []dns.RR{x}
+			}
+		case *dns.RRSIG:
+			if x.TypeCovered == dns.TypeSOA && strings.EqualFold(x.SignerName, name) {
+				dataSignatures = append(dataSignatures, x)
+			}
 		}
 	}
-	if !found || !r.Authoritative {
+	if data == nil || !r.Authoritative {
 		return fail("It is not authoritative for it.")
 	}
 	if r, err = askDirect(ctx, server, name, dns.TypeNS); err != nil || !r.Authoritative {
@@ -177,7 +190,7 @@ func readServer(ctx context.Context, server, name string, parent []*dns.DS, now 
 		switch x := rr.(type) {
 		case *dns.DNSKEY:
 			if strings.EqualFold(x.Hdr.Name, name) {
-				set = append(set, x)
+				set, out.KeyTTL = append(set, x), x.Hdr.Ttl
 			}
 		case *dns.RRSIG:
 			if x.TypeCovered == dns.TypeDNSKEY && strings.EqualFold(x.SignerName, name) {
@@ -186,6 +199,37 @@ func readServer(ctx context.Context, server, name string, parent []*dns.DS, now 
 		}
 	}
 	out.Keys = len(set)
+	signs := func(key *dns.DNSKEY, over []dns.RR, by []*dns.RRSIG) bool {
+		return slices.ContainsFunc(by, func(s *dns.RRSIG) bool {
+			return s.KeyTag == key.KeyTag() && s.ValidityPeriod(now) && s.Verify(key, over) == nil
+		})
+	}
+	for _, rr := range set {
+		key := rr.(*dns.DNSKEY)
+		ds := key.ToDS(dns.SHA256)
+		if ds == nil {
+			continue
+		}
+		text := dsText(ds)
+		out.Published = append(out.Published, text)
+		if signs(key, set, signatures) {
+			out.Signing = append(out.Signing, text)
+		}
+		if signs(key, data, dataSignatures) {
+			out.Data = append(out.Data, text)
+		}
+	}
+	if len(set) > 0 {
+		// The zone can ask its parent for other DS records, RFC 7344.
+		if r, err = askDirect(ctx, server, name, dns.TypeCDS); err == nil && r.Authoritative {
+			for _, rr := range r.Answer {
+				if d, ok := rr.(*dns.CDS); ok && strings.EqualFold(d.Hdr.Name, name) {
+					out.Wanted = append(out.Wanted, dsText(&d.DS))
+				}
+			}
+			slices.Sort(out.Wanted)
+		}
+	}
 	for _, d := range parent {
 		for _, rr := range set {
 			key := rr.(*dns.DNSKEY)
@@ -306,6 +350,9 @@ func (c Config) CheckDomains(ctx context.Context, list []DomainWatch) []ddi.Doma
 			}
 			if w.RDAP != "" {
 				x.Registry = c.readRegistry(ctx, w)
+			}
+			if w.Validator != "" {
+				x.Validation = validates(ctx, w.Validator, w.Name)
 			}
 			servers.Wait()
 			out[i] = x

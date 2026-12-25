@@ -33,6 +33,7 @@ type ParentView struct {
 	Nameservers     []string
 	Glue            map[string][]string
 	DS              []string
+	DSTTL           uint32 // how long caches keep them
 }
 
 // ServerView is what one of the domain's own servers says.
@@ -45,6 +46,11 @@ type ServerView struct {
 	Matched         []string   // DS values at the parent that belong to a published key
 	Linked          []string   // matched values whose key also signs the key set now
 	SignedUntil     *time.Time `json:",omitempty"`
+	// Every published key, the ones that sign the key set and the ones that sign
+	// the zone, each named by its DS value.
+	Published, Signing, Data []string
+	KeyTTL                   uint32
+	Wanted                   []string // the DS values that the zone asks its parent for, RFC 7344
 }
 
 // RegistryView is the public registry record of a domain, read over RDAP.
@@ -63,6 +69,9 @@ type DomainCheck struct {
 	Parents  []ParentView
 	Servers  []ServerView
 	Registry *RegistryView `json:",omitempty"`
+	// Validation is what a validating resolver finds: secure, insecure or bogus.
+	// It is empty if none is configured or it gave no usable answer.
+	Validation string `json:",omitempty"`
 }
 
 // Complete reports whether every configured source answered. Only then can a
@@ -273,6 +282,9 @@ func ProblemsWith(d *Registration, c *DomainCheck, now time.Time) []DomainAlert 
 		if diff := differs(parent.Nameservers, d.Nameservers); diff != "" {
 			add("recorded "+diff, "warning", "The delegation at the parent differs from the register: "+diff+".", "Find out who changed the delegation. Correct the register or the parent.")
 		}
+	}
+	if c.Validation == Bogus {
+		add("bogus", "urgent", "A validating resolver refuses this domain. Everyone who uses such a resolver cannot reach it.", "Compare the DS record at the parent with the keys and signatures of the zone. Caches can keep a refusal for a while after a repair.")
 	}
 	if parent == nil || child == nil {
 		return out

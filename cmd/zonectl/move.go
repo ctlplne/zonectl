@@ -340,6 +340,8 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 			// Go on with the others and name these at the end.
 			refused = provider.Refusal{Keys: append(refused.Keys, no.Keys...), Reason: no.Reason}
 			err = nil
+		} else if errors.As(err, &no) {
+			return "The new provider refused this step and stored nothing of it. " + no.Reason + ".", nil
 		}
 		if errors.Is(err, provider.ErrPrerequisite) {
 			return "The new provider changed at this moment. Nothing was overwritten. Read the list again.", nil

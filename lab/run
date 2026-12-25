@@ -150,7 +150,7 @@ if [ "${1:-}" = restore ];then
  docker cp build/exit.json "$server:/run/exit.json"
 fi
 managed=no
-case "${1:-}" in managed|managed6|exercise|relay-managed|transfers|packaged) managed=yes ;; esac
+case "${1:-}" in managed|managed6|exercise|relay-managed|transfers|packaged|signed) managed=yes ;; esac
 dual=no
 if [ "$image" = zonectl-lab:dual ];then dual=yes;fi
 replicas=no
@@ -163,7 +163,9 @@ if [ "${1:-}" = transfers ];then transfers=yes;topology=transfers;fi
 # own serial, so the lab that starts from such a release leaves this off.
 serials=yes
 if [ "${1:-}" = packaged ];then serials=no;fi
-docker exec -e SERIALS="$serials" -e TRANSFERS="$transfers" -e TOPOLOGY="$topology" -e RELAY="$relay" -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
+signed=no
+if [ "${1:-}" = signed ];then signed=yes;fi
+docker exec -e SIGNED="$signed" -e SERIALS="$serials" -e TRANSFERS="$transfers" -e TOPOLOGY="$topology" -e RELAY="$relay" -e VIEWS="$views" -e REPLICAS="$replicas" -e DUAL="$dual" -e MANAGED="$managed" "$server" sh /lab/start
 if [ "$transfers" = yes ];then
  # The second name server is another guest. Its key never touches the host.
  docker cp lab "$leaf:/lab"

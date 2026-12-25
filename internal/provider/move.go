@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -118,13 +119,21 @@ func (c Config) Zones(ctx context.Context) ([]ddi.Record, error) {
 	return out, nil
 }
 
+// plainRecord returns the value of a record without its name, lifetime and type.
+func plainRecord(x dns.RR) string {
+	if u, unknown := x.(*dns.RFC3597); unknown {
+		return fmt.Sprintf(`\# %d %s`, len(u.Rdata)/2, strings.ToLower(u.Rdata))
+	}
+	return strings.TrimPrefix(x.String(), x.Header().String())
+}
+
 // shared writes each value the way this program's DNS library prints it, so a
 // different spelling of the same value is no difference.
 func shared(r ddi.Record) []string {
 	out := slices.Clone(r.Values)
 	for i, v := range out {
 		if x, err := record(r.Name, r.TTL, r.Type, v); err == nil {
-			out[i] = strings.TrimPrefix(x.String(), x.Header().String())
+			out[i] = plainRecord(x)
 		}
 	}
 	return ddi.MoveValues(r.Type, out)

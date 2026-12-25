@@ -125,6 +125,20 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 			out.Attention = append(out.Attention, ddi.Attention{ID: a.ID, Name: a.Name, Address: a.Address, State: ddi.AlertState, Role: "operator", Action: a.Problem + " " + a.Action})
 		}
 	}
+	records, err := s.recordsAt(ctx, head)
+	if err != nil {
+		return siteSummary{siteEntry: e, Problem: unreadable, Changes: map[string]int{}, Attention: []ddi.Attention{}, Next: "Check the database, then reload."}
+	}
+	for _, c := range records.open {
+		if a, ok := c.Next(now); ok {
+			out.Attention = append(out.Attention, a)
+		}
+	}
+	for _, c := range records.keys {
+		if a, ok := c.Waits(now); ok {
+			out.Attention = append(out.Attention, a)
+		}
+	}
 	if s.Networks != "" && (e.Role == "operator" || e.Role == "approver") {
 		st, err := s.readNetworks(ctx)
 		if err != nil {

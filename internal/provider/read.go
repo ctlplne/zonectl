@@ -6,6 +6,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,15 +27,21 @@ import (
 )
 
 type Config struct {
-	BIND                                      *BIND     `json:",omitempty"`
-	Windows                                   *Windows  `json:",omitempty"`
-	NetBox                                    *NetBox   `json:",omitempty"`
-	External                                  *External `json:",omitempty"`
-	Cloud                                     *Cloud    `json:",omitempty"`
-	PeerSocket                                string    `json:",omitempty"`
-	Views                                     []View    `json:",omitempty"`
-	Secondary                                 string    `json:",omitempty"`
-	RecordTTL                                 uint32    `json:",omitempty"`
+	BIND       *BIND     `json:",omitempty"`
+	Windows    *Windows  `json:",omitempty"`
+	NetBox     *NetBox   `json:",omitempty"`
+	External   *External `json:",omitempty"`
+	Cloud      *Cloud    `json:",omitempty"`
+	PeerSocket string    `json:",omitempty"`
+	Views      []View    `json:",omitempty"`
+	Secondary  string    `json:",omitempty"`
+	RecordTTL  uint32    `json:",omitempty"`
+	// Policy names the response policy zone that the site's resolver loads from
+	// the same DNS server.
+	Policy string `json:",omitempty"`
+	// Access is the API of a PowerDNS Recursor, which tells and changes who may
+	// ask it.
+	Access                                    *ResolverAPI `json:",omitempty"`
 	Scope                                     ddi.Scope
 	API, KeyFile, Socket, Authority, Resolver string
 }
@@ -230,6 +237,19 @@ func (c Config) Validate() error {
 			return e
 		}
 	}
+	if c.Policy != "" {
+		if name, e := ddi.Host(c.Policy); e != nil || name != c.Policy || name == c.Scope.Zone || name == c.Scope.Reverse || dns.IsSubDomain(name, c.Scope.Zone) {
+			return errors.New("Policy is the full name of a zone of its own, such as policy.example.com.")
+		}
+		if c.Cloud != nil || c.Windows != nil && c.Windows.DNS {
+			return errors.New("a response policy zone needs PowerDNS or BIND 9")
+		}
+	}
+	if c.Access != nil {
+		if e := c.Access.validate(); e != nil {
+			return e
+		}
+	}
 	observers := []string{c.Authority, c.Resolver}
 	if c.Secondary != "" {
 		observers = append(observers, c.Secondary)
@@ -258,7 +278,15 @@ func (c Config) Secrets() []string {
 	if c.Cloud != nil {
 		out = append(out, c.Cloud.CredentialFile)
 	}
+	if c.Access != nil {
+		out = append(out, c.Access.KeyFile)
+	}
 	return out
+}
+
+// holds tells whether this site reads and writes a zone.
+func (c Config) holds(zone string) bool {
+	return zone == c.Scope.Zone || zone == c.Scope.Reverse || c.Policy != "" && zone == c.Policy
 }
 
 func endpoints(observers ...string) error {
@@ -274,14 +302,19 @@ func endpoints(observers ...string) error {
 	return nil
 }
 func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]byte, error) {
-	if zone != c.Scope.Zone && zone != c.Scope.Reverse {
+	return c.powerAt(ctx, method, zone, "", body)
+}
+
+// powerAt calls one operation of a zone, such as /cryptokeys.
+func (c Config) powerAt(ctx context.Context, method, zone, below string, body []byte) ([]byte, error) {
+	if !c.holds(zone) {
 		return nil, errors.New("outside zone")
 	}
 	key, err := secret.Read(c.KeyFile)
 	if err != nil || len(bytes.TrimSpace(key)) == 0 {
 		return nil, secret.Reason(err, "missing API key")
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.API+"/api/v1/servers/localhost/zones/"+zone, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.API+"/api/v1/servers/localhost/zones/"+zone+below, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -293,6 +326,12 @@ func (c Config) power(ctx context.Context, method, zone string, body []byte) ([]
 		return nil, errors.New("PowerDNS unavailable")
 	}
 	defer resp.Body.Close()
+	if method != http.MethodGet && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusUnprocessableEntity) {
+		// PowerDNS checks a whole request before it stores anything of it.
+		var why struct{ Error string }
+		json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&why)
+		return nil, Refusal{Reason: "PowerDNS answered: " + shorten(cmp.Or(why.Error, "invalid request"))}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("PowerDNS HTTP %d", resp.StatusCode)
 	}
@@ -331,7 +370,7 @@ func (c Config) ReadZone(ctx context.Context, zone string) ([]ddi.Record, error)
 		return r.Zones[0].records(zone)
 	}
 	if c.BIND != nil {
-		if zone != c.Scope.Zone && zone != c.Scope.Reverse {
+		if !c.holds(zone) {
 			return nil, errors.New("outside zone")
 		}
 		r, _, err := c.BIND.transfer(ctx, zone)

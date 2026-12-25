@@ -23,6 +23,11 @@ open('/run/zc/key','w').write(secrets.token_hex(32))
 grant={}
 if os.getenv('MANAGED')=='yes':
  grant=dict(Scope=s,Exclusive=True,API='127.0.0.1:8083',Socket='/run/zc/writer.sock',Lock='/run/zc/write.lock')
+domains=[]
+if os.getenv('SIGNED')=='yes':
+ # The parent zone, a second name server and the validating resolver start later.
+ grant['Keys']=True
+ domains=[dict(Name='lab.test.',Parents=['192.0.2.20:53'],Servers=['192.0.2.14:53','192.0.2.15:53'],Validator='192.0.2.22:53')]
 profile=None
 if os.getenv('DUAL')=='yes':
  profile=dict(Socket='/run/zc/readonly6.sock',Scope=dict(SubnetID=17,Subnet='2001:db8:7::/64',Delegation='2001:db8:7100::/48',DelegatedBits=64))
@@ -33,7 +38,7 @@ views=[]
 if os.getenv('VIEWS')=='yes':
  for view,owner,ip,expected in [('internal','plotter',10,46),('guest','plotter',13,48),('guest','new',13,49)]:
   views.append(dict(Name=view,Owner=owner+'.lab.test.',Authority=f'192.0.2.{ip}:5300',Resolver=f'192.0.2.{ip}:53',Expected=f'192.0.2.{expected}'))
-json.dump(dict(Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '192.0.2.11:5300' if os.getenv('TRANSFERS')=='yes' else '',**(dict(RecordTTL=45) if os.getenv('TRANSFERS')=='yes' else {}),Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
+json.dump(dict(Domains=domains,Validation=validation,IPv6=profile,HoldSeconds=5,Execution=grant,Users=users,Delegated=dict(First='192.0.2.50',Last='192.0.2.59'),Provider=dict(Scope=s,PeerSocket='/run/ha-monitor/observer.sock' if os.getenv('TOPOLOGY')=='ha' else '',Views=views,Secondary='192.0.2.12:5300' if os.getenv('REPLICAS')=='yes' else '192.0.2.11:5300' if os.getenv('TRANSFERS')=='yes' else '',**(dict(RecordTTL=45) if os.getenv('TRANSFERS')=='yes' else {}),Socket='/run/zc/readonly.sock',API='127.0.0.1:8082',KeyFile='/run/zc/key',Authority='192.0.2.10:5300',Resolver='192.0.2.10:53')),open('/run/zc/config','w'))
 PY
 chown zonectl_runtime /run/zc/key /run/zc/config
 schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
@@ -54,7 +59,13 @@ cache-ttl=0
 query-cache-ttl=0
 negquery-cache-ttl=0
 END
-if [ "${REPLICAS:-no}" = yes ];then
+if [ "${SIGNED:-no}" = yes ];then
+ # Resolvers reach the zone through its delegation, on the usual port.
+ ip address add 192.0.2.14/24 dev ddi0
+ sed -i 's/^local-address=.*/local-address=192.0.2.10,192.0.2.14:53/' /run/pdns/pdns.conf
+ printf 'gsqlite3-dnssec=yes\nxfr-cycle-interval=2\n' >>/run/pdns/pdns.conf
+fi
+if [ "${REPLICAS:-no}" = yes ] || [ "${SIGNED:-no}" = yes ];then
  sed -i 's/disable-axfr=yes/disable-axfr=no/' /run/pdns/pdns.conf
  cat >> /run/pdns/pdns.conf <<END
 allow-axfr-ips=192.0.2.12/32
@@ -81,7 +92,8 @@ six=
 if [ "$MANAGED" = yes ] && { [ "${DUAL:-no}" = yes ] || [ "${RELAY:-no}" = yes ]; };then six=0.0.0.0.7.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa;fi
 for zone in lab.test 2.0.192.in-addr.arpa $six; do
  pdnsutil --config-dir=/run/pdns create-zone "$zone" ns.lab.test
- if [ "${REPLICAS:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-kind "$zone" primary;fi
+ if [ "${REPLICAS:-no}" = yes ] || [ "${SIGNED:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-kind "$zone" primary;fi
+ if [ "${SIGNED:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-meta "$zone" ALSO-NOTIFY 192.0.2.12:5300;fi
  # Zones made through the PowerDNS API raise their serial on every write. Do the
  # same here, except when a restore must reproduce the exported serial.
  if [ "${SERIALS:-yes}" = yes ] && [ ! -f /run/exit.json ];then pdnsutil --config-dir=/run/pdns set-meta "$zone" SOA-EDIT-API DEFAULT;fi
@@ -97,6 +109,17 @@ add lab.test ns A 30 192.0.2.10
 add lab.test plotter A 20 192.0.2.46
 add lab.test owner TXT 20 '"preserve"'
 add 2.0.192.in-addr.arpa 45 PTR 20 unexpected.lab.test.
+if [ "${SIGNED:-no}" = yes ];then
+ # A key change waits as long as caches may, so everything here lives briefly.
+ pdnsutil --config-dir=/run/pdns replace-rrset lab.test @ SOA 10 "ns.lab.test. hostmaster.lab.test. 1 60 30 3600 10"
+ pdnsutil --config-dir=/run/pdns replace-rrset lab.test @ NS 10 ns.lab.test. ns2.lab.test.
+ while read -r name type value;do pdnsutil --config-dir=/run/pdns replace-rrset lab.test "$name" "$type" 10 "$value";done <<END
+ns A 192.0.2.14
+ns2 A 192.0.2.15
+plotter A 192.0.2.46
+owner TXT "preserve"
+END
+fi
 fi
 pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >/run/pdns.log 2>&1 &
 echo $! >/run/authority.pid
@@ -159,7 +182,7 @@ for n in $(seq 1 30); do
  if test -S /run/kea/dhcp4.sock && dig +time=1 +tries=1 +short @192.0.2.10 plotter.lab.test A | grep -qx 192.0.2.46;then break;fi
  sleep 1
 done
-if [ "${REPLICAS:-no}" = yes ];then sh /lab/start-secondary;fi
+if [ "${REPLICAS:-no}" = yes ] || [ "${SIGNED:-no}" = yes ];then sh /lab/start-secondary;fi
 if [ "${VIEWS:-no}" = yes ];then sh /lab/start-views;fi
 python3 /lab/guard.py >/run/guard.log 2>&1 &
 chmod 600 /run/kea/dhcp4.sock

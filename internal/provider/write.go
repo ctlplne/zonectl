@@ -23,6 +23,8 @@ type Grant struct {
 	// UpdateKeyFile is the TSIG key for BIND 9 updates, when API is the update
 	// address, or the write credential of a cloud DNS site, when API is empty.
 	UpdateKeyFile string `json:",omitempty"`
+	// Keys lets zonectl make and remove the signing keys of a PowerDNS site.
+	Keys bool `json:",omitempty"`
 	// zonesOnly marks the grant of a zone move, which never touches DHCP.
 	zonesOnly bool
 }

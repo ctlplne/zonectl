@@ -17,6 +17,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -35,6 +36,10 @@ import (
 const endpoint = "127.0.0.1:8771"
 
 type User struct{ ID, Role, Digest string }
+
+// readsKey finds, in the context of a request, the function that tells which
+// other sites the same person may read.
+type readsKey struct{}
 type Server struct {
 	Validation  *provider.ValidationProfile
 	IPv6        *provider.Profile6
@@ -135,7 +140,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 401, "Sign in with a valid token.")
 		return
 	}
-	s.dispatch(w, r, u)
+	reads := func(x *estateSite) bool { _, ok := x.user(r); return ok }
+	s.dispatch(w, r.WithContext(context.WithValue(r.Context(), readsKey{}, reads)), u)
 }
 
 // dispatch checks the role and runs one operation. A site worker enters here
@@ -198,6 +204,15 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 	case "POST /v1/sighting":
 		s.sighting(ctx, w, r, u)
 		return
+	case "GET /v1/records", "GET /v1/recordchanges", "POST /v1/records":
+		s.records(ctx, w, r, u)
+		return
+	case "GET /v1/explain":
+		s.explain(ctx, w, r)
+		return
+	case "GET /v1/signing", "POST /v1/signing":
+		s.signing(ctx, w, r, u)
+		return
 	case "GET /v1/networks", "GET /v1/networksheet", "POST /v1/networks":
 		s.networks(ctx, w, r, u)
 		return
@@ -254,7 +269,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Signing": len(s.Domains) > 0, "Policy": s.Provider.Policy, "Access": s.Provider.Access != nil, "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = s.allChanges(t); return e })
 	case "GET /v1/device":
@@ -441,17 +456,46 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use " + args[0] + " to read, or add a file to act")
 		}
-	case "ready", "sites", "overview", "metrics", "windows", "domains", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "overview", "metrics", "windows", "signing", "domains", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}
-	case "networks":
+	case "networks", "records":
 		if len(args) > 2 || len(args) == 2 && !validSearch(strings.TrimSpace(args[1])) {
-			return errors.New("use networks with an optional address, prefix, VLAN or text")
+			return errors.New("use " + args[0] + " with one optional search term")
 		}
 		if len(args) == 2 {
 			args[0] += "?q=" + url.QueryEscape(args[1])
 		}
+	case "explain":
+		if len(args) < 2 || len(args) > 4 {
+			return errors.New("use zonectl explain NAME [TYPE] [CLIENT_ADDRESS]")
+		}
+		q := url.Values{"name": {args[1]}}
+		for _, x := range args[2:] {
+			if _, err := netip.ParseAddr(x); err == nil {
+				q.Set("from", x)
+			} else {
+				q.Set("type", x)
+			}
+		}
+		args[0] += "?" + q.Encode()
+	case "record":
+		if len(args) == 2 && args[1] == "list" {
+			args = []string{"recordchanges"}
+			break
+		}
+		raw, err := recordCall(args, input)
+		if err != nil {
+			return err
+		}
+		method, body, args = "POST", bytes.NewReader(raw), []string{"records"}
+	case "key":
+		raw, err := keyCall(args)
+		if err != nil {
+			return err
+		}
+		method, body, args = "POST", bytes.NewReader(raw), []string{"signing"}
 	case "network", "renumber":
 		if sheet = len(args) == 2 && args[0] == "network" && args[1] == "sheet"; sheet {
 			args = []string{"networksheet"}

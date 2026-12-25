@@ -1,0 +1,211 @@
+#!/bin/sh
+# Rules about names of others, an exception that ends by itself, who may ask the
+# resolver, and explanations. A real resolver loads the policy zone, and a real
+# client asks it. Run after ./lab/run managed and ./lab/client discrepancy, then
+# finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+phase(){
+ { cat; echo "echo $2 >/run/policy-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$1" sh -es
+ test "$(docker exec "$1" cat /run/policy-phase)" = "$2"
+}
+docker cp lab/. "$server:/lab/"
+phase "$server" setup <<'INNER'
+umask 077
+z(){ pdnsutil --config-dir=/run/pdns "$@" >/dev/null 2>&1; }
+# Names of others, and a policy zone that already has a rule of someone else.
+z create-zone example ns.lab.test
+z add-record example ads A 5 198.51.100.7
+z add-record example '*.ads' A 5 198.51.100.7
+z add-record example shop.ads A 5 198.51.100.8
+z add-record example walled A 5 198.51.100.9
+z create-zone policy.test ns.lab.test
+z replace-rrset policy.test @ SOA 5 "ns.lab.test. hostmaster.lab.test. 1 5 5 3600 5"
+z set-meta policy.test SOA-EDIT-API DEFAULT
+z add-record policy.test old.example CNAME 5 .
+z add-record example old A 5 198.51.100.10
+kill "$(cat /run/authority.pid)"; sleep 1
+sed -i 's/disable-axfr=yes/disable-axfr=no/' /run/pdns/pdns.conf
+echo 'allow-axfr-ips=192.0.2.10/32' >>/run/pdns/pdns.conf
+pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >/run/pdns.log 2>&1 &
+echo $! >/run/authority.pid
+kill "$(cat /run/recursor.pid)"; sleep 1
+mkdir -p /run/pdns-recursor/api.d
+cat >>/run/pdns-recursor/recursor.conf <<END
+webserver=yes
+webserver-address=127.0.0.1
+webserver-port=8084
+api-key=$(cat /run/zc/key)
+include-dir=/run/pdns-recursor/api.d
+api-config-dir=/run/pdns-recursor/api.d
+lua-config-file=/run/pdns-recursor/policy.lua
+END
+echo 'rpzPrimary({"192.0.2.10:5300"}, "policy.test", {refresh=2, localAddress="192.0.2.10"})' >/run/pdns-recursor/policy.lua
+cat >/run/policy-lib.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+resolver(){ pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >>/run/recursor.log 2>&1 & echo $! >/run/recursor.pid; for i in $(seq 1 30);do if dig +short +tries=1 +time=1 @192.0.2.10 plotter.lab.test A | grep -q '^192';then return 0;fi; sleep 1;done; return 1; }
+revision(){ zonectl record list | jq -r --arg id "$1" '.Requests[]|select(.ID==$id).Revision'; }
+publish(){ as developer record ask "$@" >/run/asked || { cat /run/asked; exit 1; }; as reviewer record approve "$1" "$(revision "$1")" >/dev/null; zonectl record publish "$1" "$(revision "$1")" >/run/checked || { cat /run/checked; exit 1; }; verified "$1"; }
+verified(){ for i in $(seq 1 150); do if jq -e '.State=="verified"' /run/checked >/dev/null; then return 0; fi; sleep 1; zonectl record verify "$1" "$(revision "$1")" >/run/checked; done; cat /run/checked; return 1; }
+refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -q "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
+explained(){ want=$1; shift; zonectl explain "$@" >/run/explained; if ! jq -r '.Result,.Steps[].Text' /run/explained | grep -q "$want"; then echo "expected: $want"; jq . /run/explained; exit 1; fi; }
+LIB
+. /run/policy-lib.sh
+resolver
+python3 - <<'PY'
+import json
+c=json.load(open('/run/zc/config'))
+c['Provider']['Policy']='policy.test.'
+c['Provider']['Access']=dict(API='127.0.0.1:8084',KeyFile='/run/zc/key')
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/config
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+zonectl records old.example | jq -e '[.Sets[]|select(.Type=="POLICY")]==[{Zone:"policy.test.",Name:"old.example.policy.test.",Type:"POLICY",Shown:"old.example",TTL:5,Values:["block"],Keeper:""}]' >/dev/null
+zonectl records ACCESS | jq -e '.Sets[0].Values==["192.0.2.0/24"]' >/dev/null
+explained 'It is not in a zone of this site' ads.example
+explained 'Clients of this site get: 198.51.100.7' ads.example
+INNER
+ask(){ docker exec "$client" dig +tries=1 +time=3 @192.0.2.10 "$@"; }
+gets(){ ask "$1" A | grep -Eq "status: $2|[[:space:]]A[[:space:]]+$2\$"; }
+is(){ # NAME WANT, where WANT is an address or a status
+ for i in $(seq 1 30);do
+  if gets "$1" "$2";then return 0;fi
+  sleep 1
+ done
+ ask "$1" A; echo "expected $2 for $1"; exit 1
+}
+is ads.example 198.51.100.7; is shop.ads.example 198.51.100.8; is old.example NXDOMAIN
+phase "$server" rules <<'INNER'
+. /run/policy-lib.sh
+printf 'name,type,value\n*.test,POLICY,block\n' >/run/own.csv
+refused 'would hide names of your own zone lab.test.' as developer record check /run/own.csv
+printf 'name,type,ttl,value\nads.example,POLICY,5,block\n*.ads.example,POLICY,5,block\nwalled.example,POLICY,5,redirect 192.0.2.46\n' >/run/block.csv
+as developer record check /run/block.csv >/run/preview
+jq -e '(.Sets|length)==3 and any(.Notes[]; test("For ads.example, clients learn that the name does not exist"))' /run/preview >/dev/null
+publish rec-block-01 'Known fraud' /run/block.csv
+explained 'developer asked for it and reviewer approved it: Known fraud' x.ads.example
+explained 'The policy rule for \*.ads.example decides, so clients learn that the name does not exist' x.ads.example
+explained 'clients are sent to 192.0.2.46' walled.example
+INNER
+is ads.example NXDOMAIN; is anything.ads.example NXDOMAIN; is shop.ads.example NXDOMAIN; is walled.example 192.0.2.46; is plotter.lab.test 192.0.2.46
+echo 'PASS an approved sheet blocked a name with everything below it and redirected another. A real client saw both, and a rule over the own zone was refused'
+phase "$server" exception <<'INNER'
+. /run/policy-lib.sh
+printf 'name,type,ttl,value\nshop.ads.example,POLICY,5,allow\n' >/run/allow.csv
+end=$(date -u -d '+240 seconds' +%FT%TZ)
+# The resolver repeats the blocked answer for a while. Until a client gets the
+# real one, the change must not count as verified.
+dig +tries=1 +time=2 @192.0.2.10 shop.ads.example A | grep -q 'status: NXDOMAIN'
+as developer record ask rec-allow-01 'Purchase' /run/allow.csv "$end" >/run/asked || { cat /run/asked; exit 1; }
+as reviewer record approve rec-allow-01 "$(revision rec-allow-01)" >/dev/null
+zonectl record publish rec-allow-01 "$(revision rec-allow-01)" >/run/checked
+early=no
+for i in $(seq 1 150); do
+ real=$(dig +short +tries=1 +time=2 @192.0.2.10 shop.ads.example A)
+ zonectl record verify rec-allow-01 "$(revision rec-allow-01)" >/run/checked
+ if jq -e '.State=="verified"' /run/checked >/dev/null; then test "$real" = 198.51.100.8; break; fi
+ early=yes; sleep 1
+done
+jq -e '.State=="verified"' /run/checked >/dev/null; test "$early" = yes
+jq -e --arg u "$end" '.Until==$u and (.Next|test("zonectl takes it back at"))' /run/checked >/dev/null
+explained "It ends $end" shop.ads.example
+echo "$end" >/run/end
+INNER
+gets shop.ads.example 198.51.100.8; is ads.example NXDOMAIN
+phase "$server" ended <<'INNER'
+. /run/policy-lib.sh
+# Nobody does anything. The approval covered the end.
+for i in $(seq 1 200);do if zonectl record list | jq -e '.Requests|any(.ID=="rec-allow-01.end" and .State=="verified")' >/dev/null;then break;fi; sleep 2;done
+zonectl record list | jq -e '.Requests|any(.ID=="rec-allow-01.end" and .State=="verified" and .Approver=="reviewer")' >/dev/null || { zonectl record list | jq '.Requests[0]'; exit 1; }
+test "$(date -u +%s)" -ge "$(date -u -d "$(cat /run/end)" +%s)"
+zonectl history | jq -e 'any(.[]; .Kind=="record-dispatch" and .Actor=="system" and .Body.ID=="rec-allow-01.end")' >/dev/null
+INNER
+is shop.ads.example NXDOMAIN
+echo 'PASS an exception let one name through until its approved end, and then the block applied again without anyone doing anything. It counted as verified only once a client really got the answer'
+phase "$server" conflict <<'INNER'
+. /run/policy-lib.sh
+printf 'name,type,ttl,value\nads.example,POLICY,5,empty\n' >/run/empty.csv
+as developer record ask rec-empty-01 'Softer' /run/empty.csv >/dev/null
+as reviewer record approve rec-empty-01 "$(revision rec-empty-01)" >/dev/null
+pdnsutil --config-dir=/run/pdns replace-rrset policy.test ads.example CNAME 5 rpz-drop. >/dev/null 2>&1
+refused 'Someone else changed ads.example.policy.test. POLICY meanwhile' zonectl record publish rec-empty-01 "$(revision rec-empty-01)"
+pdnsutil --config-dir=/run/pdns replace-rrset policy.test ads.example CNAME 5 . >/dev/null 2>&1
+as developer record cancel rec-empty-01 "$(revision rec-empty-01)" 'Leave it' >/dev/null
+echo 'PASS a rule that someone else changed meanwhile was not overwritten'
+INNER
+# A second network behind the client, which may not ask yet.
+docker exec "$client" ip address add 198.18.5.9/24 dev ddi0
+docker exec "$server" ip route add 198.18.5.0/24 dev ddi0
+from(){ docker exec "$client" dig +short +tries=1 +time=2 -b 198.18.5.9 @192.0.2.10 plotter.lab.test A 2>/dev/null | grep -v '^;' || true; }
+test -z "$(from)"
+phase "$server" access <<'INNER'
+. /run/policy-lib.sh
+pid=$(cat /run/recursor.pid)
+explained 'The client 198.18.5.9 gets no answer for any name' plotter.lab.test 198.18.5.9
+printf 'action,name,type,value\nadd,resolver,ACCESS,0.0.0.0/0\n' >/run/open.csv
+refused 'would open the resolver to strangers' as developer record check /run/open.csv
+printf 'action,name,type,value\nremove,resolver,ACCESS,192.0.2.0/24\nadd,resolver,ACCESS,198.18.5.0/24\n' >/run/lose.csv
+refused 'would lose their resolver' as developer record check /run/lose.csv
+printf 'action,name,type,value\nadd,resolver,ACCESS,198.18.5.0/24\n' >/run/second.csv
+publish rec-access-1 'Second floor' /run/second.csv
+explained 'may ask the resolver, because of 198.18.5.0/24' plotter.lab.test 198.18.5.9
+kill -0 "$pid"
+INNER
+test "$(from)" = 192.0.2.46
+phase "$server" kept <<'INNER'
+. /run/policy-lib.sh
+# The list survives a restart of the resolver.
+kill "$(cat /run/recursor.pid)"; sleep 1; resolver
+zonectl records ACCESS | jq -e '.Sets[0].Values==["192.0.2.0/24","198.18.5.0/24"]' >/dev/null
+INNER
+test "$(from)" = 192.0.2.46
+phase "$server" closed <<'INNER'
+. /run/policy-lib.sh
+as developer record undo rec-access-2 'Moved out' rec-access-1 >/run/asked
+as reviewer record approve rec-access-2 "$(revision rec-access-2)" >/dev/null
+zonectl record publish rec-access-2 "$(revision rec-access-2)" >/run/checked
+verified rec-access-2
+INNER
+test -z "$(from)"
+echo 'PASS a second network could ask the resolver after approval, also after a restart, and no longer once that was taken back. An open resolver was refused'
+phase "$server" caches <<'INNER'
+. /run/policy-lib.sh
+# The resolver remembers what was and what was not.
+dig +short @192.0.2.10 soon.lab.test A >/dev/null
+printf 'name,type,ttl,value\nsoon,A,20,192.0.2.46\nplotter,TXT,20,here\n' >/run/soon.csv
+as developer record ask rec-soon-001 'New name' /run/soon.csv >/dev/null
+as reviewer record approve rec-soon-001 "$(revision rec-soon-001)" >/dev/null
+dig +short @192.0.2.10 soon.lab.test A >/dev/null
+zonectl record publish rec-soon-001 "$(revision rec-soon-001)" >/run/checked
+zonectl explain soon.lab.test >/run/negative
+sleep 6
+explained 'Clients of this site get: 192.0.2.46' soon.lab.test
+verified rec-soon-001
+as developer record undo rec-soon-002 'Not yet' rec-soon-001 >/dev/null
+as reviewer record approve rec-soon-002 "$(revision rec-soon-002)" >/dev/null
+dig +short @192.0.2.10 soon.lab.test A >/dev/null
+zonectl record publish rec-soon-002 "$(revision rec-soon-002)" >/dev/null
+zonectl explain soon.lab.test >/run/positive
+jq -e '.Result|test("get: no such name. The authoritative server already says 192.0.2.46. An older answer in the cache ends by")' /run/negative >/dev/null || { jq . /run/negative; exit 1; }
+jq -e '.Result|test("get: 192.0.2.46. The authoritative server already says no such name. An older answer in the cache ends by")' /run/positive >/dev/null || { jq . /run/positive; exit 1; }
+echo 'PASS explanations named an older negative and an older positive answer in the cache, and when to look again'
+INNER
+docker exec "$server" cat /run/explained | ruby api/response.rb explain
+docker exec "$server" cat /run/checked | ruby api/response.rb record
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl records | ruby api/response.rb records
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl record list | ruby api/response.rb recordchanges
+browser=$(docker run -d --pull never --rm --name zonectl-policy-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 600)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/policy.cjs "$browser:/tmp/policy.cjs"
+for role in netops developer reviewer client; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/policy.cjs
+docker exec "$client" ip address del 198.18.5.9/24 dev ddi0
+./lab/run verify

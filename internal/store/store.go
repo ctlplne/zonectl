@@ -121,6 +121,7 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 // Head tells whether cached data of one site is current.
 type Head struct {
 	Saved, Work int64
+	Records     int64 // the last event of any record or key change
 	Freezes     []ddi.Freeze
 	Alerts      []ddi.DomainAlert
 	Watched     []ddi.SiteAlert
@@ -147,6 +148,7 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 		b.Queue(setScope, db.Scope.Tenant, db.key(), strconv.Itoa(db.Scope.SubnetID))
 		b.Queue(latestSeq, "refresh")
 		b.Queue(workSeq, WorkStates)
+		b.Queue(workSeq, requestEvents)
 		b.Queue(byKind, append([]string{"domain-alert", "alert"}, windowKinds...))
 		if db.Remote {
 			b.Queue(workerSeen)
@@ -171,6 +173,9 @@ func Heads(ctx context.Context, sites []DB) ([]Head, error) {
 			return nil, err
 		}
 		if err = r.QueryRow().Scan(&out[i].Work); err != nil {
+			return nil, err
+		}
+		if err = r.QueryRow().Scan(&out[i].Records); err != nil {
 			return nil, err
 		}
 		rows, err := r.Query()
@@ -377,7 +382,9 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 // noticeKinds are the events worth telling another system about. Reads, saved
 // observations and the delivery records themselves stay local.
 const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
- 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn','superseded','restore-accepted','alert','report')`
+ 'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn','superseded','restore-accepted','alert','report',
+ 'record-proposed','record-approved','record-cancelled','record-refused','record-published','record-verified',
+ 'key-proposed','key-approved','key-cancelled','key-added','key-delegated','key-removed','key-stopping','key-stopped','key-verified')`
 
 // After returns notable events beyond a position, in order.
 func (t *Tx) After(seq int64, limit int) ([]Event, error) {

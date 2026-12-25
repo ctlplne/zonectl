@@ -1,0 +1,215 @@
+#!/bin/sh
+# Ordinary DNS records under approval: aliases, mail, text, services, wildcards,
+# an international name, an unknown type and a delegation to a real second zone.
+# A real client asks for them through the resolver. Run after ./lab/run managed
+# and ./lab/client discrepancy, and also after ./lab/bind-managed start for
+# BIND 9. Finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+bind=zonectl-ddi-bind
+phase(){
+ { cat; echo "echo $2 >/run/records-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$1" sh -es
+ test "$(docker exec "$1" cat /run/records-phase)" = "$2"
+}
+docker cp lab/. "$server:/lab/"
+docker cp examples/records.csv "$server:/run/records.csv"
+# Only BIND 9 takes a printer name with a space.
+if docker inspect --type container "$bind" >/dev/null 2>&1;then docker exec "$server" sed -i 's/Office-Printer/Office Printer/' /run/records.csv;fi
+phase "$server" setup <<'INNER'
+umask 077
+# The delegated zone lives on a name server of its own.
+ip address add 192.0.2.13/24 dev ddi0
+mkdir -p /run/pdns-child
+schema=$(find /usr/share -name schema.sqlite3.sql | head -1)
+sqlite3 /run/pdns-child/zone.db <"$schema"
+cat >/run/pdns-child/pdns.conf <<END
+launch=gsqlite3
+gsqlite3-database=/run/pdns-child/zone.db
+local-address=192.0.2.13
+local-port=53
+socket-dir=/run/pdns-child
+disable-axfr=yes
+security-poll-suffix=
+END
+P="pdnsutil --config-dir=/run/pdns-child"
+$P create-zone child.lab.test ns.child.lab.test >/dev/null 2>&1
+$P add-record child.lab.test ns A 60 192.0.2.13 >/dev/null
+$P add-record child.lab.test www A 60 192.0.2.77 >/dev/null
+pdns_server --config-dir=/run/pdns-child --daemon=no --guardian=no >/run/pdns-child.log 2>&1 &
+echo $! >/run/child.pid
+for i in $(seq 1 30); do if dig +short +tries=1 +time=1 @192.0.2.13 www.child.lab.test A | grep -q '^192'; then break; fi; sleep 1; done
+test "$(dig +short +tries=1 +time=2 @192.0.2.13 www.child.lab.test A)" = 192.0.2.77
+cat >/run/records-lib.sh <<'LIB'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+sets(){ zonectl records | jq -Sc '[.Sets[]|select(.Type!="SOA")|{Name,Type,TTL,Values}]'; }
+refused(){ # A text that the refusal must hold, then the command
+ want=$1; shift
+ if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi
+ if ! grep -q "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi
+}
+writes(){ grep -c '^accepted' /run/read-trace || true; }
+revision(){ zonectl record list | jq -r --arg id "$1" '.Requests[]|select(.ID==$id).Revision'; }
+ask(){ as developer record ask "$1" "$2" "$3" >/run/asked || { cat /run/asked; exit 1; }; jq -e '.State=="proposed"' /run/asked >/dev/null; as reviewer record approve "$1" "$(revision "$1")" >/dev/null; }
+verified(){ for i in $(seq 1 100); do zonectl record verify "$1" "$(revision "$1")" >/run/checked; if jq -e '.State=="verified"' /run/checked >/dev/null; then return 0; fi; sleep 1; done; cat /run/checked; return 1; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+LIB
+. /run/records-lib.sh
+sets >/run/before
+jq -e 'length>=5 and any(.[]; .Name=="owner.lab.test." and .Values==["\"preserve\""])' /run/before >/dev/null
+INNER
+# The client asks first, so the resolver remembers that these names do not exist.
+docker exec "$client" sh -c 'dig +tries=1 +time=2 @192.0.2.10 intranet.lab.test A | grep -q "status: NXDOMAIN"; dig +tries=1 +time=2 @192.0.2.10 www.child.lab.test A | grep -q "status: NXDOMAIN"'
+phase "$server" ask <<'INNER'
+. /run/records-lib.sh
+start=$(writes)
+as developer record check /run/records.csv >/run/preview || { cat /run/preview; exit 1; }
+jq -e '.State=="preview" and (.Sets|length)==14 and any(.Notes[]; test("bücher.lab.test. is stored as xn--bcher-kva.lab.test.")) and any(.Notes[]; test("answers for every name below apps.lab.test.")) and any(.Notes[]; test("Everything below child.lab.test. will be answered by ns.child.lab.test."))' /run/preview >/dev/null || { cat /run/preview; exit 1; }
+printf 'name,type,value\nintranet,A,192.0.2.9\nintranet,CNAME,plotter.lab.test\n' >/run/bad.csv
+refused 'An alias must stand alone' as developer record check /run/bad.csv
+printf 'name,type,value\nother,NS,ns.other.lab.test\n' >/run/bad.csv
+refused 'Add its address in the same change' as developer record check /run/bad.csv
+if ! grep -q 'Office Printer' /run/records.csv;then
+ printf 'name,type,value\nOffice Printer._ipp._tcp,TXT,x\n' >/run/bad.csv
+ refused 'no spaces or special characters in the name office printer._ipp._tcp.lab.test. Use a hyphen' as developer record check /run/bad.csv
+fi
+printf 'action,name,type\ndelete,ns,A\n' >/run/bad.csv
+refused 'ns.lab.test. is a name server of' as developer record check /run/bad.csv
+as developer record ask rec-office-01 'New office' /run/records.csv >/run/asked
+r=$(jq -r .Revision /run/asked)
+refused 'Your role' as developer record approve rec-office-01 "$r"
+refused 'cannot be published' zonectl record publish rec-office-01 "$r"
+as reviewer record approve rec-office-01 "$r" | jq -e '.State=="approved"' >/dev/null
+test "$(writes)" = "$start"
+echo 'PASS a sheet with 14 record sets was checked, explained and approved. Broken aliases, a delegation without an address and the loss of a name server were refused'
+INNER
+if docker inspect --type container "$bind" >/dev/null 2>&1; then
+ phase "$server" narrow <<'INNER'
+. /run/records-lib.sh
+# The update key may only write addresses and text so far.
+refused 'refused this step and stored nothing of it. BIND 9 answered REFUSED' zonectl record publish rec-office-01 "$(revision rec-office-01)"
+zonectl record list | jq -e '.Requests[0]|.State=="refused" and (.May|index("apply")!=null)' >/dev/null
+sets | cmp /run/before -
+INNER
+ docker exec "$bind" sh -ec 'sed -i -e "s/grant internal-update zonesub A TXT;/grant internal-update zonesub ANY;/" -e "s/grant internal-update zonesub PTR;/grant internal-update zonesub ANY;/" /etc/bind/named.conf; named-checkconf /etc/bind/named.conf; pkill -x named; for i in $(seq 1 20); do if ! pgrep -x named >/dev/null; then exit; fi; sleep 1; done; exit 1'
+ docker exec -d "$bind" named -u bind -g -c /etc/bind/named.conf
+ docker exec "$server" sh -c 'for i in $(seq 1 30); do if dig +short +tries=1 +time=1 -p 5300 @192.0.2.10 lab.test SOA | grep -q hostmaster; then exit; fi; sleep 1; done; exit 1'
+ echo 'PASS BIND 9 refused the change with a key that may write addresses only. Nothing was stored, and the same change went on once the key was allowed to'
+fi
+phase "$server" publish <<'INNER'
+. /run/records-lib.sh
+start=$(writes)
+zonectl record publish rec-office-01 "$(revision rec-office-01)" >/run/published || { cat /run/published; exit 1; }
+test "$(writes)" = $((start+2)) # one write for each zone
+verified rec-office-01
+sets >/run/after
+jq -e --slurpfile old /run/before '. as $new | $old[0] | all(.[]; . as $x | $new|index([$x])!=null)' /run/after >/dev/null
+jq -e 'length==14 and all(.[]; .State=="new" or .Type=="NS")' >/dev/null <<END
+$(jq '[.Answers[]|select(.Server|startswith("resolver"))]' /run/checked)
+END
+zonectl record publish rec-office-01 "$(revision rec-office-01)" >/dev/null
+test "$(writes)" = $((start+2))
+echo 'PASS the whole sheet was published with one write for each zone, every earlier record is still there, and the authority and the resolver answer as approved'
+INNER
+phase "$client" client <<'INNER'
+ask(){ dig +short +tries=2 +time=3 @192.0.2.10 "$@"; }
+test "$(ask intranet.lab.test A | tail -1)" = 192.0.2.46
+test "$(ask lab.test MX)" = '10 plotter.lab.test.'
+test "$(ask lab.test TXT)" = '"v=spf1 mx -all"'
+test "$(ask lab.test CAA)" = '0 issue "ca.example"'
+test "$(ask xn--bcher-kva.lab.test A)" = 192.0.2.46
+test "$(ask anything.apps.lab.test A)" = 192.0.2.46
+test "$(ask _ldap._tcp.lab.test SRV)" = '0 5 389 plotter.lab.test.'
+instance=$(ask _ipp._tcp.lab.test PTR)
+test "$(ask "$instance" SRV)" = '0 0 631 plotter.lab.test.'
+ask "$instance" TXT | grep -qi '"txtvers=1" "ty=Office Printer"'
+ask odd.lab.test TYPE65280 | grep -qi '4 0a0000ff'
+test "$(ask www.child.lab.test A)" = 192.0.2.77
+test "$(ask -x 192.0.2.46)" = plotter.lab.test.
+INNER
+if docker inspect --type container "$bind" >/dev/null 2>&1; then
+ docker exec "$bind" cat /etc/bind/guest-view.key | docker exec -i "$server" sh -c 'umask 077; cat >/run/guest-view.key'
+ docker exec "$server" sh -ec 'guest(){ dig +short +tries=1 +time=3 -k /run/guest-view.key @192.0.2.10 -p 5300 "$@"; }
+  test "$(guest plotter.lab.test A)" = 192.0.2.48; test -z "$(guest intranet.lab.test A)"; test -z "$(guest lab.test MX)"'
+ echo 'PASS the guest view of the same zone kept its own answers and got none of the new records'
+fi
+echo 'PASS a client found the alias, mail, text, wildcard, service and international names, a printer by its service, an unknown type, and a host in the delegated zone'
+phase "$server" conflicts <<'INNER'
+. /run/records-lib.sh
+# A device can no longer get a name below the wildcard, or one that is taken.
+jq '.ID="printer-07-900"|.Request.Name="printer.apps.lab.test"' /lab/request.json >/run/below
+refused 'already in use' as developer request /run/below
+# Someone else edits a set between the approval and the write.
+printf 'action,name,type,ttl,value\nset,web,A,60,192.0.2.80\n' >/run/web.csv
+ask rec-web-0001 'Web server' /run/web.csv
+sh /lab/foreign set lab.test web A 60 192.0.2.200 >/dev/null
+start=$(writes)
+refused 'Someone else changed web.lab.test. A meanwhile' zonectl record publish rec-web-0001 "$(revision rec-web-0001)"
+test "$(writes)" = "$start"
+test "$(dig +short @192.0.2.10 -p 5300 web.lab.test A)" = 192.0.2.200
+as developer record cancel rec-web-0001 "$(revision rec-web-0001)" 'Someone was faster' >/dev/null
+echo 'PASS a name below the wildcard was refused for a device, and an edit by someone else stopped the change and stayed'
+# Management dies right after the DNS server accepted the write.
+printf 'action,name,type,ttl,value\nadd,web,A,60,192.0.2.201\n' >/run/more.csv
+ask rec-web-0002 'Second web server' /run/more.csv
+start=$(writes)
+touch /run/interrupt-after-A
+if zonectl record publish rec-web-0002 "$(revision rec-web-0002)" >/dev/null 2>&1; then echo 'a dead process answered'; exit 1; fi
+sleep 1; test ! -e /run/interrupt-after-A
+restart
+zonectl record list | jq -e '.Requests[]|select(.ID=="rec-web-0002").State=="publishing"' >/dev/null
+zonectl record publish rec-web-0002 "$(revision rec-web-0002)" >/dev/null
+verified rec-web-0002
+test "$(writes)" = $((start+1))
+test "$(dig +short @192.0.2.10 -p 5300 web.lab.test A | sort | xargs)" = '192.0.2.200 192.0.2.201'
+echo 'PASS management was killed after an accepted write. Repeating the step found it and wrote nothing twice'
+# The reverse zone refuses, so only a part is published at first.
+printf 'name,type,ttl,value\ncamera,A,60,192.0.2.90\n192.0.2.90,PTR,60,camera.lab.test\n' >/run/camera.csv
+ask rec-camera-1 'Camera' /run/camera.csv
+touch /run/fail-ptr
+refused 'gave no clear answer' zonectl record publish rec-camera-1 "$(revision rec-camera-1)"
+zonectl record list | jq -e '.Requests[]|select(.ID=="rec-camera-1").State=="publishing"' >/dev/null
+rm /run/fail-ptr
+zonectl record publish rec-camera-1 "$(revision rec-camera-1)" >/dev/null
+verified rec-camera-1
+echo 'PASS a change that stopped between two zones was shown as unfinished and completed later'
+INNER
+phase "$server" undo <<'INNER'
+. /run/records-lib.sh
+# An alias gives way to an address in one step, and comes back.
+printf 'action,name,type,ttl,value\ndelete,intranet,CNAME,,\nset,intranet,A,60,192.0.2.81\n' >/run/swap.csv
+ask rec-swap-001 'Own server' /run/swap.csv
+zonectl record publish rec-swap-001 "$(revision rec-swap-001)" >/dev/null
+verified rec-swap-001
+refused 'Someone changed one of these record sets after rec-office-01' as developer record undo rec-back-001 'Wrong order' rec-office-01
+for x in 'rec-back-002 rec-swap-001' 'rec-back-003 rec-camera-1' 'rec-back-004 rec-web-0002' 'rec-back-005 rec-office-01'; do
+ set -- $x
+ as developer record undo "$1" 'Test is over' "$2" >/run/asked || { cat /run/asked; exit 1; }
+ as reviewer record approve "$1" "$(revision "$1")" >/dev/null
+ zonectl record publish "$1" "$(revision "$1")" >/run/published || { cat /run/published; exit 1; }
+done
+until=$(jq -r .CacheUntil /run/published)
+verified rec-back-005
+jq -en --arg until "$until" 'now <= ($until|sub("\\.[0-9]+";"")|fromdate)+2' >/dev/null
+sets | jq -c 'map(select(.Name!="web.lab.test."))' | cmp /run/before -
+test "$(dig +short @192.0.2.10 -p 5300 web.lab.test A)" = 192.0.2.200
+zonectl history | jq -e '([.[]|select(.Kind=="record-verified")]|length)>=5 and all(.[]|select(.Kind=="record-dispatch"); .Actor=="netops")' >/dev/null
+zonectl record list | jq -e '[.Requests[]|select(.State=="replaced")|.ID]|index("rec-back-002")!=null' >/dev/null
+echo 'PASS four changes were taken back in order, each with an approval. The zones hold exactly what they held before, with the record that someone else had added'
+INNER
+docker exec "$client" sh -c 'dig +tries=2 +time=3 @192.0.2.10 intranet.lab.test A | grep -q "status: NXDOMAIN"; test -z "$(dig +short +tries=2 +time=3 @192.0.2.10 www.child.lab.test A)"'
+for kind in 'preview record' 'checked record'; do set -- $kind; docker exec "$server" cat "/run/$1" | ruby api/response.rb "$2"; done
+for kind in records 'record list'; do docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl $kind | ruby api/response.rb "$(echo $kind | sed 's/record list/recordchanges/')"; done
+browser=$(docker run -d --pull never --rm --name zonectl-records-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 600)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/records.cjs "$browser:/tmp/records.cjs"
+docker cp examples/records.csv "$browser:/tmp/records.csv"
+for role in netops developer reviewer; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/records.cjs
+docker exec "$server" sh -c 'kill "$(cat /run/child.pid)"; ip address del 192.0.2.13/24 dev ddi0'
+./lab/run verify
