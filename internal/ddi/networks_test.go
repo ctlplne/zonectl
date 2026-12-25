@@ -228,7 +228,12 @@ func TestNetworkGapsByEnumeration(t *testing.T) {
 			}
 		}
 		bits := 25 + r.IntN(8)
-		got, ok := n.next("d", root, bits, nil)
+		room := &finder{}
+		got, err := room.next(n, "d", root, bits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok := got.IsValid()
 		smallest := 0
 		for _, g := range pieces {
 			if g.Bits() <= bits {
@@ -237,6 +242,18 @@ func TestNetworkGapsByEnumeration(t *testing.T) {
 		}
 		if ok != (smallest > 0) || ok && !slices.ContainsFunc(pieces, func(g netip.Prefix) bool { return g.Bits() == smallest && g.Addr() == got.Addr() }) {
 			t.Fatal(got, ok, pieces)
+		}
+		// What it remembers must equal what is really left, line after line.
+		for i := 0; ok && i < 5; i++ {
+			n.put(Block{Domain: "d", Prefix: got.String(), Kind: Subnet})
+			if left := n.free("d", root, nil); !slices.Equal(left, room.free["d "+root.String()]) {
+				t.Fatal("remembers", room.free, "but", left, "are free")
+			}
+			got, _ = room.next(n, "d", root, 25+r.IntN(8))
+			ok = got.IsValid()
+		}
+		if room.looked != 1 {
+			t.Fatal("worked out the free space again", room.looked)
 		}
 	}
 }
@@ -386,6 +403,52 @@ func TestNetworkRights(t *testing.T) {
 	}
 }
 
+// A sheet without a column says nothing about it. An empty cell clears a value.
+func TestSetKeepsWhatTheSheetLeavesOut(t *testing.T) {
+	n := planned(t, "domain,prefix,kind,name,owner,vlan,group,team,reviewers,field.room,field.cost,note\nd,,domain,,,,,,,,,\nd,10.0.0.0/8,container,Space,Net,,,ana,ben,,,Ours\nd,10.1.0.0/24,network,Desk,Net,20,hq,,,B2,4711,x\nd,10.2.0.0/24,reserved,Later,Net,,,,,,,")
+	one := func(sheet, prefix string) Block {
+		t.Helper()
+		e, err := n.Change(steps(t, sheet), nil)
+		if err != nil {
+			t.Fatal(sheet, err)
+		}
+		b, _ := e.After().get("d", netip.MustParsePrefix(prefix))
+		return b
+	}
+	if b := one("domain,prefix,name\nd,10.0.0.0/8,Room", "10.0.0.0/8"); b.Kind != Container || b.Name != "Room" || b.Owner != "Net" || b.Note != "Ours" || !slices.Equal(b.Team, []string{"ana"}) || !slices.Equal(b.Reviewers, []string{"ben"}) {
+		t.Errorf("%+v", b)
+	}
+	if b := one("domain,prefix,name\nd,10.2.0.0/24,Much later", "10.2.0.0/24"); b.Kind != KeptFree {
+		t.Errorf("%+v", b)
+	}
+	if b := one("domain,prefix,owner,field.room\nd,10.1.0.0/24,,B3", "10.1.0.0/24"); b.Owner != "" || b.VLAN != 20 || b.Group != "hq" || b.Fields["room"] != "B3" || b.Fields["cost"] != "4711" {
+		t.Errorf("%+v", b)
+	}
+	if b := one("domain,prefix,field.room\nd,10.1.0.0/24,", "10.1.0.0/24"); len(b.Fields) != 1 || b.Fields["cost"] != "4711" {
+		t.Errorf("%+v", b)
+	}
+	if b := one("domain,prefix,vlan,fields\nd,10.1.0.0/24,,", "10.1.0.0/24"); b.VLAN != 0 || b.Group != "" || b.Fields != nil {
+		t.Errorf("%+v", b)
+	}
+	if b := one("domain,prefix,vlan\nd,10.1.0.0/24,30", "10.1.0.0/24"); b.VLAN != 30 || b.Group != "hq" {
+		t.Errorf("%+v", b)
+	}
+}
+
+func TestNamesThatDifferOnlyInCase(t *testing.T) {
+	n := planned(t, "domain,prefix,kind,vlan,group\noffice,,domain,,\noffice,10.0.0.0/24,network,20,hq")
+	for sheet, want := range map[string]string{
+		"domain,prefix,kind\nOffice,,domain":                             "Office and office differ only in upper and lower case",
+		"domain,prefix,vlan,group\noffice,10.0.1.0/24,20,HQ":             "hq and HQ differ only in upper and lower case",
+		"domain,prefix,vlan,group\noffice,10.0.1.0/24,21,hq":             "",
+		"action,domain,prefix,vlan,group\nedit,office,10.0.0.0/24,20,HQ": "",
+	} {
+		if _, err := n.Change(steps(t, sheet), nil); (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Error(sheet, err)
+		}
+	}
+}
+
 func TestNetworkTrouble(t *testing.T) {
 	scope := Scope{Tenant: "t", Site: "berlin", Domain: "corp", View: "internal", Prefix: "10.20.0.0/24", Zone: "lab.test.", Reverse: "0.20.10.in-addr.arpa.", SubnetID: 7}
 	s := Snapshot{Scope: scope, Plan: []Assignment{{Address: "10.20.0.10", Name: "plotter.lab.test.", Device: "02:00:00:00:00:01"}},
@@ -435,6 +498,21 @@ func TestNetworkTrouble(t *testing.T) {
 	if stop, _ = n.Trouble(half, s, nil, false); len(stop) != 1 || !strings.Contains(stop[0], "1 address in use that would be in no network.") {
 		t.Error(stop)
 	}
+	// Reserved space over a live network, which the plan does not even list.
+	open := planned(t, "domain,prefix,kind\ncorp,,domain\ncorp,10.0.0.0/8,container")
+	for prefix, want := range map[string]string{"10.20.0.0/24": "2 addresses in use in 10.20.0.0/24, which would be reserved: 10.20.0.10 (plotter.lab.test), 10.20.0.120 (02:00:00:00:00:02).", "10.20.0.192/26": "", "10.20.0.0/16": "2 addresses in use in 10.20.0.0/16"} {
+		e, err := open.Change(steps(t, "domain,prefix,kind\ncorp,"+prefix+",reserved"), nil)
+		if err != nil || !open.Concerns(e.After(), scope) {
+			t.Fatal(prefix, err)
+		}
+		stop, notes := open.Trouble(e.After(), s, nil, true)
+		if want == "" && (len(stop) != 0 || len(notes) != 1 || !strings.Contains(notes[0], "10.20.0.192/26 in it would be reserved")) || want != "" && (len(stop) != 1 || !strings.Contains(stop[0], want)) {
+			t.Error(prefix, stop, notes)
+		}
+		if e.After().Concerns(e.After(), scope) {
+			t.Error("reserved space counts again and again")
+		}
+	}
 	// Adding the network that a site already serves is no change for its devices.
 	if (Networks{}).Concerns(n, scope) || !n.Concerns(split, scope) {
 		t.Error("wrong sites are concerned")
@@ -462,12 +540,20 @@ func TestNetworkTrouble(t *testing.T) {
 		}
 	}
 	for target, want := range map[string]string{"10.20.1.0/24": "", "10.20.4.0/24": "reserved 10.20.4.0/22", "10.20.0.0/25": "network 10.20.0.0/24", "10.20.0.0/22": "already divides"} {
-		if problem, _ := n.Fits("corp", target); (problem == "") != (want == "") || !strings.Contains(problem, want) {
+		if problem, _ := n.Fits("corp", target, nil); (problem == "") != (want == "") || !strings.Contains(problem, want) {
 			t.Error(target, problem)
 		}
 	}
-	if problem, note := n.Fits("corp", "10.20.9.0/24"); problem != "" || !strings.Contains(note, "Add it before the change") {
+	if problem, note := n.Fits("corp", "10.20.9.0/24", nil); problem != "" || !strings.Contains(note, "Add it before the change") {
 		t.Error(problem, note)
+	}
+	for _, h := range []struct {
+		block Block
+		fits  bool
+	}{{Block{Domain: "corp", Prefix: "10.20.8.0/22", Kind: KeptFree}, false}, {Block{Domain: "corp", Prefix: "10.20.9.0/26", Kind: Subnet}, false}, {Block{Domain: "corp", Prefix: "10.20.9.0/24", Kind: Subnet}, true}, {Block{Domain: "corp", Prefix: "10.20.8.0/22", Kind: Container}, true}, {Block{Domain: "lab", Prefix: "10.20.9.0/24", Kind: KeptFree}, true}} {
+		if problem, _ := n.Fits("corp", "10.20.9.0/24", []Block{h.block}); (problem == "") != h.fits {
+			t.Error(h.block, problem)
+		}
 	}
 }
 
@@ -508,13 +594,19 @@ func TestLargeNetworkPlan(t *testing.T) {
 		p := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 0}), 24)
 		big.domains["d"] = append(big.domains["d"], netEntry{p, Block{Domain: "d", Prefix: p.String(), Kind: Subnet}})
 	}
-	sheet := "action,domain,prefix,length\n" + strings.Repeat("next,d,10.0.0.0/8,24\n", 100)
+	// The largest sheet that zonectl takes must stay far below the time limit of
+	// a request.
+	sheet := "action,domain,prefix,length\n" + strings.Repeat("next,d,10.0.0.0/8,24\n", MaxNetSteps)
 	start = used(t)
 	if _, err := big.Change(steps(t, sheet), nil); err != nil {
 		t.Fatal(err)
 	}
 	took := used(t) - start
-	t.Log("100 times the next network among 60000:", took)
+	t.Log(MaxNetSteps, "times the next network among 60000:", took)
+	mixed := "action,domain,prefix,length,name\n" + strings.Repeat("next,d,10.0.0.0/8,24,\nedit,d,10.0.0.0/8,,x\n", maxLooks+1)
+	if _, err := big.Change(steps(t, mixed), nil); err == nil || !strings.Contains(err.Error(), "Put its lines with next together") {
+		t.Error("no limit for sheets that search again and again", err)
+	}
 	if took > patience*10*time.Second {
 		t.Error("too slow", took)
 	}

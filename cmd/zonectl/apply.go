@@ -176,7 +176,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			result = "uncertain"
 		}
 		recordErr := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			if er := t.Append(actor, result, rand.Text(), map[string]string{"ID": id, "Action": dispatch}); er != nil {
+			if er := t.Append(actor, result, rand.Text(), stepResult(id, dispatch, e)); er != nil {
 				return er
 			}
 			if result == "accepted" && dispatch == "config-write" {
@@ -185,8 +185,25 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			return nil
 		})
 		if e != nil || recordErr != nil {
-			return job, 409, "Uncertain " + dispatch + " result. Retry this revision to reconcile live state."
+			return job, 409, unclear(dispatch, e) + "Correct the cause and retry this revision. It reads the live state first and repeats only what is missing."
 		}
 	}
 	return job, 409, "Execution limit reached. Inspect the latest readback."
+}
+
+// stepResult is the history entry of one step at a provider.
+func stepResult(id, step string, err error) map[string]string {
+	out := map[string]string{"ID": id, "Action": step}
+	if err != nil {
+		out["Reason"] = err.Error()
+	}
+	return out
+}
+
+// unclear tells the operator what the provider said about a step.
+func unclear(step string, err error) string {
+	if err == nil {
+		return "Uncertain " + step + " result. The history could not be stored. "
+	}
+	return "Uncertain " + step + " result. " + ddi.Sentence(err.Error()) + " "
 }

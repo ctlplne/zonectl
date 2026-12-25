@@ -90,6 +90,16 @@ func (r ResolverAPI) read(ctx context.Context) (ddi.Record, error) {
 
 // change replaces the whole list. The API has no condition, so read it again
 // right before and rely on the exclusive grant for the moment in between.
+// Allowed lists the networks that the resolver answers, if the site may read
+// that.
+func (c Config) Allowed(ctx context.Context) ([]string, error) {
+	if c.Access == nil {
+		return nil, nil
+	}
+	r, err := c.Access.read(ctx)
+	return r.Values, err
+}
+
 func (r ResolverAPI) change(ctx context.Context, c ddi.SetChange) error {
 	now, err := r.read(ctx)
 	if err != nil {

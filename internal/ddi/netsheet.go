@@ -25,6 +25,8 @@ type NetStep struct {
 	Length                 int
 	// filled holds the other columns that have a value. An empty text clears it.
 	filled map[string]string
+	// columns are all columns of the sheet.
+	columns []string
 }
 
 var (
@@ -80,7 +82,7 @@ func ReadNetSheet(text string) ([]NetStep, error) {
 		if len(out) == MaxNetSteps {
 			return nil, fmt.Errorf("one sheet has up to %d lines", MaxNetSteps)
 		}
-		s := NetStep{Line: line, Action: "set", filled: map[string]string{}}
+		s := NetStep{Line: line, Action: "set", filled: map[string]string{}, columns: head}
 		for i, cell := range row {
 			cell = unquoted(strings.TrimSpace(cell))
 			if cell == "" {
@@ -147,6 +149,47 @@ func listed(s string) []string {
 	return out
 }
 
+// kept returns what a set line leaves of an entry: the values of all columns
+// that the sheet does not have. A list without a column for the team must not
+// take a container away from its team.
+func (s NetStep) kept(old Block) Block {
+	has := func(title string) bool { return slices.Contains(s.columns, title) }
+	b := Block{Domain: old.Domain, Prefix: old.Prefix}
+	if s.filled["kind"] == "" {
+		b.Kind = old.Kind
+	}
+	if !has("name") {
+		b.Name = old.Name
+	}
+	if !has("owner") {
+		b.Owner = old.Owner
+	}
+	if !has("note") {
+		b.Note = old.Note
+	}
+	if !has("team") {
+		b.Team = old.Team
+	}
+	if !has("reviewers") {
+		b.Reviewers = old.Reviewers
+	}
+	if !has("vlan") {
+		b.VLAN = old.VLAN
+	}
+	if !has("group") && (!has("vlan") || s.filled["vlan"] != "") {
+		b.Group = old.Group
+	}
+	if !has("fields") {
+		b.Fields = maps.Clone(old.Fields)
+		for _, title := range s.columns {
+			if name, ok := strings.CutPrefix(title, oneField); ok {
+				delete(b.Fields, name)
+			}
+		}
+	}
+	return b
+}
+
 // fill puts the values of one line into an entry.
 func (s NetStep) fill(b *Block) error {
 	b.Fields = maps.Clone(b.Fields)
@@ -210,7 +253,10 @@ func (b *Block) field(name, value string) {
 }
 
 // step changes the plan by one line of a sheet and says what it did.
-func (n Networks) step(s NetStep, held []Block) (string, error) {
+func (n Networks) step(s NetStep, room *finder) (string, error) {
+	if s.Action != "next" {
+		room.free = nil // This line may take or give space.
+	}
 	var p netip.Prefix
 	if s.Prefix != "" {
 		var err error
@@ -228,6 +274,9 @@ func (n Networks) step(s NetStep, held []Block) (string, error) {
 	case "add", "set":
 		if known && s.Action == "add" {
 			return "", errors.New(b.Label() + " is already in the plan. Edit it instead")
+		}
+		if known {
+			b = s.kept(old)
 		}
 		if err := s.fill(&b); err != nil {
 			return "", err
@@ -263,8 +312,11 @@ func (n Networks) step(s NetStep, held []Block) (string, error) {
 		if s.Length <= p.Bits() || s.Length > p.Addr().BitLen() {
 			return "", fmt.Errorf("the length must be greater than %d", p.Bits())
 		}
-		found, ok := n.next(s.Domain, p, s.Length, held)
-		if !ok {
+		found, err := room.next(n, s.Domain, p, s.Length)
+		if err != nil {
+			return "", err
+		}
+		if !found.IsValid() {
 			return "", fmt.Errorf("%s has no free /%d", old.Label(), s.Length)
 		}
 		b.Prefix = found.String()

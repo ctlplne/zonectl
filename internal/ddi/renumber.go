@@ -30,8 +30,10 @@ type RenumberInput struct {
 	From      RenumberSide
 	To        *RenumberSide
 	Elsewhere []Snapshot // the last saved data of other sites
-	Hold      int64      // seconds that the old site keeps a released address
-	Now       time.Time
+	// Allowed lists who may ask the resolver of the old site, if that is known.
+	Allowed []string
+	Hold    int64 // seconds that the old site keeps a released address
+	Now     time.Time
 }
 
 // RenumberDevice is one device with a fixed address.
@@ -82,6 +84,19 @@ var (
 	text4 = regexp.MustCompile(`(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,2})?`)
 	text6 = regexp.MustCompile(`[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}(?:/[0-9]{1,3})?`)
 )
+
+// addresses finds every address in a list or text. Names between them do not
+// matter.
+func addresses(text string) (out []netip.Addr) {
+	for _, pattern := range []*regexp.Regexp{text4, text6} {
+		for _, word := range pattern.FindAllString(strings.ToLower(text), -1) {
+			if ip, err := netip.ParseAddr(word); err == nil && !slices.Contains(out, ip.Unmap()) {
+				out = append(out, ip.Unmap())
+			}
+		}
+	}
+	return out
+}
 
 // namesNetwork tells whether a text contains an address or prefix within p.
 func namesNetwork(text string, p netip.Prefix) bool {
@@ -135,6 +150,11 @@ func Renumber(in RenumberInput) (Renumbering, error) {
 			problem("%s has no place in the new network.", cmp.Or(d.Name, d.Device))
 		}
 	}
+	if len(in.Elsewhere) > 0 {
+		oldest := slices.MinFunc(in.Elsewhere, func(a, b Snapshot) int { return a.Read().Compare(b.Read()) }).Read()
+		out.Notes = append(out.Notes, fmt.Sprintf("The records and settings of %s come from their last saved data. The oldest is from %s.", count(len(in.Elsewhere), "other site", "other sites"), oldest.UTC().Format(time.RFC3339)))
+	}
+	out.Notes = append(out.Notes, "zonectl cannot see addresses in firewalls, routers, monitoring, DNS and DHCP servers without a site here, or in the settings of devices and programs. Check these yourself.")
 	out.Ready = len(out.Problems) == 0
 	return out, nil
 }
@@ -361,7 +381,7 @@ func (r rehearsal) count(out *Renumbering) {
 		}
 		out.Leases++
 		last = max(last, l.End)
-		if !fixed[l.Device] {
+		if l.Device == "" || !fixed[l.Device] {
 			out.Dynamic++
 		}
 	}
@@ -398,8 +418,11 @@ func (r rehearsal) records(out *Renumbering) {
 				if err != nil {
 					return "", ""
 				}
-				if to := r.places[ip]; to != "" {
+				switch to, known := r.places[ip]; {
+				case to != "":
 					return to, ""
+				case known:
+					return "", "Its device has no place in the new network yet."
 				}
 				return "", "No planned device has this address. Decide what it is for."
 			}
@@ -438,35 +461,70 @@ func (r rehearsal) records(out *Renumbering) {
 	})
 }
 
-// settings finds DHCP options that name an address of the old network.
+// settings finds everything in the DHCP servers that names an address of the old
+// network: options, options of client classes, and relays. It also looks at who
+// may ask the resolver.
 func (r rehearsal) settings(out *Renumbering) {
 	sites, _ := r.sites()
 	seen := map[string]bool{}
+	say := func(i int, text string) {
+		if !seen[text] {
+			seen[text] = true
+			out.Settings = append(out.Settings, text)
+			if i > 0 {
+				// The options of the old network itself disappear with it.
+				out.elsewhere++
+			}
+		}
+	}
 	for i, s := range sites {
-		for name, value := range s.Network.Options {
-			for _, ip := range servers(value) {
-				if !r.p.Contains(ip) {
-					continue
-				}
-				text := fmt.Sprintf("Clients of site %s get %s %s.", s.Scope.Site, name, ip)
-				to := r.places[ip]
-				switch {
-				case to != "":
-					text += " Change it to " + to + "."
-				case name == "routers" && i == 0:
-					text += " The new network needs a router address of its own."
-				default:
-					text += " No planned device has this address, so decide what replaces it."
-				}
-				if !seen[text] {
-					seen[text] = true
-					out.Settings = append(out.Settings, text)
-					if i > 0 {
-						// The options of the old network itself disappear with it.
-						out.elsewhere++
+		options := func(who string, list map[string]string) {
+			for name, value := range list {
+				for _, ip := range addresses(value) {
+					if !r.p.Contains(ip) {
+						continue
 					}
+					text := fmt.Sprintf("%s get %s %s.", who, name, ip)
+					switch to := r.places[ip]; {
+					case to != "":
+						text += " Change it to " + to + "."
+					case name == "routers" && i == 0:
+						text += " The new network needs a router address of its own."
+					default:
+						text += " No planned device has this address, so decide what replaces it."
+					}
+					say(i, text)
 				}
 			}
+		}
+		clients := "Clients of site " + s.Scope.Site
+		options(clients, s.Network.Options)
+		for _, c := range s.Network.Classes {
+			options(clients+" in the class "+c.Name, c.Options)
+		}
+		for _, relay := range s.Network.Relays {
+			if ip, err := netip.ParseAddr(relay); err == nil && r.p.Contains(ip) {
+				say(i, fmt.Sprintf("Clients of site %s reach the DHCP server through the relay %s. The new network needs a relay address of its own, and the DHCP server must know it.", s.Scope.Site, ip))
+			}
+		}
+	}
+	if len(r.in.Allowed) > 0 {
+		allowed := false
+		for _, text := range r.in.Allowed {
+			q, err := netip.ParsePrefix(text)
+			if ip, e := netip.ParseAddr(text); err != nil && e == nil {
+				q, err = netip.PrefixFrom(ip, ip.BitLen()), nil
+			}
+			if err != nil {
+				continue
+			}
+			allowed = allowed || q.Contains(r.q.Addr()) && q.Bits() <= r.q.Bits()
+			if r.p.Contains(q.Addr()) && q.Bits() >= r.p.Bits() {
+				say(0, fmt.Sprintf("The resolver of site %s answers clients from %s. Take that away once the old network is gone.", r.in.From.Scope.Site, q))
+			}
+		}
+		if !allowed {
+			say(0, fmt.Sprintf("The resolver of site %s does not answer clients from %s yet. Allow that network before the change.", r.in.From.Scope.Site, r.q))
 		}
 	}
 	slices.Sort(out.Settings)

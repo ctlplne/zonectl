@@ -265,6 +265,34 @@ func (n Networks) check() error {
 	return nil
 }
 
+// twins refuses two routing domains or VLAN groups whose names differ only in
+// upper and lower case. They would count as two, and people would mean one.
+func (n Networks) twins() error {
+	seen := map[string]string{}
+	twin := func(kind, name string) error {
+		key := kind + strings.ToLower(name)
+		if old, ok := seen[key]; ok && old != name {
+			return Hidden{fmt.Sprintf("the %s %s and %s differ only in upper and lower case. Use one spelling", kind, old, name),
+				fmt.Sprintf("the %s %s is already in use with another spelling. Ask the network team", kind, name)}
+		}
+		seen[key] = name
+		return nil
+	}
+	for _, d := range n.names() {
+		if err := twin("routing domains", d); err != nil {
+			return err
+		}
+		for _, e := range n.domains[d] {
+			if e.b.Group != "" {
+				if err := twin("VLAN groups", e.b.Group); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // Hidden is a problem whose full text names entries that not everyone may see.
 type Hidden struct{ full, Public string }
 
@@ -336,19 +364,52 @@ func (n Networks) free(domain string, p netip.Prefix, held []Block) []netip.Pref
 	return gaps(p, apart)
 }
 
+// finder looks for free space. It remembers the free pieces of a container while
+// one line after the other takes the next network from it, because a plan can
+// have many thousand entries.
+type finder struct {
+	held   []Block
+	free   map[string][]netip.Prefix // by routing domain and container
+	looked int
+}
+
+// maxLooks limits how often one sheet can have all free space worked out again.
+const maxLooks = 200
+
 // next picks the smallest free piece that is large enough, so that larger ones
-// stay whole. Among equal ones it takes the lowest.
-func (n Networks) next(domain string, p netip.Prefix, bits int, held []Block) (netip.Prefix, bool) {
-	best := netip.Prefix{}
-	for _, g := range n.free(domain, p, held) {
-		if g.Bits() <= bits && (!best.IsValid() || g.Bits() > best.Bits()) {
-			best = g
+// stay whole. Among equal ones it takes the lowest. Without a result, nothing is
+// free.
+func (f *finder) next(n Networks, domain string, p netip.Prefix, bits int) (netip.Prefix, error) {
+	key := domain + " " + p.String()
+	list, ok := f.free[key]
+	if !ok {
+		if f.looked++; f.looked > maxLooks {
+			return netip.Prefix{}, errors.New("this sheet looks for free space too often between other changes. Put its lines with next together, or load it in parts")
+		}
+		list = n.free(domain, p, f.held)
+	}
+	best := -1
+	for i, g := range list {
+		if g.Bits() <= bits && (best < 0 || g.Bits() > list[best].Bits()) {
+			best = i
 		}
 	}
-	if !best.IsValid() {
-		return best, false
+	if best < 0 {
+		return netip.Prefix{}, nil
 	}
-	return netip.PrefixFrom(best.Addr(), bits), true
+	// The network comes from the start of the piece. The rest of it stays free.
+	var rest []netip.Prefix
+	piece := list[best]
+	for piece.Bits() < bits {
+		low, high := halves(piece)
+		piece, rest = low, append(rest, high)
+	}
+	slices.Reverse(rest)
+	if f.free == nil {
+		f.free = map[string][]netip.Prefix{}
+	}
+	f.free[key] = slices.Concat(list[:best], rest, list[best+1:])
+	return piece, nil
 }
 
 // Space describes how much of a container is still free.
@@ -423,8 +484,9 @@ func (e NetEffect) After() Networks { return e.after }
 func (n Networks) Change(steps []NetStep, held []Block) (NetEffect, error) {
 	out := NetEffect{Summary: []string{}, after: n.clone()}
 	count := map[string]int{}
+	room := &finder{held: held}
 	for _, s := range steps {
-		said, err := out.after.step(s, held)
+		said, err := out.after.step(s, room)
 		if err != nil {
 			return out, fmt.Errorf("line %d: %w", s.Line, err)
 		}
@@ -451,6 +513,9 @@ func (n Networks) Change(steps []NetStep, held []Block) (NetEffect, error) {
 		}
 	}
 	if err := out.after.check(); err != nil {
+		return out, err
+	}
+	if err := out.after.twins(); err != nil {
 		return out, err
 	}
 	out.Rows = n.compare(out.after)

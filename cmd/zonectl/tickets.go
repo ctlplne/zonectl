@@ -139,7 +139,7 @@ func noteOf(h *history, e store.Event) (n ticketNote, ok bool) {
 		if n.Change, reason = p.ID, p.Reason; p.ID == "" {
 			n.Change = b.ID
 		}
-		if e.Kind == "conflict" {
+		if e.Kind == "conflict" || e.Kind == "uncertain" {
 			b.Answer = b.Reason
 		}
 		name := strings.TrimSuffix(p.Claim.Name, ".")

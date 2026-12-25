@@ -501,6 +501,7 @@ func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 	}
 	var result struct {
 		Result    *int
+		Text      string
 		Arguments json.RawMessage
 	}
 	reply := &patient{conn: conn, end: time.Now().Add(maxReplyTime)}
@@ -511,7 +512,7 @@ func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 		return errors.New("incomplete Kea reply")
 	}
 	if *result.Result != 0 && !((cmd == "lease4-get-all" || cmd == "lease6-get-all") && *result.Result == 3) {
-		return fmt.Errorf("Kea rejected %s (%d)", cmd, *result.Result)
+		return fmt.Errorf("Kea refused %s: %s", cmd, shorten(cmp.Or(result.Text, fmt.Sprintf("result %d", *result.Result))))
 	}
 	if out != nil && json.Unmarshal(result.Arguments, out) != nil {
 		return errors.New("missing Kea arguments")

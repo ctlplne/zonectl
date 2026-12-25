@@ -34,8 +34,8 @@ const (
 	// change of its network is judged.
 	savedTrust = time.Hour
 	// searchTrust is how old the saved data of other sites may be when it is
-	// searched for the old network.
-	searchTrust = 7 * 24 * time.Hour
+	// searched for the old network, or shown in the plan without a warning.
+	searchTrust = 24 * time.Hour
 	// nearlyFull is the share, in percent, at which space needs attention.
 	nearlyFull    = 90
 	shownRequests = 20
@@ -136,6 +136,7 @@ type netSite struct {
 	Devices  int
 	Percent  int // of the addresses that devices can have
 	Saved    *time.Time
+	Old      bool // too old to say much about today
 	Problem  string
 }
 type netRow struct {
@@ -227,6 +228,7 @@ func (s *Server) netSites(ctx context.Context) ([]*estateSite, []netSite) {
 		}
 		at := last.snap.Read()
 		out.Saved, out.Devices = &at, x.devices(last, work)
+		out.Old = time.Since(at) > searchTrust
 		return out
 	})
 }
@@ -711,22 +713,34 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 			in.Elsewhere = append(in.Elsewhere, *last.snap)
 		}
 	}
+	if s.Provider.Access != nil {
+		if s.Remote {
+			notes = append(notes, "The resolver of a remote site is not asked who may use it. Check that it answers "+in.Target+".")
+		} else if in.Allowed, err = s.Provider.Allowed(ctx); err != nil {
+			problems = append(problems, "The resolver did not tell who may ask it. Check its API and try again.")
+		}
+	}
+	planned := false
 	for _, x := range s.tenantSites() {
 		if x.Networks == "" {
 			continue
 		}
+		planned = true
 		st, err := x.readNetworks(ctx)
 		if err != nil {
 			problems = append(problems, "The network plan cannot be read.")
 			break
 		}
-		problem, note := st.plan.Fits(s.Provider.Scope.Domain, in.Target)
+		problem, note := st.plan.Fits(s.Provider.Scope.Domain, in.Target, ddi.Held(st.changes, ""))
 		if problem != "" {
 			problems = append(problems, problem)
 		}
 		if note != "" {
 			notes = append(notes, note)
 		}
+	}
+	if !planned {
+		notes = append(notes, "No site here looks after a network plan, so nobody checked whether "+in.Target+" is meant for something else.")
 	}
 	if hidden > 0 {
 		problems = append(problems, fmt.Sprintf("%d of your organization's other sites could not be searched for the old network, because you have no role there. Ask someone who does.", hidden))

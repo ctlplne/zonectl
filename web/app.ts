@@ -563,7 +563,6 @@ function drawMove(m:MoveReport){
  const words:Record<string,string>={same:'The same at both',missing:'To copy',different:'Different',review:'To review by hand',extra:'Only at the new provider',target:'Set by the new provider'}
  table('move-counts',['Record sets','Number'],Object.entries(words).filter(([k])=>m.Counts[k]).map(([k,v])=>[v,String(m.Counts[k])]))
  const rows=m.Rows.filter(r=>r.State!=='same')
- table('move-rows',['Name and type','State','Current provider','New provider','Note'],rows.slice(0,500).map(r=>[r.Name+'\n'+r.Type,words[r.State]??r.State,r.Values.length?r.Values.join('\n')+'\nTTL '+r.TTL:'None',r.Target?.length?r.Target.join('\n')+'\nTTL '+r.TargetTTL:'None',r.Note??'']))
  const {ID,Role}=moveUser,state=m.Move?.State,current=m.Move?.Revision===m.Revision
  // Tickets come newest first, so the first one belongs to the latest move.
  const last=tickets.find(t=>t.Change.startsWith('move/'))
@@ -573,6 +572,12 @@ function drawMove(m:MoveReport){
  else if(Role==='operator'&&m.Left&&!(state==='proposed'&&current)){action='propose';label='Propose copying '+m.Left+' record sets'}
  else if(Role==='approver'&&state==='proposed'&&current&&!samePerson(ID,m.Move!.Requester)){action='approve';label='Approve copying '+m.Left+' record sets'}
  const undo=Role==='operator'&&(state==='staged'||state==='approved')
+ // Whoever approves the list must have seen all of it.
+ pages('move-rows',['Name and type','State','Current provider','New provider','Note'],rows.map(r=>[r.Name+'\n'+r.Type,words[r.State]??r.State,r.Values.length?r.Values.join('\n')+'\nTTL '+r.TTL:'None',r.Target?.length?r.Target.join('\n')+'\nTTL '+r.TargetTTL:'None',r.Note??'']),all=>{
+  const unread=action==='approve'&&!all
+  ;(el('move-act') as HTMLButtonElement).disabled=unread
+  el('move-unread').hidden=!unread
+ })
  el('move-act').hidden=!action
  el('move-act').textContent=label
  el('move-withdraw').hidden=!undo
@@ -818,7 +823,7 @@ el('records-submit').onsubmit=async e=>{
  finally{button.disabled=false}
 }
 type NetBlock={Domain:string,Prefix:string,Kind:string,Name:string,Owner:string,VLAN?:number,Group?:string,Team?:string[],Reviewers?:string[],Fields?:Record<string,string>,Note?:string}
-type NetRow=NetBlock&{Depth:number,Largest?:string,Percent:number,Hosts:string,Ask:boolean,Sites:{Site:string,Devices:number,Percent:number,Problem:string,Saved:string|null}[]}
+type NetRow=NetBlock&{Depth:number,Largest?:string,Percent:number,Hosts:string,Ask:boolean,Sites:{Site:string,Devices:number,Percent:number,Problem:string,Saved:string|null,Old:boolean}[]}
 type NetDiff={Before?:NetBlock,After?:NetBlock}
 type NetRequest={ID:string,Revision:string,Reason:string,State:string,Requester:string,Decider:string,Proposed:string,Decided?:string,Answer:string,Summary:string[],Rows:NetDiff[],Notes:string[],Current:boolean,May:string[]}
 type NetReport={Entries:NetRow[],Requests:NetRequest[],Findings:{Where:string,Problem:string,Action:string}[],Next:string}
@@ -843,7 +848,7 @@ const netVLAN=(b:NetBlock)=>b.VLAN?b.VLAN+(b.Group?'\n'+b.Group:''):''
 function netUse(r:NetRow){
  if(r.Kind==='container')return r.Percent+'% assigned\n'+(r.Largest?'Largest free '+r.Largest:'Nothing free')
  if(r.Kind!=='network')return ''
- return [...r.Sites.map(s=>s.Problem?s.Site+': '+s.Problem:s.Devices+' of '+r.Hosts+' in use at '+s.Site),...(r.Sites.length?[]:['Room for '+r.Hosts+' devices'])].join('\n')
+ return [...r.Sites.map(s=>s.Problem?s.Site+': '+s.Problem:s.Devices+' of '+r.Hosts+' in use at '+s.Site+(s.Old?', but that was read '+s.Saved:'')),...(r.Sites.length?[]:['Room for '+r.Hosts+' devices'])].join('\n')
 }
 // describe lists only what differs between two states of an entry.
 function netDiff(d:NetDiff){
@@ -853,10 +858,26 @@ function netDiff(d:NetDiff){
  const b=(d.After??d.Before)!
  return [b.Domain+(b.Prefix?'\n'+b.Prefix:''),!before?'New':!after?'Removed':'Changed',show(before,after),show(after,before)]
 }
-function netRows(id:string,rows:NetDiff[]){
- table(id,['Network','Change','Now','After approval'],rows.slice(0,netShown).map(netDiff))
- if(rows.length>netShown){const p=document.createElement('p');p.textContent='The first '+netShown+' of '+rows.length+' entries are shown. Check the others in your sheet.';el(id).append(p)}
+// pages draws the first rows and a button for the next ones. Whoever approves a
+// long list must be able to read all of it, so it reports when that is done.
+function pages(id:string,head:string[],rows:string[][],read:(all:boolean)=>void=()=>{}){
+ table(id,head,rows.slice(0,netShown))
+ let shown=Math.min(rows.length,netShown)
+ read(shown===rows.length)
+ if(shown===rows.length)return
+ const more=document.createElement('button'),body=el(id).querySelector('tbody')!
+ const label=()=>{more.textContent='Show '+Math.min(netShown,rows.length-shown)+' more of '+rows.length}
+ more.type='button'
+ label()
+ more.onclick=()=>{
+  for(const cells of rows.slice(shown,shown+netShown)){const r=body.insertRow();for(const v of cells)r.insertCell().textContent=v}
+  shown=Math.min(rows.length,shown+netShown)
+  if(shown<rows.length)label();else more.remove()
+  read(shown===rows.length)
+ }
+ el(id).append(more)
 }
+const netRows=(id:string,rows:NetDiff[],read?:(all:boolean)=>void)=>pages(id,['Network','Change','Now','After approval'],rows.map(netDiff),read)
 async function drawNetworks(query=''){
  const sequence=++netSequence
  const r=await api('networks'+(query?'?q='+encodeURIComponent(query):'')) as NetReport
@@ -908,7 +929,11 @@ async function drawNetworks(query=''){
   }
   panel.append(rows)
   dest.append(panel)
-  if(c.Rows.length)netRows(rows.id,c.Rows)
+  const wait=document.createElement('p')
+  wait.textContent='Show all entries before you approve.'
+  let approve:HTMLButtonElement|undefined,all=true
+  const allow=()=>{wait.hidden=all;if(approve)approve.disabled=!all}
+  if(c.Rows.length)netRows(rows.id,c.Rows,done=>{all=done;allow()})
   const decide=(label:string,action:string,reason?:HTMLInputElement)=>{
    const b=document.createElement('button')
    b.type='button'
@@ -925,8 +950,13 @@ async function drawNetworks(query=''){
     }catch(err){message((err as Error).message);b.disabled=false}
    }
    panel.append(b)
+   return b
   }
-  if(c.May.includes('approve'))decide('Approve this change of the plan','approve')
+  if(c.May.includes('approve')){
+   panel.append(wait)
+   approve=decide('Approve this change of the plan','approve')
+   allow()
+  }
   if(c.May.includes('withdraw')){
    const {field,wrap}=textField('Reason to withdraw '+c.ID,'network/'+c.ID)
    panel.append(wrap)

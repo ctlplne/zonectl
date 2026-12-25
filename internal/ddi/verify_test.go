@@ -118,6 +118,18 @@ func TestVerificationEvidence(t *testing.T) {
 	if err := verify(); err != nil {
 		t.Fatal("refused a client that renewed again after its report", err)
 	}
+	// Kea 3 answers a renewal after one hour with the seven hours that are left,
+	// and its own lease stays as it was.
+	s.Network.Leases = []Lease{{a.Address, a.Device, 96280, 96280 + 28800, 0}}
+	c.Lifetime, c.Bound, c.Renewed, c.Queried = 25200, 96280, 99880, 99990
+	if err := verify(); err != nil {
+		t.Fatal("refused a lease that Kea used again", err)
+	}
+	c.Lifetime = 25300 // It would end later than Kea says.
+	if err := verify(); err == nil || !strings.Contains(err.Error(), "disagree about the time") {
+		t.Fatal("accepted a lease with another end", err)
+	}
+	c.Lifetime, c.Bound, c.Renewed, c.Queried = 28800, 79000, 93400, 100000-120
 	for why, lease := range map[string]Lease{
 		"disagree about the time": {a.Address, a.Device, 90000, 118800, 0}, // older than the report
 		"live lease":              {a.Address, "02:00:00:00:00:99", 99900, 128700, 0},

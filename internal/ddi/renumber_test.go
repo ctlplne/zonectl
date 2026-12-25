@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func moving(now time.Time) RenumberInput {
 				{Plan: Plan{ID: "printer-06-001", Claim: Assignment{Address: "192.0.2.51", Name: "gone.lab.test.", Device: "02:00:00:00:00:06"}}, State: "retired"}},
 		},
 		To:        &RenumberSide{Snapshot: Snapshot{Scope: next, Network: DHCP{Lifetime: 7200, Pools: []string{"198.18.96.100-198.18.96.149"}, Options: map[string]string{"domain-name-servers": "192.0.2.10"}}}},
-		Elsewhere: []Snapshot{{Scope: Scope{Site: "hamburg", Prefix: "198.18.0.0/24"}, Records: []Record{rec("other.test.", "print.other.test.", "A", 600, "192.0.2.46"), rec("lab.test.", "ns.lab.test.", "A", 300, "192.0.2.10")}, Network: DHCP{Options: map[string]string{"domain-name-servers": "192.0.2.10, 198.18.0.10"}}}},
+		Elsewhere: []Snapshot{{Scope: Scope{Site: "hamburg", Prefix: "198.18.0.0/24"}, Sources: []Source{{System: "Kea", Observed: now.Add(-2 * time.Hour)}}, Records: []Record{rec("other.test.", "print.other.test.", "A", 600, "192.0.2.46"), rec("lab.test.", "ns.lab.test.", "A", 300, "192.0.2.10")}, Network: DHCP{Options: map[string]string{"domain-name-servers": "192.0.2.10, 198.18.0.10"}}}},
 	}
 }
 
@@ -93,12 +94,57 @@ func TestRenumber(t *testing.T) {
 	if len(r.Steps) != 5 || r.Steps[0].When != "At least 60 minutes before" || !strings.Contains(r.Steps[2].What, "within 60 minutes for most devices, and within 2 hours") || r.Steps[4].When != "No earlier than 2 hours after the change" {
 		t.Errorf("%+v", r.Steps)
 	}
-	if len(r.Notes) != 2 || !strings.Contains(r.Notes[0], "manages 1 of these devices") || !strings.Contains(r.Notes[0], "up to 7205 seconds here") || !strings.Contains(r.Notes[1], "name it there with the option dhcp-server-identifier") {
+	if len(r.Notes) != 4 || !strings.Contains(r.Notes[2], "come from their last saved data. The oldest is from "+now.Add(-2*time.Hour).UTC().Format(time.RFC3339)+".") || !strings.Contains(r.Notes[3], "cannot see addresses in firewalls") || !strings.Contains(r.Notes[0], "manages 1 of these devices") || !strings.Contains(r.Notes[0], "up to 7205 seconds here") || !strings.Contains(r.Notes[1], "name it there with the option dhcp-server-identifier") {
 		t.Error(r.Notes)
 	}
 	in.To.Network.Options["dhcp-server-identifier"] = "198.18.96.10"
-	if r, err = Renumber(in); err != nil || len(r.Notes) != 1 {
+	if r, err = Renumber(in); err != nil || len(r.Notes) != 3 {
 		t.Error(r.Notes, err)
+	}
+}
+
+// Everything in the DHCP servers counts, not only a clean list of addresses.
+func TestRenumberFindsEverySetting(t *testing.T) {
+	in := moving(time.Unix(1798200000, 0))
+	in.From.Network.Options = map[string]string{"domain-name-servers": "192.0.2.10, ns9.example.com ::ffff:192.0.2.11"}
+	in.From.Network.Relays = []string{"192.0.2.2", "203.0.113.1"}
+	in.From.Network.Classes = []ClientClass{{Name: "phones", Options: map[string]string{"ntp-servers": "192.0.2.46"}}}
+	in.Allowed = []string{"127.0.0.0/8", "192.0.2.0/24", "192.0.2.9"}
+	r, err := Renumber(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(r.Settings, "\n")
+	for _, want := range []string{
+		"Clients of site berlin get domain-name-servers 192.0.2.10. Change it to 198.18.96.10.",
+		"Clients of site berlin get domain-name-servers 192.0.2.11. No planned device",
+		"Clients of site berlin in the class phones get ntp-servers 192.0.2.46. Change it to 198.18.96.46.",
+		"Clients of site berlin reach the DHCP server through the relay 192.0.2.2. The new network needs a relay address of its own",
+		"The resolver of site berlin answers clients from 192.0.2.0/24. Take that away once the old network is gone.",
+		"The resolver of site berlin answers clients from 192.0.2.9/32. Take that away",
+		"The resolver of site berlin does not answer clients from 198.18.96.0/24 yet. Allow that network before the change.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "203.0.113.1") || strings.Contains(text, "127.0.0.0") {
+		t.Error(text)
+	}
+	// A lease without a known device never counts as one with a fixed address.
+	in.From.Network.Reservations = append(in.From.Network.Reservations, Assignment{Address: "192.0.2.60", Device: OtherIdentifier})
+	in.From.Network.Leases = append(in.From.Network.Leases, Lease{Address: "192.0.2.103", End: in.Now.Unix() + 60})
+	if r, err = Renumber(in); err != nil || r.Dynamic != 2 {
+		t.Error(r.Dynamic, err)
+	}
+	in.Target, in.To.Network.Pools = "198.18.96.0/30", nil
+	if r, err = Renumber(in); err != nil || !slices.ContainsFunc(r.Records, func(x RenumberRecord) bool { return x.Note == "Its device has no place in the new network yet." }) {
+		t.Errorf("%+v %v", r.Records, err)
+	}
+	in = moving(in.Now)
+	in.Allowed = []string{"198.18.0.0/15"}
+	if r, _ = Renumber(in); strings.Contains(strings.Join(r.Settings, " "), "The resolver of site") {
+		t.Error(r.Settings)
 	}
 }
 

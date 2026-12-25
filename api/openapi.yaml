@@ -1664,13 +1664,14 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [ID, Site, Devices, Percent, Saved, Problem]
+            required: [ID, Site, Devices, Percent, Saved, Old, Problem]
             properties:
               ID: {type: string}
               Site: {type: string}
               Devices: {type: integer, minimum: 0, description: Addresses that are in use or promised}
               Percent: {type: integer, minimum: 0, maximum: 100}
               Saved: {type: [string, 'null'], format: date-time}
+              Old: {type: boolean, description: The numbers come from data that is older than a day}
               Problem: {type: string}
         Ask: {type: boolean, description: This person may ask for changes inside}
     NetRequest:

@@ -125,10 +125,13 @@ func Verify(p Plan, client ClientReport, s Snapshot, resolver string, now time.T
 			}
 			continue
 		}
-		if live || l.Device != a.Device || l.End <= now.Unix() || l.State != 0 || l.End-l.Start != client.Lifetime {
+		if live || l.Device != a.Device || l.End <= now.Unix() || l.State != 0 || l.End-l.Start < client.Lifetime {
 			return errors.New("live lease differs from client observation")
 		}
-		if l.Start > now.Unix()+ClockSkew || l.Start < client.Renewed-ClockSkew {
+		// Both must know the same end, or Kea a later one. The start is no measure.
+		// From version 3 on, Kea answers an early renewal with the time that is
+		// left, and stores nothing new.
+		if l.Start > now.Unix()+ClockSkew || l.End < client.Renewed+client.Lifetime-ClockSkew {
 			return fmt.Errorf("Kea and the client disagree about the time of the renewal by more than %d seconds. Check the clocks of the client, Kea and zonectl", ClockSkew)
 		}
 		live = true

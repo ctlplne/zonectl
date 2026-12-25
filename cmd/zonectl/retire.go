@@ -223,7 +223,9 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			event = "uncertain"
 		}
 		recordErr := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			if err := t.Append(actor, event, rand.Text(), map[string]string{"ID": id, "Action": dispatch, "Retirement": "yes"}); err != nil {
+			body := stepResult(id, dispatch, e)
+			body["Retirement"] = "yes"
+			if err := t.Append(actor, event, rand.Text(), body); err != nil {
 				return err
 			}
 			if dispatch == "persist-removal" && event == "accepted" {
@@ -232,7 +234,7 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			return nil
 		})
 		if e != nil || recordErr != nil {
-			return job, hold, 409, "Uncertain " + dispatch + " result. Check live state and retry."
+			return job, hold, 409, unclear(dispatch, e) + "Correct the cause, then check the live state and retry."
 		}
 	}
 	return job, hold, 409, "Retirement pending. Reconcile the live data."

@@ -170,6 +170,8 @@ If Kea grants leases without an end, a retired device keeps its lease until some
 
 With a grant, zonectl adds and removes reservations in the running configuration and then lets Kea save it with `config-write`. Kea [does not keep comments and writes included files into one file](https://kea.readthedocs.io/en/kea-2.6.3/arm/config.html). Keep a copy of the original file, move comments into `user-context`, and do not let another tool such as Ansible own the same file. If you need that, leave out the grant and use zonectl to compare only. zonectl refuses to write if Kea shows a password as asterisks, because the real one would be lost.
 
+**Kea must be allowed to write its own file.** Debian and Ubuntu give `/etc/kea/kea-dhcp4.conf` to root, while Kea runs as `_kea`. Then `config-write` fails, and a new reservation would be gone after a restart of Kea. zonectl shows Kea's reason and leaves the change unfinished. Give the file to Kea with `chown _kea:_kea /etc/kea/kea-dhcp4.conf`, check whether an AppArmor or SELinux profile forbids it too, and repeat the step. Try it once before the first real change: send `{"command": "config-write"}` to the control socket and expect `"result": 0`. Keep a copy of the file first.
+
 ### What invalidates an approval
 
 Approval covers the address, name, device, delegated range, DHCP settings of the subnet and the zone's own SOA and NS records without the serial number. Before each step, zonectl also checks for conflicts in the plan, leases, reservations and DNS. Changes to unrelated devices or records do not stop an approved change. Changes that were proposed with an earlier version keep the stricter rules they were approved with.
@@ -487,9 +489,9 @@ Save your spreadsheet as CSV with the columns you have, in any order. Only `doma
 | `vlan`, `group` | VLAN number and VLAN group. |
 | `team`, `reviewers` | Who may ask for changes inside a container, and who may approve them. |
 | `fields` | Your own fields, such as `room=B2 \| cost-center=4711`. A column named `field.room` works too. |
-| `action`, `length` | See below. Without an action, a line sets the entry as written. |
+| `action`, `length` | See below. Without an action, a line sets the entry as written. Columns that your sheet does not have stay as they are. |
 
-Separate several people or fields with `|`. An empty cell means no value, and in an `edit` line it keeps the current one. A hyphen clears a value.
+Separate several people or fields with `|`. An empty cell means no value, and in an `edit` line it keeps the current one. A hyphen clears a value. Two routing domains or VLAN groups cannot differ only in upper and lower case.
 
 ```sh
 zonectl network check networks.csv
@@ -514,11 +516,11 @@ The same sheet makes every other change. The console offers the actions as a for
 
 These lines belong under the header `action,domain,prefix,length`. The networks in an open request are kept for it, so two people never get the same one.
 
-Before a request and again before its approval, zonectl reads every site whose network would change. It refuses the change if a device would end up in no network, or on the first or last address of a new one, or if the site cannot be read. The request also names pools that cross a new border and parts without a router. After an approval, change the DHCP server and the site profiles yourself. Until then the plan shows the difference under its findings.
+Before a request and again before its approval, zonectl reads every site in its configuration whose network would change. It refuses the change if a device would end up in no network, in reserved space, or on the first or last address of a new one, or if the site cannot be read. A site that another zonectl process serves is not checked. The request also names pools that cross a new border and parts without a router. After an approval, change the DHCP server and the site profiles yourself. Until then the plan shows the difference under its findings.
 
 ### Hand a container to a team
 
-Name people in `team` and `reviewers` by the user ID that the console shows after they sign in, or a whole group of your [sign-in service](#sign-in-with-your-organization) as `group:NAME`. They need an account at the site that looks after the plan. A team sees its container and what lies inside, and can ask for changes inside it, but not of the container itself. Its reviewers approve them. Nobody approves their own request. The operators and approvers of the site keep their rights.
+Name people in `team` and `reviewers` by the user ID that the console shows after they sign in, or a whole group of your [sign-in service](#sign-in-with-your-organization) as `group:NAME`. They need an account at the site that looks after the plan. A team sees its container and what lies inside, and can ask for changes inside it, but not of the container itself. Its reviewers approve them. Being named there is enough, whatever role a person has at that site, so choose these names with care. Nobody approves their own request. The operators and approvers of the site keep their rights.
 
 ### Find a network
 
@@ -541,13 +543,14 @@ The console has the same under **Rehearse a new address range**. zonectl reads t
 - the new address of each device with a fixed one. It keeps the last part of the address where it can, and says why where it cannot
 - whether the pools of the new network have room for the other devices
 - every record that names the old network, also in the zones of other sites and in texts such as SPF
-- DHCP options of any site that name an old address
+- DHCP options of any site that name an old address, also those of single client classes, and DHCP relays in the old network
+- whether the resolver answers the new network, if zonectl may [read who can ask it](#decide-who-may-ask-the-resolver)
 - whether devices can still renew after the move, or the DHCP server needs its own address in the new network
 - the order of the work, and how long clients and caches can keep the old values
 
 Nothing is changed or reserved. Run it again during the move. It then shows which devices have moved, and which leases and records are left. When none is left, you can remove the old network.
 
-It sees only what these services hold. It cannot find an address that someone typed into a device, a firewall or a program. Set up the new network as a site of zonectl first, or the result cannot be complete. It searches the other sites in their last saved observations. If one of them has none, or you have no role there, the result says so and is not ready.
+It sees only what these services hold. It cannot find an address that someone typed into a device, a firewall or a program. Set up the new network as a site of zonectl first, or the result cannot be complete. It searches the other sites in their last saved observations and names the oldest one. If one of them is older than a day or missing, or you have no role there, the result says so and is not ready.
 
 zonectl has no single step that moves a device it manages. Retire the device at the old site and request it at the new one. It is released only after its lease and all cached answers have ended, so its name has no address during that time. The rehearsal says how long that can take. Until then the new site refuses the device.
 

@@ -65,20 +65,31 @@ func isEdge(p netip.Prefix, ip netip.Addr) bool {
 	return false
 }
 
-// served returns the networks of the plan that share addresses with a prefix.
-func (n Networks) served(domain string, p netip.Prefix) []netip.Prefix {
+// sharing returns the entries of one kind that share addresses with a prefix.
+func (n Networks) sharing(domain string, p netip.Prefix, kind string) []netip.Prefix {
 	var out []netip.Prefix
 	for _, b := range n.above(domain, p) {
-		if b.Kind == Subnet {
+		if b.Kind == kind {
 			out = append(out, b.prefix())
 		}
 	}
 	for _, e := range n.inside(domain, p) {
-		if e.b.Kind == Subnet {
+		if e.b.Kind == kind {
 			out = append(out, e.p)
 		}
 	}
 	return out
+}
+
+// served returns the networks of the plan that share addresses with a prefix.
+func (n Networks) served(domain string, p netip.Prefix) []netip.Prefix {
+	return n.sharing(domain, p, Subnet)
+}
+
+// newlyKept returns the reserved space that a change adds over a prefix.
+func (n Networks) newlyKept(after Networks, domain string, p netip.Prefix) []netip.Prefix {
+	before := n.sharing(domain, p, KeptFree)
+	return slices.DeleteFunc(after.sharing(domain, p, KeptFree), func(q netip.Prefix) bool { return slices.Contains(before, q) })
 }
 
 func count(n int, one, more string) string {
@@ -105,14 +116,15 @@ func prefixes(list []netip.Prefix) string {
 }
 
 // Concerns tells whether a change of the plan leaves a site with another network
-// than the one it serves.
+// than the one it serves, or reserves space in it.
 func (n Networks) Concerns(after Networks, s Scope) bool {
 	p, err := network(s.Prefix)
-	if err != nil {
-		return false
-	}
-	then := after.served(s.Domain, p)
-	return !slices.Equal(n.served(s.Domain, p), then) && !slices.Equal(then, []netip.Prefix{p})
+	return err == nil && (n.redraws(after, s.Domain, p) || len(n.newlyKept(after, s.Domain, p)) > 0)
+}
+
+func (n Networks) redraws(after Networks, domain string, p netip.Prefix) bool {
+	then := after.served(domain, p)
+	return !slices.Equal(n.served(domain, p), then) && !slices.Equal(then, []netip.Prefix{p})
 }
 
 // Trouble tells what a change of the plan means for the devices of a site.
@@ -125,11 +137,33 @@ func (n Networks) Trouble(after Networks, s Snapshot, claims []Assignment, named
 	p, site := netip.MustParsePrefix(s.Scope.Prefix), "Site "+s.Scope.Site
 	parts := after.served(s.Scope.Domain, p)
 	used := s.inUse(claims)
+	which := func(list []string) string {
+		if !named {
+			return ""
+		}
+		return ": " + some(list)
+	}
+	for _, q := range n.newlyKept(after, s.Scope.Domain, p) {
+		var there []string
+		for _, ip := range slices.SortedFunc(maps.Keys(used), netip.Addr.Compare) {
+			if q.Contains(ip) && p.Contains(ip) {
+				there = append(there, ip.String()+" ("+used[ip]+")")
+			}
+		}
+		if len(there) > 0 {
+			blockers = append(blockers, fmt.Sprintf("%s has %s in use in %s, which would be reserved%s.", site, count(len(there), "address", "addresses"), q, which(there)))
+			continue
+		}
+		notes = append(notes, fmt.Sprintf("%s serves %s, and %s in it would be reserved. Its DHCP server does not know that, so check its pools.", site, p, q))
+	}
+	if !n.redraws(after, s.Scope.Domain, p) {
+		return blockers, notes
+	}
 	if len(parts) == 0 {
 		if len(used) == 0 {
-			return []string{fmt.Sprintf("%s still serves %s, although no device uses it. Remove that site from the configuration of zonectl first.", site, p)}, nil
+			return append(blockers, fmt.Sprintf("%s still serves %s, although no device uses it. Remove that site from the configuration of zonectl first.", site, p)), notes
 		}
-		return []string{fmt.Sprintf("%s serves %s, which would be in no network. It has %s in use.", site, p, count(len(used), "address", "addresses"))}, nil
+		return append(blockers, fmt.Sprintf("%s serves %s, which would be in no network. It has %s in use.", site, p, count(len(used), "address", "addresses"))), notes
 	}
 	within := func(ip netip.Addr) int {
 		return slices.IndexFunc(parts, func(q netip.Prefix) bool { return q.Contains(ip) })
@@ -153,12 +187,6 @@ func (n Networks) Trouble(after Networks, s Snapshot, claims []Assignment, named
 				edge = append(edge, ip.String())
 			}
 		}
-	}
-	which := func(list []string) string {
-		if !named {
-			return ""
-		}
-		return ": " + some(list)
 	}
 	if len(lost) > 0 {
 		blockers = append(blockers, fmt.Sprintf("%s has %s in use that would be in no network%s.", site, count(len(lost), "address", "addresses"), which(lost)))
@@ -212,11 +240,17 @@ func (n Networks) Mismatch(s Scope) (problem, action string) {
 	return "The plan divides " + s.Prefix + " into " + prefixes(parts) + ", but this site still serves it as one network.", "Divide the subnet at the DHCP server and set up a site for each part, or correct the plan."
 }
 
-// Fits tells what the plan says about giving a site the network target.
-func (n Networks) Fits(domain, target string) (problem, note string) {
+// Fits tells what the plan says about giving a site the network target. held are
+// the entries that open requests ask for.
+func (n Networks) Fits(domain, target string, held []Block) (problem, note string) {
 	q, err := network(target)
 	if err != nil {
 		return err.Error(), ""
+	}
+	for _, h := range held {
+		if h.collides(Block{Domain: domain, Prefix: q.String(), Kind: Subnet}) && !(h.Kind == Subnet && h.prefix() == q) {
+			return "An open request asks for the " + h.Kind + " " + h.Prefix + " here. Wait until it is decided.", ""
+		}
 	}
 	for _, up := range n.above(domain, q) {
 		if up.Kind == KeptFree || up.Kind == Subnet {
