@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Command zoneproof checks a detached signature and reconciles a portable
 // history without requiring the management API, database, or provider access.
 package main

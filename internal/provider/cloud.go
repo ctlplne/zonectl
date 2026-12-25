@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 package provider
 
 // Cloud DNS. One credential reads a forward and a reverse zone. A write needs a

@@ -4,7 +4,7 @@ console:
 	npm --prefix web run build
 test: console
 	go test ./...
-check: test no-host-dns
+check: test no-host-dns license-tags
 	go vet ./...
 	go test -race ./...
 	go build -trimpath -o build/zonectl ./cmd/zonectl
@@ -49,6 +49,10 @@ chart:
 
 # DNS and DHCP test servers belong in the lab or in memory, never on this host.
 # The only TCP listener allowed here is the management API on its own port.
+# Each Go file names the license of the tree it sits in, as LICENSE says.
+.PHONY: license-tags
+license-tags:
+	python3 -B packaging/licenses.py .
 .PHONY: no-host-dns
 no-host-dns:
 	@! grep -rnE 'ListenPacket|dns\.ListenAndServe|dns\.Server\{[^}]*(Addr|PacketConn)|net\.Listen\("(tcp|udp)' --include='*.go' cmd internal lab terraform | grep -v 'net\.Listen("tcp", endpoint)'

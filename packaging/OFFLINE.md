@@ -24,7 +24,7 @@ Choose one form.
 - **Container:** `docker load -i zonectl-image.tar`, then use the image ID that `provenance.json` names
 - **Kubernetes:** load the image on each node, then install the chart in this bundle with `helm install`
 
-The package holds the operator guide at `/usr/share/zonectl/README.md`. Follow its blank installation from there.
+The package holds the operator guide at `/usr/share/zonectl/README.md`. Follow its blank installation from there. The license is beside it, in `LICENSE`.
 
 ## Upgrade and go back
 

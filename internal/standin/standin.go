@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Package standin imitates the parts of four cloud DNS APIs that zonectl uses.
 // It was written from public documentation by the authors of the adapters, so
 // it checks adapter logic only. It is never part of the zonectl binary.

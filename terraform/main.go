@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+
 // Command terraform-provider-zonectl requests zonectl devices from Terraform or
 // OpenTofu. It uses a requester token. It cannot approve or apply a change.
 package main

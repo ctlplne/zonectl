@@ -2,4 +2,6 @@ apiVersion: v2
 name: zonectl
 version: 0.1.0-dev.1
 type: application
+annotations:
+  licenses: BUSL-1.1
 description: One loopback-only zonectl management process with an existing PostgreSQL site

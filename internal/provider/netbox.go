@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 package provider
 
 // Read-only NetBox 4 support through its documented REST API. Only GET is used.

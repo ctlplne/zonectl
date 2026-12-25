@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Package secret reads credentials from protected files. zonectl stores only
 // the path. Files are read at each use, so a replaced file works at once.
 package secret

@@ -54,6 +54,7 @@ for name in ('zonectl', 'zoneproof'):
     data = binary.read_bytes()
     files['usr/bin/' + name] = data
     components.append({'type':'application','name':name,'version':version,'bom-ref':name,
+                       'licenses':[{'license':{'id':'BUSL-1.1'}}],
                        'hashes':[{'alg':'SHA-256','content':digest(data)}]})
     for mod in info.get('Deps', []):
         if 'Replace' in mod or not mod.get('Sum'):
@@ -84,7 +85,9 @@ for path in ('go.sum','go.mod','web/package-lock.json','web/dist/app.js','intern
 sbom = {'bomFormat':'CycloneDX', 'specVersion':'1.6', 'version':1, 'components':components}
 files[docs+'sbom.cdx.json'] = encode(sbom)
 files[docs+'build.json'] = encode(meta)
-for dest,src in {'README.md':'README.md', 'zoneproof.md':'cmd/zoneproof/README.md',
+# Every copy shows its license, also where Debian looks for it.
+files['usr/share/doc/zonectl/copyright'] = (root/'NOTICE').read_bytes() + b'\n' + (root/'LICENSE').read_bytes()
+for dest,src in {'LICENSE':'LICENSE', 'NOTICE':'NOTICE', 'README.md':'README.md', 'zoneproof.md':'cmd/zoneproof/README.md',
                  'openapi.yaml':'api/openapi.yaml', 'site.json':'examples/site.json', 'site-windows.json':'examples/site-windows.json',
                  'networks.csv':'examples/networks.csv',
                  'prometheus.yml':'examples/prometheus.yml', 'prometheus-alerts.yml':'examples/prometheus-alerts.yml',

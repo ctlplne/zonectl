@@ -1,1 +1,1 @@
-{"name":"zonectl-console","private":true,"scripts":{"build":"tsc --strict --target es2022 --outDir dist app.ts"},"devDependencies":{"typescript":"5.9.3","playwright-core":"1.61.1"}}
+{"name":"zonectl-console","private":true,"license":"BUSL-1.1","scripts":{"build":"tsc --strict --target es2022 --outDir dist app.ts"},"devDependencies":{"typescript":"5.9.3","playwright-core":"1.61.1"}}

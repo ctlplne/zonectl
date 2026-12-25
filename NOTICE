@@ -1,0 +1,13 @@
+zonectl Notice
+
+The zonectl core is source-available under the Business Source License 1.1
+(SPDX: BUSL-1.1): production use is permitted under the Additional Use Grant in
+LICENSE, and each published version converts to the Mozilla Public License 2.0
+four years after its publication. The Terraform provider under terraform/ is
+MPL-2.0.
+
+Copyright (c) 2026 certctl LLC.
+
+Built packages and images include third-party open-source components. Each keeps
+its own license. The full texts are in /usr/share/zonectl/licenses/ of every
+package and image, and the list with versions is in sbom.cdx.json beside them.

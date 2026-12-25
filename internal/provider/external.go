@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 package provider
 
 // Read-only address plans from commercial DDI products. Only GET is used, apart

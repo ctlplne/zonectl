@@ -2,6 +2,7 @@ openapi: 3.1.0
 info:
   title: zonectl site API
   version: 0.1.0-dev
+  license: {name: Business Source License 1.1, identifier: BUSL-1.1}
   description: Local development API. A token has one role on each site that lists it. If it serves several sites, read /sites and send the chosen ID in the Zonectl-Site header with every other request. Submit a single UTF-8 JSON object of at most 1 MiB for each JSON action. Use the exact field names once each. Unknown, duplicate and missing fields are rejected.
 servers:
   - url: http://127.0.0.1:8771/v1

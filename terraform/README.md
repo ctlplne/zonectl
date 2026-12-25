@@ -34,4 +34,4 @@ output "address" { value = zonectl_device.printer.address }
 - **Destroy** cancels a request that was never applied. For a verified device it only requests retirement. The device stays published until people complete that in zonectl.
 - **Import** an existing change with `tofu import zonectl_device.printer CHANGE_ID`. If you set `wait_for` or `timeout`, the next plan shows one in-place update for those settings. It does not touch the device.
 
-This is a separate Go module, so the zonectl core does not depend on it. Build it with `go build -o terraform-provider-zonectl .` and use a `dev_overrides` block. It is not in a registry, and its license terms are not decided.
+This is a separate Go module, so the zonectl core does not depend on it. Build it with `go build -o terraform-provider-zonectl .` and use a `dev_overrides` block. It is not in a registry. Unlike the zonectl core, it is licensed under the [Mozilla Public License 2.0](LICENSE).

@@ -964,3 +964,11 @@ Configure an optional `Views` array in the site profile. Each entry authorizes o
 Use `zonectl views`, GET /v1/views or **DNS views** in the console. Check each authority first. A wrong published address needs a zone review. If only the resolver differs, check its policy and forwarding, and repeat the query after the displayed interval. A previous positive answer can last until its TTL expires. For a negative answer with an SOA, zonectl uses the smaller of the SOA TTL and MINIMUM per [RFC 2308 section 5](https://www.rfc-editor.org/rfc/rfc2308.html#section-5). Local cache limits may shorten that interval. A cache deadline does not guarantee convergence. Reload for a fresh result.
 
 Run `./lab/run views`, `./lab/client discrepancy`, `./lab/views` and `./lab/browser views` on a fresh isolated fixture. Use `make clean-lab` afterward. The fixture uses two source addresses in one client namespace, two separate authorities, two [source-restricted recursors](https://docs.powerdns.com/recursor/settings.html#allow-from) and one synthetic zone. It checks that the views differ, denies cross-view recursion, then demonstrates an old positive answer and a cached NXDOMAIN after publication. The guest recursor uses the record cache with the packet cache disabled. The probes run at the site, with separate dig checks in the client namespace. This read-only profile covers single IPv4 A expectations. It grants no serving policy write access.
+
+## License
+
+The zonectl core is source-available under the [Business Source License 1.1](LICENSE). You may run it in production free of charge. There is no license key, no account and no limit on addresses, zones, sites or users.
+
+You need a commercial license from certctl LLC only to offer zonectl to others as a hosted or managed service, or to build it into a product for DNS, DHCP or IP address management. One-off setup work for a customer is allowed. Keep the zonectl name and logos visible.
+
+Each release becomes available under the Mozilla Public License 2.0 four years after its publication. The [Terraform provider](terraform/README.md) has that license from the start. Dependencies keep [their own](NOTICE). The text in [LICENSE](LICENSE) is binding, not this summary.

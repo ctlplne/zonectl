@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Command standin serves imitation cloud DNS APIs inside the disposable lab.
 // Records live in the lab PowerDNS, so real servers and clients see changes.
 package main

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Package ddi models operator intent independently of network observations.
 package ddi
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Package store establishes a transaction-local scope for every runtime query.
 package store
 

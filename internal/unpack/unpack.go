@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Package unpack turns a configuration export into files that other software
 // reads: standard zone files, a Kea subnet, the plan as CSV and NetBox imports.
 // It needs no server, no token and no network.

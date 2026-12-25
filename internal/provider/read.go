@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Package provider connects to explicitly configured, site-local services.
 // The Kea socket may expose other subnets. Each site uses exactly one of them.
 package provider

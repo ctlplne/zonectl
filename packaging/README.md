@@ -2,7 +2,7 @@
 
 This local build contains the management API, embedded console, CLI, SQL installation and upgrade scripts inside zonectl, the independent zoneproof verifier, site example, API description, dependency notices, a [CycloneDX 1.6](https://cyclonedx.org/docs/1.6/json/) component inventory and build metadata. There are no post-install scripts. Installing it does not create a database or start network services.
 
-This is an engineering test package. Distribution terms and an independently authenticated release are pending. Keep it in the isolated evaluation environment. Obtain PostgreSQL 15 or 16 separately. PowerDNS and Kea are separate serving dependencies for a connected lab. The management tools can start with no serving endpoints reachable.
+This is an engineering test package. An independently authenticated release is pending. Keep it in the isolated evaluation environment. The license is installed as `/usr/share/zonectl/LICENSE`, and the licenses of all dependencies are in the folder beside it. Obtain PostgreSQL 15 or 16 separately. PowerDNS and Kea are separate serving dependencies for a connected lab. The management tools can start with no serving endpoints reachable.
 
 ## Build and check
 

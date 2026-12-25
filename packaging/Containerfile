@@ -1,6 +1,6 @@
 FROM scratch
 ARG ZONECTL_SOURCE
-LABEL org.opencontainers.image.title="zonectl" org.opencontainers.image.revision=$ZONECTL_SOURCE
+LABEL org.opencontainers.image.title="zonectl" org.opencontainers.image.licenses="BUSL-1.1" org.opencontainers.image.vendor="certctl LLC" org.opencontainers.image.revision=$ZONECTL_SOURCE
 ADD zonectl-linux.tar.gz /
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/zonectl"]

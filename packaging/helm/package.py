@@ -43,6 +43,10 @@ with tempfile.TemporaryDirectory(dir=out) as temp:
         shutil.copyfile(file, dest)
         dest.chmod(0o644)
         os.utime(dest, (epoch, epoch))
+    # Every copy of the chart shows its license.
+    shutil.copyfile(root / "LICENSE", chart / "LICENSE")
+    (chart / "LICENSE").chmod(0o644)
+    os.utime(chart / "LICENSE", (epoch, epoch))
     check(chart)
     subprocess.run(["helm", "package", chart, "--version", version, "--destination", temp], check=True)
     archive, = Path(temp).glob("*.tgz")

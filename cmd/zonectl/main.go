@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 // Command zonectl provides a loopback-only operator API and its CLI.
 package main
 

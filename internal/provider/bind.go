@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BUSL-1.1
+
 package provider
 
 // BIND 9 support. Zones are read with an authenticated full zone transfer
