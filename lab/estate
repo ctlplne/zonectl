@@ -70,7 +70,7 @@ json.dump(c,open('/run/zc/guest-site','w'))
 PY
 chown zonectl_runtime /run/zc/annex /run/zc/guest-site
 kill "$(cat /run/api.pid)"; sleep 1
-start(){ runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable' zonectl serve "$@" >/run/api.log 2>&1 & echo $! >/run/api.pid; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+start(){ runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable' zonectl serve "$@" >/run/api.log 2>&1 & echo $! >/run/api.pid; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
 jq '.Execution.Lock="/run/zc/other.lock"' /run/zc/annex >/run/zc/badlock; chown zonectl_runtime /run/zc/badlock
 if start /run/zc/config /run/zc/badlock; then echo 'two lock files for one Kea server'; exit 1; fi
 grep -q 'share its lock file' /run/api.log

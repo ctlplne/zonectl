@@ -41,7 +41,7 @@ PY
 chown zonectl_runtime /run/zc/cloud-read.json /run/zc/cloud-write.json /run/zc/config.cloud
 standin "$PROVIDER" /run/zc >/run/standin.log 2>&1 &
 sleep 1
-restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
 mv /run/zc/config.cloud /run/zc/config
 if [ "$PROVIDER" = cloudflare ]; then
  if restart; then echo 'started with a Cloudflare write grant'; exit 1; fi

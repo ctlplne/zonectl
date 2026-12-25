@@ -55,7 +55,7 @@ json.dump(c,open('/run/zc/config','w'))
 PY
 chown zonectl_runtime /run/zc/config
 kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
-for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
 INNER
 browser=$(docker run -d --pull never --rm --name zonectl-login-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 600)
 docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
@@ -94,7 +94,7 @@ if grep -q 'code=\|state=' /run/api.log; then echo 'sign-in code in the log'; ex
 echo 'PASS every sign-in, role and actor is in the history, and no secret is. One emergency entry covers the local token'
 INNER
 docker stop -t 5 "$idp" >/dev/null
-docker exec "$server" sh -c 'kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then exit; fi; sleep 1; done; exit 1'
+docker exec "$server" sh -c 'kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then exit; fi; sleep 1; done; exit 1'
 docker exec "$browser" node /tmp/login.cjs outage
 docker exec "$server" sh -c 'ZONECTL_TOKEN_FILE=/run/zc/netops zonectl identity' | grep -q '"Role":"operator"'
 echo 'PASS with Keycloak down, the page says so and the emergency token still works'

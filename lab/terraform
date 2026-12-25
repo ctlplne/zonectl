@@ -45,7 +45,7 @@ provider "zonectl" { token_file = "token" }'
 write(){ { echo "$head"; cat; } >main.tf; }
 in_lab(){ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -es; }
 plan(){ code=0; tofu plan -no-color -input=false -detailed-exitcode "$@" >plan.log 2>&1 || code=$?; }
-for i in 1 2 3 4 5 6 7 8 9 10; do if curl -s -o /dev/null --max-time 5 http://127.0.0.1:8771/v1/ready; then break; fi; sleep 1; done
+for i in $(seq 1 30); do if curl -s -o /dev/null --max-time 5 http://127.0.0.1:8771/v1/ready; then break; fi; sleep 1; done
 config 07 proposed 10m | write
 tofu apply -no-color -input=false -auto-approve >apply.log 2>&1 || { cat apply.log; exit 1; }
 tofu show -json | python3 -c 'import json,sys; v=json.load(sys.stdin)["values"]["root_module"]["resources"][0]["values"]; assert (v["address"],v["state"],v["drift"])==("192.0.2.50","proposed",[]),v'

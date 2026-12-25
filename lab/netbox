@@ -88,7 +88,7 @@ tls(){
  if [ "$1" = down ]; then kill "$(cat /run/nb-tls.pid)"; rm /run/nb-tls.pid; return; fi
  socat OPENSSL-LISTEN:8443,bind=127.0.0.1,reuseaddr,fork,cert=/run/zc/netbox-server.pem,verify=0 TCP4:127.0.0.1:8080 >/run/nb-tls.log 2>&1 &
  echo $! >/run/nb-tls.pid
- for i in 1 2 3 4 5; do if ss -Hltn 'sport = :8443' | grep -q .; then return; fi; sleep 1; done
+ for i in $(seq 1 30); do if ss -Hltn 'sport = :8443' | grep -q .; then return; fi; sleep 1; done
  exit 1
 }
 site(){

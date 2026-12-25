@@ -234,7 +234,7 @@ On another clean site, `./lab/bind-managed race` adds a rival record between zon
 
 zonectl can read the DNS Server and DHCP Server roles of a Windows server, compare them with the address plan and DNS answers, search them and export them. It never changes them. Device requests on such a site are refused.
 
-**Test status:** this reader was tested only against an imitation of a Windows server. The script follows Microsoft's published class documentation, and it has not run on a real server. Try it on a test server and compare the result with the DNS and DHCP consoles before you rely on it.
+**Test status:** this reader has never run on a real Windows server. The script follows Microsoft's published class documentation and was tested in PowerShell 7.4 on Linux with imitated DNS and DHCP commands. Windows PowerShell 5.1, which zonectl starts on the server, was not tested. Try it on a test server and compare the result with the DNS and DHCP consoles before you rely on it.
 
 It needs Windows Server 2019 or later with [the built-in OpenSSH server](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse).
 
@@ -252,6 +252,7 @@ What to expect:
 - **Query policies, extra zone scopes and WINS** can change answers for some clients. They are listed, and only the default zone scope is read.
 - **Record types** other than A, AAAA, PTR, CNAME, NS, MX, SRV, SOA and one-line TXT are listed without their values, and `zonectl unpack` leaves them out. Export those zones with the DNS console.
 - A reservation in use has no end time at Windows. zonectl says so instead of inventing one.
+- **Large zones:** the script has 20 seconds for both zones and the scope. In the test, 50,000 records took 15 seconds without the time that a real server needs to look them up. If it takes longer, zonectl says so and shows the site as unreadable.
 
 To leave Windows DNS, describe the new provider under [Move](#move-to-another-dns-provider). zonectl can compare and copy the zones. DHCP stays where it is. Run `./lab/windows-server` after a fresh `./lab/run managed` to rehearse the reader with the imitation.
 

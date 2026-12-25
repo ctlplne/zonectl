@@ -69,7 +69,7 @@ plan /run/approve8 '+6 seconds' '+14 seconds' >/dev/null
 kill "$(cat /run/api.pid)"
 sleep 18
 sh /lab/api
-for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
 until_is sched printer-08-001 missed 15
 sleep 6
 test "$(state printer-08-001)" = approved

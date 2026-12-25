@@ -3,7 +3,8 @@ package provider
 // Read-only support for the DNS Server and DHCP Server roles of Windows Server.
 // zonectl starts one fixed script over SSH as a restricted user and interprets
 // what it prints. The property names come from Microsoft's class documentation.
-// It was never run against a real Windows Server.
+// It ran in real PowerShell with imitated server commands (lab/windows-script),
+// and never on a real Windows Server.
 
 import (
 	"bytes"
@@ -42,7 +43,6 @@ var WindowsScript string
 
 const (
 	windowsCommand = `powershell.exe -NoProfile -NonInteractive -File "C:\Program Files\zonectl\zonectl-read.ps1"`
-	windowsWait    = 20 * time.Second
 	noEnd          = math.MaxUint32 // the end of a lease that has none
 )
 
@@ -190,6 +190,10 @@ func shorten(s string) string {
 	return s
 }
 
+// windowsWait leaves time to use the answer. What was read expires 30 seconds
+// after the start.
+var windowsWait = 20 * time.Second
+
 var dialSSH = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
 
 // run starts one command and returns what it wrote. The server must own the
@@ -251,6 +255,9 @@ func (w Windows) run(ctx context.Context, command string) (_ []byte, failed bool
 	err = session.Run(command)
 	if reply.left < 0 {
 		return nil, false, errors.New("the Windows reply is larger than zonectl accepts")
+	}
+	if err != nil && !time.Now().Before(deadline) {
+		return nil, false, fmt.Errorf("the Windows script needed more than %.0f seconds. The server is busy or a zone is too large for this reader", windowsWait.Seconds())
 	}
 	var exit *ssh.ExitError
 	if err != nil && (!errors.As(err, &exit) || reply.buf.Len() == 0) {

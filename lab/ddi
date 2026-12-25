@@ -44,7 +44,7 @@ product(){
  if [ "$1" = down ]; then kill "$(cat /run/ddi.pid)"; rm /run/ddi.pid; sleep 1; return; fi
  standin plan "$PRODUCT" /run/zc >/run/ddi.log 2>&1 &
  echo $! >/run/ddi.pid
- for i in 1 2 3 4 5; do if ss -Hltn 'sport = :8443' | grep -q .; then return; fi; sleep 1; done
+ for i in $(seq 1 30); do if ss -Hltn 'sport = :8443' | grep -q .; then return; fi; sleep 1; done
  cat /run/ddi.log; exit 1
 }
 site(){

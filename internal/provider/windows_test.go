@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -79,6 +81,7 @@ type windowsLab struct {
 	reply    windowsReply
 	raw      []byte // sent instead of reply if set
 	code     uint32
+	wait     time.Duration // before every answer
 	commands []string
 }
 
@@ -89,6 +92,7 @@ func newWindows(t *testing.T) *windowsLab {
 	l := &windowsLab{reply: sampleWindows()}
 	server := standin.Windows{User: `EXAMPLE\zonectl`, Key: key.PublicKey(), Host: host, Answer: func(cmd string) ([]byte, uint32) {
 		l.commands = append(l.commands, cmd)
+		time.Sleep(l.wait)
 		if l.raw != nil {
 			return l.raw, l.code
 		}
@@ -343,6 +347,75 @@ func TestWindowsZonesMoveAway(t *testing.T) {
 	}
 	if cmd := l.commands[len(l.commands)-1]; cmd != windowsCommand+" -Zones lab.test" {
 		t.Error(cmd)
+	}
+}
+
+// A server that takes too long is named as such, not as a missing script.
+func TestWindowsSlow(t *testing.T) {
+	before := windowsWait
+	windowsWait = 300 * time.Millisecond
+	t.Cleanup(func() { windowsWait = before })
+	l := newWindows(t)
+	l.wait = time.Second
+	s := l.config.collect(context.Background(), nil, nil)
+	if s.Complete(time.Now()) || len(s.Sources) != 4 || !strings.Contains(s.Sources[0].Problem, "needed more than") {
+		t.Error(s.Sources)
+	}
+}
+
+// What the script printed in real PowerShell, with imitated server commands.
+// lab/windows-script records it again after a change to the script.
+func TestWindowsRealPowerShell(t *testing.T) {
+	raw, err := os.ReadFile("testdata/windows-answer.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept struct {
+		Script string
+		Answer json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &kept); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprintf("%x", sha256.Sum256([]byte(WindowsScript))) != kept.Script {
+		t.Fatal("the script changed. Run lab/windows-script record")
+	}
+	l := newWindows(t)
+	l.raw = kept.Answer
+	s := l.config.collect(context.Background(), nil, nil)
+	for _, x := range s.Sources {
+		if x.Problem != "" {
+			t.Error(x.System, x.Problem)
+		}
+	}
+	got := map[string]string{}
+	for _, r := range s.Records {
+		got[r.Name+" "+r.Type] = strings.Join(r.Values, "|") + r.Policy
+	}
+	for name, want := range map[string]string{
+		"lab.test. SOA":                "ns.lab.test. admin.lab.test. 4000000000 900 600 86400 3600",
+		"lab.test. NS":                 "ns.lab.test.",
+		"lab.test. MX":                 "10 mail.lab.test.",
+		"plotter.lab.test. A":          "192.0.2.46",
+		"plotter.lab.test. AAAA":       "2001:db8::46",
+		"print.lab.test. CNAME":        "plotter.lab.test.",
+		"_ldap._tcp.lab.test. SRV":     "0 100 389 dc.lab.test.",
+		"note.lab.test. TXT":           `"say \"hi\" \\ B\195\188ro"`,
+		"46.2.0.192.in-addr.arpa. PTR": "plotter.lab.test.",
+		"odd.lab.test. TYPE65280":      "zonectl cannot read the values of this type from Windows DNS",
+	} {
+		if got[name] != want {
+			t.Errorf("%s: got %q, want %q", name, got[name], want)
+		}
+	}
+	d := s.Network
+	if !slices.Equal(d.Pools, []string{"192.0.2.50-192.0.2.59", "192.0.2.70-192.0.2.99"}) || d.Lifetime != 28800 || !d.DDNS ||
+		d.Options["routers"] != "192.0.2.1" || d.Options["domain-name-servers"] != "192.0.2.10, 192.0.2.11" ||
+		len(d.Reservations) != 1 || d.Reservations[0].Device != "02:00:00:00:00:46" || len(d.Classes) != 1 || len(d.Restricts) != 2 {
+		t.Errorf("%+v", d)
+	}
+	if len(d.Leases) != 3 || d.Leases[0].End != noEnd || d.Leases[1].End != 1798207200 || d.Leases[2].State != 1 || d.Leases[2].End != noEnd {
+		t.Errorf("%+v", d.Leases)
 	}
 }
 

@@ -43,7 +43,16 @@ function Moment($value) {
     return Number ([Math]::Floor((([DateTime]$value).ToUniversalTime() - $zero).TotalSeconds))
 }
 function Join-List($items) { return '[' + ((@($items) | Where-Object { $null -ne $_ }) -join ',') + ']' }
-function Texts($items) { return Join-List @(@($items) | Where-Object { $null -ne $_ } | ForEach-Object { Text $_ }) }
+# A zone can have very many records, so this avoids pipelines, which are slow.
+function Texts($items) {
+    $out = ''
+    foreach ($item in @($items)) {
+        if ($null -eq $item) { continue }
+        if ($out -ne '') { $out += ',' }
+        $out += Text $item
+    }
+    return '[' + $out + ']'
+}
 # A property that an older server does not have reads as empty.
 function Get-Part($object, $name) {
     if ($null -eq $object) { return $null }
@@ -81,13 +90,21 @@ function Read-Zone($name) {
             Where-Object { $null -ne $_ -and $_.IsEnabled } | ForEach-Object { $_.Name })
     }
     $records = New-Object System.Collections.Generic.List[string]
+    $known = @{}   # the lifetimes seen so far, as text
     foreach ($r in @(Get-DnsServerResourceRecord -ZoneName $name)) {
         if ($null -eq $r) { continue }
         $type = ([string]$r.RecordType).ToUpperInvariant()
         if ($type -eq 'TEXT') { $type = 'TXT' }   # the class documentation uses this name
         if ($type -eq 'UNKNOWN') { $type = 'TYPE' + [string](Get-Part $r 'Type') }
-        $records.Add('{"Name":' + (Text $r.HostName) + ',"Type":' + (Text $type) + ',"TTL":' + (Seconds $r.TimeToLive) +
-            ',"Stamp":' + (Moment $r.Timestamp) + ',"Data":' + (Read-Data $type $r.RecordData) + '}')
+        $life = $r.TimeToLive
+        if ($null -eq $life) { $ttl = '0' } else {
+            $ttl = $known[$life]
+            if ($null -eq $ttl) { $ttl = Seconds $life; $known[$life] = $ttl }
+        }
+        $stamp = $r.Timestamp
+        if ($null -eq $stamp) { $stamp = '0' } else { $stamp = Moment $stamp }
+        $records.Add('{"Name":' + (Text $r.HostName) + ',"Type":' + (Text $type) + ',"TTL":' + $ttl +
+            ',"Stamp":' + $stamp + ',"Data":' + (Read-Data $type $r.RecordData) + '}')
     }
     return '{"Name":' + (Text $name) + ',"Type":' + (Text $zone.ZoneType) + ',"Integrated":' + (Flag $zone.IsDsIntegrated) +
         ',"Signed":' + (Flag $zone.IsSigned) + ',"Paused":' + (Flag $zone.IsPaused) + ',"Shutdown":' + (Flag $zone.IsShutdown) +

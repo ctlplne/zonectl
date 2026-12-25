@@ -1,0 +1,35 @@
+#!/bin/sh
+# Runs the Windows reader script in real PowerShell, against imitations of the
+# Windows commands. It needs no lab and has no network. The image is not pulled:
+# docker pull mcr.microsoft.com/powershell:lts-7.4-azurelinux-3.0-arm64
+# With "record" it renews the answer that the Go tests read.
+set -eu
+cd "$(dirname "$0")/.."
+image=mcr.microsoft.com/powershell@sha256:6a2503cac1562246de42c16a2795c485aac96c3f1ecab4c3777207083145e7b3
+script=internal/provider/windows/zonectl-read.ps1
+kept=internal/provider/testdata/windows-answer.json
+work=$(mktemp -d build/powershell-XXXXXX)
+trap 'rm -r "${work:?}"' EXIT
+read_as(){ # the arguments that zonectl passes
+ docker run --rm --pull never --network none --read-only --tmpfs /tmp --cap-drop ALL --user 65534:65534 -e HOME=/tmp -e POWERSHELL_TELEMETRY_OPTOUT=1 -e PSModulePath=/modules \
+  -v "$PWD/lab/powershell:/modules:ro" -v "$PWD/$script:/zonectl-read.ps1:ro" "$image" pwsh -NoProfile -NonInteractive -File /zonectl-read.ps1 "$@"
+}
+read_as -Zones lab.test,2.0.192.in-addr.arpa -Scope 192.0.2.0 >"$work/full"
+jq --arg script "$(shasum -a 256 "$script" | cut -d' ' -f1)" '.System="imitation"|{Script:$script,Answer:.}' "$work/full" >"$work/kept"
+if [ "${1:-}" = record ]; then mkdir -p "$(dirname "$kept")"; cp "$work/kept" "$kept"; fi
+if ! cmp "$work/kept" "$kept"; then echo 'the script answers differently now. Run lab/windows-script record'; exit 1; fi
+if LC_ALL=C grep -q '[^ -~]' "$work/full"; then echo 'the answer is not plain ASCII'; exit 1; fi
+echo "PASS the script ran in PowerShell and answered for two zones and one scope"
+# A failure is one JSON object with its reason, and the exit code 1.
+code=0; read_as -Zones missing.test >"$work/missing" || code=$?
+test "$code" = 1
+jq -e '.Problem|test("missing.test was not found")' "$work/missing" >/dev/null
+code=0; read_as -Zones 'lab.test;x' >"$work/refused" || code=$?
+test "$code" = 1
+jq -e '.Problem=="unexpected zone name"' "$work/refused" >/dev/null
+echo 'PASS an unknown zone and a strange argument fail with a reason'
+start=$(date +%s); read_as -Zones big.test >"$work/big"; took=$(($(date +%s)-start))
+test "$(jq '.Zones[0].Records|length' "$work/big")" = 50002
+# Fetching the records on a real server takes time of its own, so this is only a floor.
+if [ "$took" -ge 20 ]; then echo "50000 records took $took s, and zonectl waits 20 s. Repeat on a quiet computer"; exit 1; fi
+echo "PASS 50000 records in $took s, start of PowerShell and the imitation included. zonectl waits 20 s"

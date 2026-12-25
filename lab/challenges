@@ -10,7 +10,7 @@ docker exec -i "$server" sh -es <<'INNER'
 umask 077
 export ZONECTL_TOKEN_FILE=/run/zc/netops
 as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
-restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
 refused(){ want=$1; shift; if "$@" >/run/x 2>&1; then echo "accepted: $*"; exit 1; fi; grep -q "$want" /run/x || { cat /run/x; exit 1; }; }
 python3 - <<'PY'
 import datetime,hashlib,json,secrets

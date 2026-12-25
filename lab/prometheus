@@ -55,9 +55,13 @@ await(){
  for i in $(seq 1 45);do now=$(firing); if [ "$now" = "$1" ];then return;fi;sleep 1;done
  echo "expected $1, got $now"; curl -s http://127.0.0.1:9090/api/v1/targets | jq -c '.data.activeTargets[]|[.health,.lastError]'; exit 1
 }
-test "$(ss -Hltn | awk '{print $4}' | grep ':9090$')" = 127.0.0.1:9090
-for i in $(seq 1 30);do if [ "$(prom 'up{job="zonectl"}' | jq -r '.data.result[0].value[1]' 2>/dev/null)" = 1 ];then break;fi;sleep 1;done
-test "$(prom 'zonectl_devices{site="bench"}' | jq -r '.data.result[0].value[1]')" = 1
+# A busy computer can take a while to start Prometheus.
+listening(){ ss -Hltn 'sport = :9090' | awk '{print $4}' | sort -u; }
+for i in $(seq 1 60);do if [ -n "$(listening)" ];then break;fi;sleep 1;done
+if [ "$(listening)" != 127.0.0.1:9090 ];then echo "Prometheus must listen on 127.0.0.1:9090 alone, got: $(listening)";exit 1;fi
+devices(){ prom 'zonectl_devices{site="bench"}' | jq -r '.data.result[0].value[1]' 2>/dev/null; }
+for i in $(seq 1 60);do if [ "$(devices)" = 1 ];then break;fi;sleep 1;done
+if [ "$(devices)" != 1 ];then echo 'Prometheus did not read zonectl:';curl -s http://127.0.0.1:9090/api/v1/targets | jq -c '.data.activeTargets[]|[.health,.lastError]';exit 1;fi
 await '[]'
 # Every value and label that Prometheus stored, not only the page it read.
 curl -s --data-urlencode 'match[]={job="zonectl"}' http://127.0.0.1:9090/api/v1/series >/run/series

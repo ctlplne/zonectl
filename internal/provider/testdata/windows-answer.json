@@ -1,0 +1,270 @@
+{
+  "Script": "56db7549812c178a19a34f127e91636165f754adeaa7bbb8590e6a09e621c585",
+  "Answer": {
+    "Format": "zonectl.windows/1",
+    "System": "imitation",
+    "Zones": [
+      {
+        "Name": "lab.test",
+        "Type": "Primary",
+        "Integrated": true,
+        "Signed": false,
+        "Paused": false,
+        "Shutdown": false,
+        "Wins": false,
+        "Updates": "Secure",
+        "Scopes": [
+          "lab.test",
+          "branch"
+        ],
+        "Policies": [
+          "branch first"
+        ],
+        "Records": [
+          {
+            "Name": "@",
+            "Type": "SOA",
+            "TTL": 3600,
+            "Stamp": 0,
+            "Data": [
+              "ns.lab.test.",
+              "admin.lab.test.",
+              "4000000000",
+              "900",
+              "600",
+              "86400",
+              "3600"
+            ]
+          },
+          {
+            "Name": "@",
+            "Type": "NS",
+            "TTL": 3600,
+            "Stamp": 0,
+            "Data": [
+              "ns.lab.test."
+            ]
+          },
+          {
+            "Name": "ns",
+            "Type": "A",
+            "TTL": 3600,
+            "Stamp": 0,
+            "Data": [
+              "192.0.2.10"
+            ]
+          },
+          {
+            "Name": "plotter",
+            "Type": "A",
+            "TTL": 1200,
+            "Stamp": 1798178400,
+            "Data": [
+              "192.0.2.46"
+            ]
+          },
+          {
+            "Name": "plotter",
+            "Type": "AAAA",
+            "TTL": 1200,
+            "Stamp": 0,
+            "Data": [
+              "2001:db8::46"
+            ]
+          },
+          {
+            "Name": "print",
+            "Type": "CNAME",
+            "TTL": 300,
+            "Stamp": 0,
+            "Data": [
+              "plotter.lab.test."
+            ]
+          },
+          {
+            "Name": "@",
+            "Type": "MX",
+            "TTL": 3600,
+            "Stamp": 0,
+            "Data": [
+              "10",
+              "mail.lab.test."
+            ]
+          },
+          {
+            "Name": "_ldap._tcp",
+            "Type": "SRV",
+            "TTL": 600,
+            "Stamp": 0,
+            "Data": [
+              "0",
+              "100",
+              "389",
+              "dc.lab.test."
+            ]
+          },
+          {
+            "Name": "note",
+            "Type": "TXT",
+            "TTL": 60,
+            "Stamp": 0,
+            "Data": [
+              "say \"hi\" \\ Büro"
+            ]
+          },
+          {
+            "Name": "odd",
+            "Type": "TYPE65280",
+            "TTL": 60,
+            "Stamp": 0,
+            "Data": []
+          }
+        ]
+      },
+      {
+        "Name": "2.0.192.in-addr.arpa",
+        "Type": "Primary",
+        "Integrated": true,
+        "Signed": false,
+        "Paused": false,
+        "Shutdown": false,
+        "Wins": false,
+        "Updates": "Secure",
+        "Scopes": [],
+        "Policies": [],
+        "Records": [
+          {
+            "Name": "@",
+            "Type": "SOA",
+            "TTL": 3600,
+            "Stamp": 0,
+            "Data": [
+              "ns.lab.test.",
+              "admin.lab.test.",
+              "4000000000",
+              "900",
+              "600",
+              "86400",
+              "3600"
+            ]
+          },
+          {
+            "Name": "@",
+            "Type": "NS",
+            "TTL": 3600,
+            "Stamp": 0,
+            "Data": [
+              "ns.lab.test."
+            ]
+          },
+          {
+            "Name": "46",
+            "Type": "PTR",
+            "TTL": 1200,
+            "Stamp": 0,
+            "Data": [
+              "plotter.lab.test."
+            ]
+          }
+        ]
+      }
+    ],
+    "Scope": {
+      "ID": "192.0.2.0",
+      "Mask": "255.255.255.0",
+      "First": "192.0.2.50",
+      "Last": "192.0.2.99",
+      "State": "Active",
+      "Lease": 28800,
+      "Superscope": "",
+      "UsesPolicies": true,
+      "Policies": [
+        "phones"
+      ],
+      "Exclusions": [
+        [
+          "192.0.2.60",
+          "192.0.2.69"
+        ]
+      ],
+      "Reservations": [
+        {
+          "IP": "192.0.2.46",
+          "Client": "02-00-00-00-00-46",
+          "Name": "plotter.lab.test",
+          "Type": "Both"
+        }
+      ],
+      "Leases": [
+        {
+          "IP": "192.0.2.46",
+          "Client": "02-00-00-00-00-46",
+          "Name": "plotter.lab.test",
+          "State": "ActiveReservation",
+          "Ends": 0
+        },
+        {
+          "IP": "192.0.2.50",
+          "Client": "02-00-00-00-00-50",
+          "Name": "laptop.lab.test",
+          "State": "Active",
+          "Ends": 1798207200
+        },
+        {
+          "IP": "192.0.2.51",
+          "Client": "ff-01-02",
+          "Name": "",
+          "State": "Declined",
+          "Ends": 0
+        }
+      ],
+      "ServerOptions": [
+        {
+          "ID": 6,
+          "Policy": "",
+          "Class": "",
+          "Value": [
+            "192.0.2.10",
+            "192.0.2.11"
+          ]
+        }
+      ],
+      "ScopeOptions": [
+        {
+          "ID": 3,
+          "Policy": "",
+          "Class": "",
+          "Value": [
+            "192.0.2.1"
+          ]
+        },
+        {
+          "ID": 51,
+          "Policy": "",
+          "Class": "",
+          "Value": [
+            "28800"
+          ]
+        },
+        {
+          "ID": 66,
+          "Policy": "phones",
+          "Class": "",
+          "Value": [
+            "192.0.2.7"
+          ]
+        }
+      ],
+      "Updates": "OnClientRequest",
+      "AllowList": false,
+      "DenyList": true,
+      "Failover": {
+        "Name": "pair",
+        "Partner": "dhcp2.lab.test",
+        "Mode": "HotStandby",
+        "State": "Normal"
+      }
+    },
+    "Problem": ""
+  }
+}

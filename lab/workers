@@ -51,7 +51,7 @@ openssl rand -hex 24 | tr -d '\n' >/run/pki/password
 printf "ALTER ROLE worker_bench PASSWORD '%s';\n" "$(cat /run/pki/password)" | sql
 chown zonectl_runtime /run/zc /run/zc/config
 sh /lab/api
-for i in 1 2 3 4 5 6 7 8; do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
 export ZONECTL_TOKEN_FILE=/run/zc/netops
 if zonectl refresh /lab/plan.csv >/run/x 2>&1; then exit 1; fi
 grep -q 'not connected' /run/x
