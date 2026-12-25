@@ -210,7 +210,11 @@ func (r *remote) fetch(ctx context.Context, path string, query url.Values, out a
 	return true, nil
 }
 
-const externalPage = 100
+// Larger imports were not tried, because these products were only imitated.
+const (
+	externalPage       = 100
+	maxExternalObjects = 2000
+)
 
 // ---- Infoblox NIOS WAPI
 
@@ -250,7 +254,7 @@ func wapiAll[T any](ctx context.Context, r *remote, object string, query url.Val
 		if page.Next == "" {
 			return out, nil
 		}
-		if seen[page.Next] || len(out) > maxNetBoxObjects {
+		if seen[page.Next] || len(out) > maxExternalObjects {
 			return nil, errors.New("invalid Infoblox response")
 		}
 		seen[page.Next] = true
@@ -436,7 +440,7 @@ func bluecatAll[T any](ctx context.Context, r *remote, path, filter string) ([]T
 		if len(page.Data) == 0 {
 			return out, nil
 		}
-		if len(out) > maxNetBoxObjects {
+		if len(out) > maxExternalObjects {
 			return nil, errors.New("BlueCat result exceeds the read limit")
 		}
 	}
@@ -517,7 +521,7 @@ func solidAll[T any](ctx context.Context, r *remote, service, where, order strin
 		if len(page) == 0 {
 			return out, nil
 		}
-		if len(out) > maxNetBoxObjects {
+		if len(out) > maxExternalObjects {
 			return nil, errors.New("EfficientIP result exceeds the read limit")
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 const netboxToken = "synthetic-netbox-token-000000000000000000"
 
 type netboxStub struct {
+	lock    sync.Mutex // several pages are read at once
 	objects map[string][]map[string]any
 	tamper  func(path string, offset int, reply map[string]any)
 	methods map[string]int
@@ -57,7 +59,17 @@ func newStub() *netboxStub {
 		"dcim/interfaces/":      {port(1, "02:00:00:00:00:45")},
 	}}
 }
+
+// answer changes what the server says from now on. A read that was given up can
+// still be on its way.
+func (n *netboxStub) answer(tamper func(string, int, map[string]any)) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	n.tamper = tamper
+}
 func (n *netboxStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
 	n.methods[r.Method]++
 	n.auth = append(n.auth, r.Header.Get("Authorization"))
 	path := strings.TrimPrefix(r.URL.Path, "/api/")
@@ -76,7 +88,8 @@ func (n *netboxStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	all := n.objects[key]
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	end := min(offset+limit, len(all))
+	// An administrator can set NetBox to send fewer objects than asked for.
+	end := min(offset+min(limit, 100), len(all))
 	reply := map[string]any{"count": len(all), "next": "http://198.51.100.1/steal", "results": all[min(offset, end):end]}
 	if n.tamper != nil {
 		n.tamper(path, offset, reply)
@@ -253,11 +266,47 @@ func TestNetBoxPagesAndPartialReads(t *testing.T) {
 			}
 		},
 	} {
-		stub.tamper = tamper
+		stub.answer(tamper)
 		got, err := c.ReadPlan(context.Background(), ddi.Range{})
 		if err == nil || got.Source.Problem == "" || len(got.Rows)+len(got.Occupied) != 0 || got.Revision != "" {
 			t.Fatal("accepted", name, err)
 		}
+	}
+}
+
+// The first real problem must be reported, not that the other reads stopped.
+func TestNetBoxReadsStopTogether(t *testing.T) {
+	stub := newStub()
+	for i := 1; i <= 6000; i++ { // 60 pages
+		stub.objects["ipam/ip-addresses/"] = append(stub.objects["ipam/ip-addresses/"], ipRecord(1000+i, fmt.Sprintf("192.0.%d.%d/20", i>>8, i&255), "", nil, nil))
+	}
+	served := 0
+	stub.answer(func(path string, offset int, reply map[string]any) {
+		if path == "ipam/ip-addresses/" {
+			served++
+			if offset == 300 {
+				reply["count"] = "many"
+			}
+		}
+	})
+	srv := httptest.NewServer(stub)
+	defer srv.Close()
+	c := netboxSite(t, srv.URL)
+	if _, err := c.ReadPlan(context.Background(), ddi.Range{}); err == nil || err.Error() != "invalid NetBox response" {
+		t.Fatal(err)
+	}
+	stub.lock.Lock()
+	if served > 40 {
+		t.Error("went on after the failure", served)
+	}
+	stub.lock.Unlock()
+	stub.answer(func(path string, _ int, reply map[string]any) {
+		if path == "ipam/ip-addresses/" {
+			reply["count"] = maxNetBoxObjects + 1
+		}
+	})
+	if _, err := c.ReadPlan(context.Background(), ddi.Range{}); err == nil || err.Error() != "NetBox lists 10001 objects at ipam/ip-addresses, and zonectl reads up to 10000" {
+		t.Fatal(err)
 	}
 }
 
@@ -288,12 +337,12 @@ func TestNetBoxEditsBetweenPages(t *testing.T) {
 	} {
 		stub, c := fresh()
 		done := false
-		stub.tamper = func(path string, offset int, _ map[string]any) {
+		stub.answer(func(path string, offset int, _ map[string]any) {
 			if path == "ipam/ip-addresses/" && offset == 0 && !done {
 				done = true
 				edit(stub) // after this page was put together
 			}
-		}
+		})
 		if _, err := c.ReadPlan(context.Background(), ddi.Range{}); err == nil || err.Error() != "NetBox changed during the read" {
 			t.Fatal(name, err)
 		}
@@ -309,7 +358,11 @@ func TestNetBoxRangesAcrossTheBorder(t *testing.T) {
 	span := func(id int, from, to string) map[string]any {
 		return map[string]any{"id": id, "start_address": from, "end_address": to, "vrf": nil, "status": map[string]any{"value": "active"}}
 	}
-	stub.objects["ipam/ip-ranges/"] = []map[string]any{span(1, "192.0.1.250/16", "192.0.2.5/16"), span(2, "192.0.2.250/16", "192.0.3.9/16"), span(3, "198.18.0.1/24", "198.18.0.9/24"), span(4, "192.0.2.100/24", "192.0.2.149/24")}
+	// The routing table holds many more ranges than one site has addresses.
+	for i := range 2500 {
+		stub.objects["ipam/ip-ranges/"] = append(stub.objects["ipam/ip-ranges/"], span(100+i, fmt.Sprintf("10.%d.%d.10/24", i>>8, i&255), fmt.Sprintf("10.%d.%d.20/24", i>>8, i&255)))
+	}
+	stub.objects["ipam/ip-ranges/"] = append(stub.objects["ipam/ip-ranges/"], []map[string]any{span(1, "192.0.1.250/16", "192.0.2.5/16"), span(2, "192.0.2.250/16", "192.0.3.9/16"), span(3, "198.18.0.1/24", "198.18.0.9/24"), span(4, "192.0.2.100/24", "192.0.2.149/24")}...)
 	iface := port(1, "02:00:00:00:00:45")
 	iface["mac_addresses"] = []any{ref(1, "a"), ref(2, "b")}
 	stub.objects["dcim/interfaces/"] = []map[string]any{iface}

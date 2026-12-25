@@ -36,7 +36,7 @@ IPRange.objects.create(start_address=IPNetwork('192.0.2.100/24'), end_address=IP
 IPRange.objects.create(start_address=IPNetwork('192.0.1.250/16'), end_address=IPNetwork('192.0.2.5/16'), status='active')
 # The same addresses in another VRF are a different network.
 IPAddress.objects.create(address='192.0.2.54/24', vrf=other, dns_name='printer-07.lab.test', status='active')
-# Enough records for a second result page.
+# Enough records for three result pages of 50.
 for n in range(150, 255):
     IPAddress.objects.create(address=f'192.0.2.{n}/24', status='active')
 

@@ -23,7 +23,7 @@ async function run(){
   await read.focus()
   await page.keyboard.press('Enter')
   const status=page.locator('#netbox-status')
-  await status.filter({hasText:/1 devices, 109 held/}).waitFor()
+  await status.filter({hasText:/1 devices, 110 held/}).waitFor()
   assert.match(await page.locator('#netbox-held').innerText(),/192\.0\.2\.52 - 192\.0\.2\.53/)
   assert.match(await page.locator('#netbox-held').innerText(),/no visible interface with a primary unicast MAC/)
   assert.match(await page.locator('#netbox-rows').innerText(),/plotter\.lab\.test\.[\s\S]*description/)

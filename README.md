@@ -281,6 +281,8 @@ zonectl plan revision.json
 
 Saving reads NetBox again and stops if anything changed after your review. While NetBox owns the plan, you can preview a CSV but cannot save one.
 
+The site's prefix can hold up to 10,000 addresses, and the routing table up to 20,000 ranges. The whole read has to end within 30 seconds. zonectl asks for four pages at a time. On a very busy laptop, NetBox 4.4.5 with 15,000 ranges needed 9 to 12 seconds for 2,000 devices, 14 to 36 for 5,000 and 26 to 35 for 10,000. A read that takes too long or finds too much is refused as a whole, and never shortened.
+
 Requests, approvals and the first write of a change each read NetBox again. If NetBox is unreachable or differs from the saved plan, zonectl stops before changing anything. Read and save the plan again to continue. A pending change stays valid unless the edit takes its address, name or device. A change that has already started can finish without NetBox. After verification the new device appears as **claim missing** until someone records it in NetBox.
 
 Export works without NetBox. It contains the last saved read, the NetBox record IDs and every held record. It has the values of the fields in `Keep`. Other values stay in NetBox.
@@ -300,7 +302,7 @@ These imports follow the same rules as NetBox. The product owns the plan, zonect
 - `OwnerField` is the extensible attribute, user-defined field or class parameter that holds the owner.
 - `CredentialFile` holds `{"Username": "...", "Password": "..."}` for a read-only account. zonectl sends only GET requests, plus one POST to sign in to BlueCat.
 
-zonectl reads the network twice and stops if the two reads differ. It holds any state it does not recognize.
+zonectl reads the network twice and stops if the two reads differ. It holds any state it does not recognize, and it reads up to 2,000 records of each kind.
 
 Run `./lab/ddi infoblox`, `bluecat` or `efficientip` after a fresh `./lab/run managed` to rehearse a device change and the exit from the product with an imitation.
 
