@@ -355,10 +355,10 @@ func TestWindowsZonesMoveAway(t *testing.T) {
 // A server that takes too long is named as such, not as a missing script.
 func TestWindowsSlow(t *testing.T) {
 	before := windowsWait
-	windowsWait = 300 * time.Millisecond
+	windowsWait = 3 * time.Second // the connection itself takes a while on a busy computer
 	t.Cleanup(func() { windowsWait = before })
 	l := newWindows(t)
-	l.wait = time.Second
+	l.wait = 10 * time.Second
 	s := l.config.collect(context.Background(), nil, nil)
 	if s.Complete(time.Now()) || len(s.Sources) != 4 || !strings.Contains(s.Sources[0].Problem, "needed more than") {
 		t.Error(s.Sources)

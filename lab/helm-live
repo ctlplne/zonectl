@@ -326,7 +326,7 @@ await
 kept=$(history)
 begin=$(date +%s)
 docker kill "$other" >/dev/null
-for i in $(seq 1 600); do if [ "$(where)" = "$data" ] && z netops ready 2>/dev/null | grep -qx '"ready"'; then break; fi; sleep 1; done
+for i in $(seq 1 600); do if [ "$(where)" = "$data" ] && k exec "$(pod)" -- /usr/bin/zonectl ready 2>/dev/null </dev/null | grep -qx '"ready"'; then break; fi; sleep 1; done
 test "$(where)" = "$data"
 took=$(( $(date +%s)-begin ))
 await
