@@ -19,6 +19,14 @@ type Bundle struct {
 	Ownership  []store.Work
 	History    []store.Event
 	Exceptions []string
+	// NetworkPlan is part of the export of the site that looks after it.
+	NetworkPlan *networkExport `json:",omitempty"`
+}
+
+type networkExport struct {
+	Name     string
+	Entries  []ddi.Block
+	Requests []ddi.NetChange
 }
 
 func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
@@ -116,5 +124,18 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		}
 		return nil
 	})
-	return bundle, err
+	if err != nil || s.Networks == "" {
+		return bundle, err
+	}
+	st, err := s.readNetworks(ctx)
+	if err != nil {
+		return bundle, err
+	}
+	bundle.NetworkPlan = &networkExport{s.Networks, st.plan.Blocks(), st.changes}
+	for _, c := range st.changes {
+		if c.State == "proposed" {
+			bundle.Exceptions = append(bundle.Exceptions, "The request "+c.ID+" to change the network plan is not decided. networks.csv does not contain it.")
+		}
+	}
+	return bundle, nil
 }

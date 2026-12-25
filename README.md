@@ -371,6 +371,104 @@ An operator can replace Block with `site` or `delegated`. The two live buttons u
 
 Run `./lab/capacity` after `./lab/run routed` and `./lab/dual` for live CLI, API and browser checks. This exercise briefly disconnects the read adapters and verifies that neither estimate treats a missing response as an empty pool.
 
+## Plan networks and VLANs
+
+The network plan lists every network of your organization: its routing domain, VLAN, owner, custom fields, and who may divide it. It states what should be. It does not configure DNS, DHCP servers, switches or routers. If NetBox or another product already owns your networks, leave this off.
+
+One site looks after the plan of a tenant. Add this to its profile and restart:
+
+```json
+"Networks": "main"
+```
+
+Operators of that site ask for changes anywhere in the plan, approvers decide about them, and both see all of it. The other users of the site see what is handed to them. The plan belongs to the tenant, so you can later move this setting to another site. Older versions of zonectl refuse a profile with this setting.
+
+### The four kinds of entries
+
+| Kind | Meaning |
+| --- | --- |
+| `domain` | A routing domain, also called a VRF. It has no prefix. The same addresses may exist in another routing domain. |
+| `container` | Space that is divided further, such as 10.20.0.0/16. |
+| `network` | One network with devices. Nothing is divided inside it. |
+| `reserved` | Space that nobody may use. |
+
+A VLAN number belongs to a **VLAN group**, which is the set of switches where it is valid. One VLAN can carry several networks, but never networks of two routing domains.
+
+### Load a spreadsheet
+
+Save your spreadsheet as CSV with the columns you have, in any order. Only `domain` and `prefix` are required. See [the example](examples/networks.csv).
+
+| Column | Use |
+| --- | --- |
+| `domain`, `prefix`, `kind` | The entry. Without a kind, an entry with others inside it becomes a container. |
+| `name`, `owner`, `note` | Text for people. |
+| `vlan`, `group` | VLAN number and VLAN group. |
+| `team`, `reviewers` | Who may ask for changes inside a container, and who may approve them. |
+| `fields` | Your own fields, such as `room=B2 \| cost-center=4711`. A column named `field.room` works too. |
+| `action`, `length` | See below. Without an action, a line sets the entry as written. |
+
+Separate several people or fields with `|`. An empty cell means no value, and in an `edit` line it keeps the current one. A hyphen clears a value.
+
+```sh
+zonectl network check networks.csv
+zonectl network ask net-2027-001 "Load our spreadsheet" networks.csv
+zonectl networks
+```
+
+One sheet has up to 5,000 lines and 900 KB. Load a larger plan in parts, with the containers first.
+
+**Check** shows what would change and stores nothing. **Ask** stores a request. Another person then approves exactly that request, with `zonectl network approve ID REVISION` or in the console under **Network plan**. The approval changes the plan in one step or not at all.
+
+### Change the plan
+
+The same sheet makes every other change. The console offers the actions as a form.
+
+| Action | Example line | Result |
+| --- | --- | --- |
+| `next` | `next,office,198.18.0.0/16,26` | Takes the next free /26. zonectl uses the smallest gap that fits, so large ones stay whole. |
+| `split` | `split,office,192.0.2.0/24,25` | Replaces a network by equal parts that keep its details. Entries inside a container move into the right part. |
+| `merge` | `merge,office,192.0.2.0/24,` | Replaces the parts of a network by the whole. The parts must fill it completely. |
+| `add`, `edit`, `remove` | `edit,office,192.0.2.0/24,` | Adds an entry, changes the filled columns, or removes an entry that holds nothing. |
+
+These lines belong under the header `action,domain,prefix,length`. The networks in an open request are kept for it, so two people never get the same one.
+
+Before a request and again before its approval, zonectl reads every site whose network would change. It refuses the change if a device would end up in no network, or on the first or last address of a new one, or if the site cannot be read. The request also names pools that cross a new border and parts without a router. After an approval, change the DHCP server and the site profiles yourself. Until then the plan shows the difference under its findings.
+
+### Hand a container to a team
+
+Name people in `team` and `reviewers` by the user ID that the console shows after they sign in, or a whole group of your [sign-in service](#sign-in-with-your-organization) as `group:NAME`. They need an account at the site that looks after the plan. A team sees its container and what lies inside, and can ask for changes inside it, but not of the container itself. Its reviewers approve them. Nobody approves their own request. The operators and approvers of the site keep their rights.
+
+### Find a network
+
+`zonectl networks 10.20.0.7` lists every entry that holds this address. A prefix, `"vlan 20"`, an owner, a user or any other text works too, also in the console.
+
+`zonectl network sheet` prints the plan as a sheet that sets the same entries again. The export of the site that looks after the plan contains it with every request, and `zonectl unpack` writes it as `networks.csv`. After you restore an old backup of zonectl, compare the plan with your last sheet.
+
+Run `./lab/networks` after a fresh `./lab/run managed`, `./lab/execute`, `./lab/client printer` and `./lab/attest` to rehearse all of this and the next section with live devices.
+
+## Rehearse a new address range
+
+An operator can see what it would mean to give a site another network, before anything changes:
+
+```sh
+zonectl renumber 198.51.100.0/24
+```
+
+The console has the same under **Rehearse a new address range**. zonectl reads the site and, if another site already serves the new network, that one too. The result shows:
+
+- the new address of each device with a fixed one. It keeps the last part of the address where it can, and says why where it cannot
+- whether the pools of the new network have room for the other devices
+- every record that names the old network, also in the zones of other sites and in texts such as SPF
+- DHCP options of any site that name an old address
+- whether devices can still renew after the move, or the DHCP server needs its own address in the new network
+- the order of the work, and how long clients and caches can keep the old values
+
+Nothing is changed or reserved. Run it again during the move. It then shows which devices have moved, and which leases and records are left. When none is left, you can remove the old network.
+
+It sees only what these services hold. It cannot find an address that someone typed into a device, a firewall or a program. Set up the new network as a site of zonectl first, or the result cannot be complete. It searches the other sites in their last saved observations. If one of them has none, or you have no role there, the result says so and is not ready.
+
+zonectl has no single step that moves a device it manages. Retire the device at the old site and request it at the new one. It is released only after its lease and all cached answers have ended, so its name has no address during that time. The rehearsal says how long that can take. Until then the new site refuses the device.
+
 ## Request and review
 
 In a fresh lab, run `./lab/proposals` then `./lab/browser proposals`. The fixture delegates .50–.59 outside the .100–.149 dynamic pool. A developer submits the hostname, device MAC, owner, reason and retirement date. In **Device changes**, expand the proposal to see previous and proposed values, recovery actions and revision. Sign in as the separate reviewer and select **Approve this revision**. Approval records a decision and leaves provider execution pending.
@@ -677,6 +775,7 @@ zonectl unpack export.json leaving
 | `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. |
 | `kea-dhcp4.json` or `kea-dhcp6.json` | The subnet with its pools, options, timers and reservations. Add the interfaces, lease database, control socket and hooks. |
 | `plan.csv` | The address plan in the format that zonectl reads. |
+| `networks.csv` | Only from the site that looks after the [network plan](#plan-networks-and-vlans). `zonectl network check` reads it again. A text that a spreadsheet would run as a formula starts with an apostrophe, which zonectl removes when it reads the file. |
 | `source-records.csv` | Only if another product owned the plan. Every record with its identifier, the addresses it held and the names of fields that were not read. Keep held addresses out of a new site's reservation range, because `plan.csv` cannot hold them. A text that a spreadsheet would run as a formula starts with an apostrophe here. The other files keep every value as it is, so import their columns as text if you open them in a spreadsheet. |
 | `netbox/NN-NAME.csv` | Files for the import pages of NetBox 4. Import them in the order of their numbers. IPv4 only. |
 

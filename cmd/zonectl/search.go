@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -63,30 +62,6 @@ func matcher(query string) func(inventoryEntry) bool {
 		}
 		return false
 	}
-}
-
-func ptrAddress(owner string) string {
-	if digits, ok := strings.CutSuffix(owner, ".ip6.arpa."); ok {
-		parts := strings.Split(digits, ".")
-		slices.Reverse(parts)
-		text := strings.Join(parts, "")
-		if raw, err := hex.DecodeString(text); err == nil && len(raw) == 16 && len(parts) == 32 {
-			ip, _ := netip.AddrFromSlice(raw)
-			return ip.String()
-		}
-		return ""
-	}
-	reversed, ok := strings.CutSuffix(owner, ".in-addr.arpa.")
-	if !ok {
-		return ""
-	}
-	parts := strings.Split(reversed, ".")
-	slices.Reverse(parts)
-	ip, err := netip.ParseAddr(strings.Join(parts, "."))
-	if err != nil || !ip.Is4() {
-		return ""
-	}
-	return ip.String()
 }
 
 // Use only direct name, MAC or address links. A relation is a reason to
@@ -193,7 +168,7 @@ func inventoryEntries(s ddi.Snapshot, jobs []store.Work, now time.Time) []invent
 				a := ddi.Assignment{Address: v, Name: r.Name}
 				d := detail
 				if r.Type == "PTR" {
-					a.Address = ptrAddress(r.Name)
+					a.Address = ddi.ReverseAddress(r.Name)
 					a.Name = v
 					d += " · " + r.Name
 				}

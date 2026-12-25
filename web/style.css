@@ -39,5 +39,11 @@ th{background:#e4eeeb;font-size:.9rem}pre{overflow:auto}summary{cursor:pointer}
 @media(max-width:650px){#capacity{grid-template-columns:1fr}}
 #estate{margin-bottom:2rem}#estate-sites,#estate-work,#find-results{overflow:auto}#find{flex:1;min-width:12rem}#find-results td{overflow-wrap:anywhere}
 #windows{margin-bottom:2rem}#freeze-now{font-weight:600}#freeze-list,#schedule-list{overflow:auto;margin-bottom:1rem}
+#networks{margin-bottom:2rem}#networks-next,#renumber-status{font-weight:600}#networks-list,#networks-findings,#networks-preview,#networks-requests details>div,#renumber>div{overflow:auto;margin:1rem 0}
+#networks-term{flex:1;min-width:12rem}#networks-change{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;margin:1rem 0}
+#networks-change label{display:grid;gap:.35rem}#networks-change input,#networks-change select{min-width:0}#networks-change p{grid-column:1/-1;margin:0;color:#3a565b}#networks-change button{justify-self:start}
+#networks-requests details{margin-bottom:.75rem}#networks-requests p,.lines{white-space:pre-line}#renumber{margin-bottom:1.75rem}#renumber>summary{font-weight:600}#renumber-problems{color:#803411;font-weight:600}
+#renumber ul:empty{display:none}select{font:inherit;border:1px solid #829ea3;background:white;padding:.52rem;border-radius:.35rem}
+@media(max-width:650px){#networks-change{grid-template-columns:1fr}}
 #sign-in{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}#signed-in{font-weight:600}
 #proposals details>p{white-space:pre-line}

@@ -1,0 +1,316 @@
+#!/bin/sh
+# Management in a Kubernetes cluster of three nodes, and a branch with real DNS
+# and DHCP servers and a real client. Installs an earlier release, changes a
+# device through organization sign-in, upgrades, empties a node, rolls back,
+# removes and installs again. The client and its name are watched all the time.
+# Run after ./lab/run managed, then finish with ./lab/run clean. Needs docker,
+# kind, helm, kubectl and go, and make image chart. The argument is a clone of
+# the earlier release after make lab-bin image chart.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+earlier=$(cd "${1:?name the clone of an earlier release}" && pwd)
+./lab/run verify
+branch=zonectl-ddi-service
+device=zonectl-ddi-device
+ddi=zonectl-ddi-v1
+name=zonectl-helm
+net=zonectl-helm-net
+idp=zonectl-helm-login
+first=$name-control-plane
+data=$name-worker   # holds the database and the line to the branch
+other=$name-worker2
+office=198.51.100.20
+node_image=kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+pg_image=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+idp_image=quay.io/keycloak/keycloak@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+image=$(cat build/zonectl.iid); previous=$(cat "$earlier/build/zonectl.iid"); test "$previous" != "$image"
+pick(){ (cd "$1/build/chart" && shasum -a 256 -c SHA256SUMS >/dev/null) && echo "$1/build/chart/$(awk '{print $2}' "$1/build/chart/SHA256SUMS")"; }
+chart=$(pick "$PWD"); old_chart=$(pick "$earlier")
+for i in "$node_image" "$pg_image" "$idp_image" "$image" "$previous"; do docker image inspect "$i" >/dev/null; done
+for c in "$first" "$data" "$other" "$idp"; do if docker inspect --type container "$c" >/dev/null 2>&1; then echo "$c exists. Remove the earlier run first." >&2; exit 1; fi; done
+if docker network inspect "$net" >/dev/null 2>&1; then echo "$net exists." >&2; exit 1; fi
+work=$(mktemp -d build/helm-live-XXXXXX)
+relay=
+cleanup(){
+ if [ -n "$relay" ]; then kill "$relay" 2>/dev/null || true; fi
+ docker rm -f -v "$idp" "$first" "$data" "$other" >/dev/null 2>&1 || true
+ if [ "$(docker network inspect --format '{{index .Labels "org.zonectl.lab"}}' "$net" 2>/dev/null)" = helm-v1 ]; then docker network rm "$net" >/dev/null; fi
+ docker image rm zonectl-helm-postgres:lab >/dev/null 2>&1 || true
+ rm -r "${work:?}"
+}
+trap cleanup EXIT
+export KUBECONFIG="$PWD/$work/kubeconfig" KIND_EXPERIMENTAL_DOCKER_NETWORK="$net" HELM_CACHE_HOME="$PWD/$work/cache" HELM_CONFIG_HOME="$PWD/$work/config" HELM_DATA_HOME="$PWD/$work/data"
+: >"$KUBECONFIG"
+docker network create --internal --label org.zonectl.lab=helm-v1 "$net" >/dev/null
+real=$(command -v docker)
+bridge=$(docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$net")
+mkdir "$work/bin"
+cat >"$work/bin/docker" <<END
+#!/bin/sh
+if [ "\$1" = run ]; then shift; exec "$real" run --add-host "host.docker.internal:$bridge" "\$@"; fi
+exec "$real" "\$@"
+END
+chmod +x "$work/bin/docker"
+printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes: [{role: control-plane}, {role: worker}, {role: worker}]\n' >"$work/cluster.yaml"
+PATH="$PWD/$work/bin:$PATH" kind create cluster --name "$name" --image "$node_image" --config "$work/cluster.yaml" --retain --wait 600s >"$work/kind.log" 2>&1 || true
+for n in "$first" "$data" "$other"; do
+ test "$(docker inspect --format '{{len .NetworkSettings.Networks}} {{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$n")" = "1 $net" || { tail -20 "$work/kind.log"; exit 1; }
+ test -z "$(docker port "$n")"
+ if docker exec "$n" timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then echo 'a node can reach the internet'; exit 1; fi
+done
+docker exec "$first" kubectl --kubeconfig /etc/kubernetes/admin.conf wait --for=condition=Ready node --all --timeout=600s >/dev/null || { tail -20 "$work/kind.log"; exit 1; }
+port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
+python3 lab/api-relay.py "$first" "$port" 6443 & relay=$!
+docker exec "$first" cat /etc/kubernetes/admin.conf | sed "s|server: .*|server: https://127.0.0.1:$port|" >"$KUBECONFIG"
+k(){ kubectl -n zonectl "$@"; }
+for i in $(seq 1 60); do if kubectl get ns >/dev/null 2>&1; then break; fi; sleep 1; done
+test "$(kubectl get nodes -o name | wc -l | tr -d ' ')" = 3
+load(){ for n in "$data" "$other"; do docker save "$1" | docker exec -i "$n" ctr -n k8s.io images import --digests - >/dev/null; done; }
+digest(){ # Load an image on both workers and print the manifest digest.
+ load "$1"
+ d=$(docker exec "$data" ctr -n k8s.io images ls "name==docker.io/library/$1" | awk 'NR==2{print $3}')
+ for n in "$data" "$other"; do docker exec "$n" ctr -n k8s.io images tag "docker.io/library/$1" "docker.io/library/zonectl@$d" >/dev/null; done
+ echo "$d"
+}
+docker tag "$pg_image" zonectl-helm-postgres:lab; load zonectl-helm-postgres:lab
+docker tag "$image" zonectl-helm-new:lab; docker tag "$previous" zonectl-helm-old:lab
+old=$(digest zonectl-helm-old:lab); new=$(digest zonectl-helm-new:lab); test "$old" != "$new"
+kubectl create namespace zonectl >/dev/null
+echo "PASS Kubernetes $(kubectl version -o json | python3 -c 'import json,sys;print(json.load(sys.stdin)["serverVersion"]["gitVersion"])') on three nodes without a route out or a host port"
+
+# One worker node also joins the branch's network. The database is the only
+# thing that the branch can reach there.
+docker network connect --ip "$office" "$ddi" "$data"
+db=10.96.0.50
+certificate(){ # NAME SUBJECT-ALTERNATIVE-NAMES
+ openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$1" -keyout "$work/$1.key" -out "$work/$1.csr" 2>/dev/null
+ printf 'subjectAltName=%s\n' "$2" >"$work/san"
+ openssl x509 -req -in "$work/$1.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" -CAcreateserial -days 2 -extfile "$work/san" -out "$work/$1.crt" 2>/dev/null
+}
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=lab-ca -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
+certificate db "IP:$db,IP:$office"
+certificate id DNS:id.example.test
+for s in admin runtime worker; do openssl rand -hex 24 | tr -d '\n' >"$work/$s"; done
+
+# The organization's sign-in service, outside the cluster, over TLS.
+python3 - "$work" <<'PY'
+import json,secrets,sys
+client=secrets.token_hex(24); password=secrets.token_hex(12)
+people={'ana':'net-dev','ben':'net-review','cleo':'net-ops'}
+realm=dict(realm='example',enabled=True,sslRequired='all',groups=[dict(name=g) for g in sorted(set(people.values()))],
+ users=[dict(username=u,email=u+'@example.test',emailVerified=True,firstName=u.title(),lastName='Example',enabled=True,groups=[g],credentials=[dict(type='password',value=password)]) for u,g in people.items()],
+ clients=[dict(clientId='zonectl',secret=client,enabled=True,publicClient=False,standardFlowEnabled=True,directAccessGrantsEnabled=False,redirectUris=['http://127.0.0.1:8771/callback'],
+  attributes={'pkce.code.challenge.method':'S256'},defaultClientScopes=['profile','email','basic'],
+  protocolMappers=[dict(name='groups',protocol='openid-connect',protocolMapper='oidc-group-membership-mapper',config={'claim.name':'groups','full.path':'false','id.token.claim':'true'})])])
+json.dump(realm,open(sys.argv[1]+'/realm.json','w'))
+open(sys.argv[1]+'/client','w').write(client)
+open(sys.argv[1]+'/password','w').write(password)
+PY
+docker create --pull never --name "$idp" --label org.zonectl.lab=helm-v1 --network "$net" --cap-drop ALL "$idp_image" \
+ start-dev --import-realm --https-certificate-file=/opt/keycloak/data/id.crt --https-certificate-key-file=/opt/keycloak/data/id.key --https-port=8443 --hostname=https://id.example.test:8443 >/dev/null
+python3 - "$work" <<'PY' | docker cp - "$idp:/opt/keycloak"
+import io,sys,tarfile
+work=sys.argv[1]
+out=tarfile.open(fileobj=sys.stdout.buffer,mode='w|')
+for name,source in (('data',None),('data/import',None),('data/import/example.json','realm.json'),('data/id.crt','id.crt'),('data/id.key','id.key')):
+    item=tarfile.TarInfo(name); item.uid=1000; item.gid=0
+    body=open(work+'/'+source,'rb').read() if source else None
+    if source: item.mode,item.size=0o600,len(body)
+    else: item.type,item.mode=tarfile.DIRTYPE,0o700
+    out.addfile(item,io.BytesIO(body) if source else None)
+out.close()
+PY
+docker start "$idp" >/dev/null
+address=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$idp")
+
+k create secret generic postgres-tls --from-file=tls.crt="$work/db.crt" --from-file=tls.key="$work/db.key" --from-file=admin="$work/admin" >/dev/null
+k apply -f - >/dev/null <<END
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: postgres}
+spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: postgres}
+spec: {clusterIP: $db, selector: {app.kubernetes.io/name: postgresql, app.kubernetes.io/instance: bench-db}, ports: [{port: 5432}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: postgres}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app.kubernetes.io/name: postgresql, app.kubernetes.io/instance: bench-db}}
+  template:
+    metadata: {labels: {app.kubernetes.io/name: postgresql, app.kubernetes.io/instance: bench-db}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: $data}
+      containers:
+        - name: postgres
+          image: docker.io/library/zonectl-helm-postgres:lab
+          imagePullPolicy: Never
+          command: [sh, -ec, "install -o postgres -g postgres -m 600 /tls/tls.key /tmp/tls.key; exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tls/tls.crt -c ssl_key_file=/tmp/tls.key"]
+          env: [{name: POSTGRES_PASSWORD_FILE, value: /tls/admin}, {name: POSTGRES_DB, value: zonectl}, {name: PGDATA, value: /data/pg}, {name: POSTGRES_HOST_AUTH_METHOD, value: scram-sha-256}]
+          ports: [{containerPort: 5432, hostPort: 5432, hostIP: $office}]
+          readinessProbe: {exec: {command: [pg_isready, -q, -h, 127.0.0.1]}}
+          volumeMounts: [{name: tls, mountPath: /tls}, {name: data, mountPath: /data}]
+      volumes: [{name: tls, secret: {secretName: postgres-tls, defaultMode: 292}}, {name: data, persistentVolumeClaim: {claimName: postgres}}]
+END
+k rollout status deployment/postgres --timeout=300s >/dev/null || { k describe pods | tail -20; k logs deployment/postgres | tail; exit 1; }
+sql(){ k exec -i deployment/postgres -- psql -qtAX -v ON_ERROR_STOP=1 -U postgres -d zonectl "$@"; }
+run(){ docker run --rm --pull never --network none "$@"; }
+run "$previous" schema | sql >/dev/null
+run "$previous" update-sql | sql >/dev/null 2>&1
+{ printf "ALTER ROLE zonectl_runtime LOGIN PASSWORD '"; cat "$work/runtime"; printf "';\n"; } | sql >/dev/null
+k exec deployment/postgres -- sh -ec 'sed -i "s/^host all all all .*/hostssl all all all scram-sha-256/" /data/pg/pg_hba.conf; psql -qX -U postgres -c "SELECT pg_reload_conf()" >/dev/null'
+
+# The branch keeps its servers and loses its own management and database.
+for r in netops developer reviewer client; do docker exec "$branch" cat "/run/zc/$r" >"$work/$r"; echo >>"$work/$r"; done
+docker exec "$branch" cat /run/zc/config | jq '.Remote=true | .Login={Name:"Example",Issuer:"https://id.example.test:8443/realms/example",ClientID:"zonectl",ClientSecretFile:"/etc/zonectl/login-secret",CAFile:"/etc/zonectl/login-ca.crt",
+ Roles:{"net-dev":"requester","net-review":"approver","net-ops":"operator"}}' >"$work/server.json"
+docker exec "$branch" sh -ec 'kill "$(cat /run/api.pid)"; sleep 1; pg_ctlcluster 15 main stop; test ! -e /run/zc/office-ca.crt'
+docker cp "$earlier/build/zonectl-linux" "$branch:/usr/local/bin/zonectl-old"
+docker cp build/zonectl-linux "$branch:/usr/local/bin/zonectl-new"
+docker exec -i "$branch" sh -c 'cat >/run/zc/office-ca.crt; chmod 644 /run/zc/office-ca.crt; chmod 755 /usr/local/bin/zonectl-old /usr/local/bin/zonectl-new' <"$work/ca.crt"
+docker exec -i "$branch" sh -c 'umask 077; cat >/run/zc/config; chown zonectl_runtime /run/zc/config' <"$work/server.json"
+docker exec "$branch" zonectl-old worker-sql /run/zc/config worker_bench | sql >/dev/null
+{ printf "ALTER ROLE worker_bench PASSWORD '"; cat "$work/worker"; printf "';\n"; } | sql >/dev/null
+docker exec -i "$branch" sh -c "umask 077; { printf '$office:5432:zonectl:worker_bench:'; cat; echo; } >/run/zc/pgpass; chown zonectl_runtime /run/zc/pgpass" <"$work/worker"
+worker(){ # old or new
+ docker exec "$branch" sh -ec 'if [ -f /run/worker.pid ]; then kill "$(cat /run/worker.pid)" 2>/dev/null || true; sleep 1; fi
+  runuser -u zonectl_runtime -- env ZONECTL_DB="host='"$office"' dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt passfile=/run/zc/pgpass connect_timeout=5" "/usr/local/bin/zonectl-$1" worker /run/zc/config >>/run/worker.log 2>&1 &
+  echo $! >/run/worker.pid' sh "$1"
+}
+
+secret(){ # NAME
+ { printf 'host=%s user=zonectl_runtime dbname=zonectl sslmode=verify-full sslrootcert=/etc/zonectl/db-ca.crt password=' "$db"; cat "$work/runtime"; } >"$work/database"
+ k create secret generic "$1" --from-file=server.json="$work/server.json" --from-file=db-ca.crt="$work/ca.crt" --from-file=login-ca.crt="$work/ca.crt" --from-file=login-secret="$work/client" --from-file=database="$work/database" >/dev/null
+}
+values(){ printf 'image: {repository: docker.io/library/zonectl, digest: "%s"}\nsiteSecret: %s\npostgresInstance: bench-db\nfiles: [login-ca.crt, login-secret]\ndestinations: [{cidr: %s/32, port: 8443}]\nhosts: [{name: id.example.test, address: %s}]\n' "$1" "$2" "$address" "$address" >"$work/values.yaml"; }
+labels=app.kubernetes.io/name=zonectl,app.kubernetes.io/instance=bench
+pod(){ k get pods -l "$labels" --field-selector=status.phase=Running -o name | head -1; }
+where(){ k get pods -l "$labels" --field-selector=status.phase=Running -o jsonpath='{.items[0].spec.nodeName}'; }
+running(){ k get pods -l "$labels" -o jsonpath='{.items[*].spec.containers[0].image}'; }
+# z PERSON [< FILE] COMMAND... runs one command in the management pod.
+z(){ who=$1; shift; in=/dev/null; if [ "$1" = "<" ]; then in=$2; shift 2; fi; cat "$work/$who" "$in" | k exec -i "$(pod)" -- /usr/bin/zonectl --token-stdin "$@"; }
+await(){ for i in $(seq 1 90); do if z netops overview 2>/dev/null | jq -e '.[0].Worker=="connected"' >/dev/null 2>&1; then return 0; fi; sleep 1; done; z netops overview; docker exec "$branch" tail -5 /run/worker.log; return 1; }
+history(){ z netops history | python3 -c 'import hashlib,json,sys;h=json.load(sys.stdin);print(len(h),hashlib.sha256(json.dumps(h,sort_keys=True).encode()).hexdigest())'; }
+same(){ # The history of an earlier point must still start the current one.
+ z netops history | python3 -c 'import hashlib,json,sys;n,d=sys.argv[1:];h=json.load(sys.stdin);assert len(h)>=int(n) and hashlib.sha256(json.dumps(h[:int(n)],sort_keys=True).encode()).hexdigest()==d' $1 $2
+}
+# Sign in the way a browser does, from inside the pod's own network. Only the
+# sign-in service is open to it. Prints a session token.
+signin(){
+ node=$(where)
+ id=$(docker exec "$node" crictl ps -q --name management | head -1)
+ pid=$(docker exec "$node" crictl inspect -o go-template --template '{{.info.pid}}' "$id")
+ docker exec -i "$node" sh -c 'cat >/tmp/id-ca.crt' <"$work/ca.crt"
+ docker exec -i "$node" nsenter -t "$pid" -n sh -es "$1" "$address" <<INNER
+password=$(cat "$work/password")
+$(cat lab/helm-signin)
+INNER
+}
+
+secret site-v1
+values "$old" site-v1
+helm install bench "$old_chart" -n zonectl -f "$work/values.yaml" --wait --timeout 5m >/dev/null || { k describe pods -l "$labels" | tail -25; k logs deployment/bench-zonectl | tail; exit 1; }
+test "$(running)" = "docker.io/library/zonectl@$old"
+z netops overview | jq -e '.[0].Worker=="absent"' >/dev/null
+worker old
+await
+z netops "<" lab/plan.csv refresh - | jq -e '(.Snapshot.Sources|length)==4 and all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
+echo "PASS the earlier release runs in the cluster and reads the branch's DNS and DHCP servers through a worker, over verified TLS"
+for i in $(seq 1 120); do if docker exec "$data" curl -sfk -o /dev/null "https://$address:8443/realms/example/.well-known/openid-configuration"; then break; fi; sleep 2; done
+for p in ana ben cleo; do signin "$p" >"$work/$p" || { echo "$p cannot sign in"; cat "$work/$p"; exit 1; }; done
+z ana identity | jq -e '.Role=="requester" and (.ID|startswith("ana#"))' >/dev/null
+z ana "<" lab/request.json request - >"$work/r1"
+jq '{ID:.Plan.ID,Revision}' "$work/r1" >"$work/a1"
+if z ana "<" "$work/a1" approve - >/dev/null 2>&1; then echo 'a requester approved'; exit 1; fi
+z ben "<" "$work/a1" approve - | jq -e '.State=="approved"' >/dev/null
+z cleo "<" "$work/a1" apply - | jq -e '.State=="awaiting-observation"' >/dev/null
+echo 'PASS three people signed in through Keycloak from inside the pod network. They requested, approved and published a device at the branch'
+docker cp lab/lease-hook "$device:/run/lease-hook"
+docker exec "$device" sh -ec 'ip -4 addr flush dev ddi0; ip link set ddi0 down; ip link set ddi0 address 02:00:00:00:00:07; ip link set ddi0 up; : >/run/observations; : >/run/client.leases'
+docker exec -d "$device" sh -ec 'echo $$ >/run/client.pid; exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/client.log 2>&1'
+docker exec "$device" sh -ec 'for i in $(seq 1 60); do if grep -q "^RENEW 192.0.2.50 " /run/observations; then exit; fi; sleep 1; done; tail /run/client.log; exit 1'
+observe(){ # The file with the change and its revision
+ docker exec "$device" sh -ec '
+  set -- $(grep "^RENEW " /run/observations | tail -1)
+  bound=$(grep "^BOUND " /run/observations | tail -1 | cut -d" " -f6)
+  name=$(dig +time=2 +tries=1 +short @"$3" -x "$2")
+  jq -n --arg mac "$(cat /sys/class/net/ddi0/address)" --arg ip "$2" --arg domain "$4" --arg ns "$3" --arg name "$name" --arg a "$(dig +time=2 +tries=1 +short @"$3" "$name" A)" --argjson life "$5" --argjson bound "$bound" --argjson renewed "$6" "{Device:\$mac,Address:\$ip,Domain:\$domain,DNS:\$ns,Forward:\$a,Reverse:\$name,Lifetime:\$life,Bound:\$bound,Renewed:\$renewed,Queried:(now|floor),Location:\"bench/internal\"}"
+ ' >"$work/seen"
+ jq -s '.[0]*.[1]' "$1" "$work/seen" >"$work/report"
+ z client "<" "$work/report" observe - | jq -e '.State=="verified"' >/dev/null
+}
+observe "$work/a1"
+echo 'PASS a stock client leased, renewed and resolved the address, and management verified it'
+
+# From here on the client and its name are watched without a pause.
+docker exec -d "$device" sh -c 'rm -f /run/watch-stop; while [ ! -e /run/watch-stop ]; do for q in "printer-07.lab.test A" "-x 192.0.2.50"; do if [ "$(dig +tries=1 +time=2 +short @192.0.2.10 $q)" = "$(case "$q" in (-x*) echo printer-07.lab.test.;; (*) echo 192.0.2.50;; esac)" ]; then echo ok; else echo "bad $(date +%s) $q"; fi; done; sleep 0.3; done >/run/watch 2>&1'
+renewals(){ docker exec "$device" grep -c '^RENEW 192.0.2.50 ' /run/observations; }
+since=$(renewals)
+kept=$(history)
+
+secret site-v2
+values "$new" site-v2
+helm upgrade bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 5m >/dev/null
+test "$(running)" = "docker.io/library/zonectl@$new"
+await
+same $kept
+z netops device printer-07-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
+echo 'PASS the upgrade kept the history, and the new management works with the worker of the earlier release'
+worker new
+await
+for p in ana ben cleo; do signin "$p" >"$work/$p"; done
+jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' lab/request.json >"$work/r2.json"
+z ana "<" "$work/r2.json" request - | jq '{ID:.Plan.ID,Revision}' >"$work/a2"
+z ben "<" "$work/a2" approve - >/dev/null
+z cleo "<" "$work/a2" apply - | jq -e '.State=="awaiting-observation"' >/dev/null
+test "$(docker exec "$branch" dig +short @192.0.2.10 -p 5300 printer-08.lab.test A)" = 192.0.2.51
+echo 'PASS after the worker was updated too, a second device was published'
+kept=$(history)
+
+# Empty the node on which management runs.
+from=$(where)
+begin=$(date +%s)
+kubectl cordon "$data" "$other" >/dev/null; to=$other; if [ "$from" = "$other" ]; then to=$data; fi
+kubectl uncordon "$to" >/dev/null
+k delete "$(pod)" --wait=true >/dev/null
+k rollout status deployment/bench-zonectl --timeout=300s >/dev/null
+test "$(where)" = "$to"
+kubectl uncordon "$from" >/dev/null
+await
+same $kept
+echo "PASS management moved from $from to $to in $(( $(date +%s)-begin )) s and went on with the same history"
+
+helm rollback bench 1 -n zonectl --wait --timeout 5m >/dev/null
+test "$(running)" = "docker.io/library/zonectl@$old"
+await
+same $kept
+z netops changes | jq -e '[.[].State]|sort==["awaiting-observation","verified"]' >/dev/null
+z netops device printer-07-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
+echo 'PASS after the rollback, the earlier management works with the newer worker, the same history and both devices'
+
+events=$(echo 'SELECT count(*) FROM zonectl.events' | sql)
+helm uninstall bench -n zonectl --wait >/dev/null
+test -z "$(k get deployment,networkpolicy,pod -l app.kubernetes.io/name=zonectl -o name)"
+test "$(echo 'SELECT count(*) FROM zonectl.events' | sql)" = "$events"
+sleep 35 # longer than a whole lease
+values "$new" site-v2
+helm install bench "$chart" -n zonectl -f "$work/values.yaml" --wait --timeout 5m >/dev/null
+await
+same $kept
+z netops device printer-08-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
+docker exec "$device" touch /run/watch-stop
+sleep 3
+now=$(renewals)
+docker exec "$device" sh -ec 'n=$(grep -c ^ok /run/watch); if grep ^bad /run/watch; then exit 1; fi; test "$n" -gt 200; test "$(cat /proc/$(cat /run/client.pid)/comm)" = dhclient; echo "$n" >/run/watched'
+test "$((now-since))" -ge 8
+if docker exec "$device" grep -q '^BOUND' /run/observations && [ "$(docker exec "$device" grep -c '^BOUND' /run/observations)" != 1 ]; then echo 'the client lost its lease'; exit 1; fi
+echo "PASS management was removed for longer than a lease and installed again with its history. Through all of this, $(docker exec "$device" cat /run/watched) lookups had no failure and the client renewed $((now-since)) times without losing its lease"
+docker exec "$branch" sh -c 'kill "$(cat /run/worker.pid)"'
+docker network disconnect "$ddi" "$data"
+./lab/run verify

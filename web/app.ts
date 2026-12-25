@@ -159,6 +159,7 @@ function resetSite(){
  resetSearch()
  resetPlan()
  resetV6()
+ resetNetworks()
  input('search').value=''
  input('csv').value=''
  input('report').value=''
@@ -584,6 +585,215 @@ el('move-read').onclick=async()=>{
  el('move-next').textContent='Reading both providers.'
  try{drawMove(await api('move') as MoveReport)}catch(e){el('move-next').textContent=(e as Error).message}
 }
+type NetBlock={Domain:string,Prefix:string,Kind:string,Name:string,Owner:string,VLAN?:number,Group?:string,Team?:string[],Reviewers?:string[],Fields?:Record<string,string>,Note?:string}
+type NetRow=NetBlock&{Depth:number,Largest?:string,Percent:number,Hosts:string,Ask:boolean,Sites:{Site:string,Devices:number,Percent:number,Problem:string,Saved:string|null}[]}
+type NetDiff={Before?:NetBlock,After?:NetBlock}
+type NetRequest={ID:string,Revision:string,Reason:string,State:string,Requester:string,Decider:string,Proposed:string,Decided?:string,Answer:string,Summary:string[],Rows:NetDiff[],Notes:string[],Current:boolean,May:string[]}
+type NetReport={Entries:NetRow[],Requests:NetRequest[],Findings:{Where:string,Problem:string,Action:string}[],Next:string}
+const netCall=(Action:string,x:{ID?:string,Rows?:string,Revision?:string,Reason?:string}={})=>api('networks',JSON.stringify({Action,ID:'',Rows:'',Revision:'',Reason:'',...x}))
+const netShown=500
+let netSheet=''
+let netID='' // stays the same until the request is stored, so a second click asks for nothing new
+let netSequence=0
+function resetNetworks(){
+ netSequence++
+ netSheet=''
+ for(const id of ['networks-list','networks-findings','networks-requests','networks-preview','networks-next'])el(id).replaceChildren()
+ for(const id of ['networks-change','networks-sheet','networks-submit','networks-find'])(el(id) as HTMLFormElement).reset()
+ el('networks-submit').hidden=true
+ resetRenumber()
+}
+const netKinds:Record<string,string>={domain:'Routing domain',container:'Container',network:'Network',reserved:'Reserved'}
+function netDetails(b:NetBlock){
+ return [b.Note??'',...Object.entries(b.Fields??{}).map(([k,v])=>k+': '+v),b.Team?.length?'May ask inside: '+b.Team.join(', '):'',b.Reviewers?.length?'May approve inside: '+b.Reviewers.join(', '):''].filter(Boolean).join('\n')
+}
+const netVLAN=(b:NetBlock)=>b.VLAN?b.VLAN+(b.Group?'\n'+b.Group:''):''
+function netUse(r:NetRow){
+ if(r.Kind==='container')return r.Percent+'% assigned\n'+(r.Largest?'Largest free '+r.Largest:'Nothing free')
+ if(r.Kind!=='network')return ''
+ return [...r.Sites.map(s=>s.Problem?s.Site+': '+s.Problem:s.Devices+' of '+r.Hosts+' in use at '+s.Site),...(r.Sites.length?[]:['Room for '+r.Hosts+' devices'])].join('\n')
+}
+// describe lists only what differs between two states of an entry.
+function netDiff(d:NetDiff){
+ const text=(b:NetBlock)=>({Kind:netKinds[b.Kind]??b.Kind,Name:b.Name,Responsible:b.Owner,VLAN:netVLAN(b).replace('\n',' of '),Details:netDetails(b)}) as Record<string,string>
+ const before=d.Before?text(d.Before):undefined,after=d.After?text(d.After):undefined
+ const show=(x?:Record<string,string>,other?:Record<string,string>)=>x?Object.entries(x).filter(([k,v])=>v&&(!other||other[k]!==v)).map(([k,v])=>k+': '+v).join('\n')||(other?'As shown beside':'In the plan'):'Not in the plan'
+ const b=(d.After??d.Before)!
+ return [b.Domain+(b.Prefix?'\n'+b.Prefix:''),!before?'New':!after?'Removed':'Changed',show(before,after),show(after,before)]
+}
+function netRows(id:string,rows:NetDiff[]){
+ table(id,['Network','Change','Now','After approval'],rows.slice(0,netShown).map(netDiff))
+ if(rows.length>netShown){const p=document.createElement('p');p.textContent='The first '+netShown+' of '+rows.length+' entries are shown. Check the others in your sheet.';el(id).append(p)}
+}
+async function drawNetworks(query=''){
+ const sequence=++netSequence
+ const r=await api('networks'+(query?'?q='+encodeURIComponent(query):'')) as NetReport
+ if(sequence!==netSequence)return
+ el('networks-next').textContent=query?(r.Entries.length?r.Entries.length+' entries match '+query+'.':'No entry of the network plan matches. That does not show that an address is free.'):r.Next
+ const shown=r.Entries.slice(0,netShown)
+ el('networks-list').replaceChildren()
+ if(shown.length){
+  table('networks-list',['Network','Name and owner','VLAN','Use','Details','Change'],shown.map(e=>['\u2003'.repeat(query?0:e.Depth)+(e.Prefix||e.Domain)+(query&&e.Prefix?'\n'+e.Domain:'')+(e.Kind==='network'?'':'\n'+'\u2003'.repeat(query?0:e.Depth)+netKinds[e.Kind]),[e.Name,e.Owner].filter(Boolean).join('\n'),netVLAN(e),netUse(e),netDetails(e),'']))
+  const lines=el('networks-list').querySelectorAll<HTMLTableRowElement>('tbody tr')
+  shown.forEach((e,i)=>{
+   if(!e.Ask)return
+   const b=document.createElement('button')
+   b.type='button'
+   b.textContent='Choose '+(e.Prefix||e.Domain)
+   b.onclick=()=>{
+    const form=(el('networks-change') as HTMLFormElement).elements
+    ;(form.namedItem('domain') as HTMLInputElement).value=e.Domain
+    ;(form.namedItem('prefix') as HTMLInputElement).value=e.Prefix
+    ;(form.namedItem('action') as HTMLSelectElement).value=e.Kind==='container'?'next':e.Prefix?'split':'add'
+    chooseNetAction()
+    ;(el('networks-panel') as HTMLDetailsElement).open=true
+    ;(form.namedItem('action') as HTMLSelectElement).focus()
+   }
+   lines[i].cells[5].append(b)
+  })
+ }
+ if(r.Entries.length>netShown){const p=document.createElement('p');p.textContent='The first '+netShown+' of '+r.Entries.length+' entries are shown. Search for the others.';el('networks-list').append(p)}
+ if(query)return
+ el('networks-findings-title').hidden=!r.Findings.length
+ el('networks-findings').replaceChildren()
+ if(r.Findings.length)table('networks-findings',['Where','Observation','Next action'],r.Findings.map(f=>[f.Where,f.Problem,f.Action]))
+ el('networks-requests-title').hidden=!r.Requests.length
+ const refocus=keepFocus(),dest=el('networks-requests')
+ const opened=new Set([...dest.querySelectorAll<HTMLDetailsElement>('details[open]')].map(d=>d.id))
+ dest.replaceChildren()
+ for(const c of r.Requests){
+  const panel=document.createElement('details'),title=document.createElement('summary'),about=document.createElement('p'),rows=document.createElement('div')
+  panel.id='network:'+c.ID // no request ID contains a colon
+  panel.open=opened.has(panel.id)||c.May.includes('approve')
+  title.textContent=c.ID+' · '+c.State+' · '+c.Requester
+  about.textContent=c.Reason+'\n'+c.Summary.join('.\n')+'.\nAsked '+c.Proposed+(c.Decided?'\nDecided '+c.Decided+' by '+c.Decider+(c.Answer?'. '+c.Answer:''):c.Current?'':'\nThe plan changed after this request was made. Withdraw it and ask again.')
+  rows.id='network-rows:'+c.ID
+  panel.append(title,about)
+  if(c.Notes.length){
+   const list=document.createElement('ul')
+   for(const n of c.Notes){const li=document.createElement('li');li.textContent=n;list.append(li)}
+   panel.append(list)
+  }
+  panel.append(rows)
+  dest.append(panel)
+  if(c.Rows.length)netRows(rows.id,c.Rows)
+  const decide=(label:string,action:string,reason?:HTMLInputElement)=>{
+   const b=document.createElement('button')
+   b.type='button'
+   b.textContent=label
+   b.onclick=async()=>{
+    if(reason&&!reason.reportValidity())return
+    b.disabled=true
+    try{
+     await netCall(action,{ID:c.ID,Revision:c.Revision,Reason:reason?.value??''})
+     if(reason)drafts.delete(reason.dataset.draft!)
+     await drawNetworks()
+     if(!el('estate').hidden)await drawEstate()
+     message(c.ID+(action==='approve'?' is approved. The network plan has changed. Nothing changed at the DNS and DHCP servers.':' is withdrawn.'))
+    }catch(err){message((err as Error).message);b.disabled=false}
+   }
+   panel.append(b)
+  }
+  if(c.May.includes('approve'))decide('Approve this change of the plan','approve')
+  if(c.May.includes('withdraw')){
+   const {field,wrap}=textField('Reason to withdraw '+c.ID,'network/'+c.ID)
+   panel.append(wrap)
+   decide(c.May.includes('approve')?'Reject '+c.ID:'Withdraw '+c.ID,'withdraw',field)
+  }
+ }
+ refocus()
+}
+// Show only the fields that an action uses.
+function chooseNetAction(){
+ const form=el('networks-change') as HTMLFormElement,field=(name:string)=>form.elements.namedItem(name) as HTMLInputElement|HTMLSelectElement
+ const action=field('action').value
+ el('networks-where').textContent=({next:'Container to take it from',merge:'Prefix of the merged network',add:'Prefix, empty for a routing domain'} as Record<string,string>)[action]??'Prefix'
+ const show=(name:string,on:boolean)=>{const f=field(name);(f.closest('label') as HTMLElement).hidden=!on;if(!on)f.value='';(f as HTMLInputElement).required=on&&name==='length'}
+ show('length',action==='next'||action==='split')
+ for(const name of ['kind','name','owner','vlan','group','team','reviewers','fields','note'])show(name,action!=='remove'&&!(action==='split'&&name==='kind'))
+}
+chooseNetAction()
+;((el('networks-change') as HTMLFormElement).elements.namedItem('action') as HTMLSelectElement).onchange=chooseNetAction
+async function checkNetworks(rows:string){
+ netSheet=''
+ el('networks-submit').hidden=true
+ el('networks-preview').replaceChildren()
+ try{
+  const c=await netCall('preview',{Rows:rows}) as NetRequest
+  netSheet=rows
+  netID='net-'+crypto.randomUUID().slice(0,13)
+  const text=document.createElement('p'),place=document.createElement('div')
+  text.textContent=[...c.Summary,...c.Notes].join('\n')
+  text.className='lines'
+  place.id='networks-preview-rows'
+  el('networks-preview').append(text,place)
+  netRows(place.id,c.Rows)
+  el('networks-submit').hidden=false
+  message('This is what would change. Give a reason to ask for approval.')
+ }catch(err){message((err as Error).message)}
+}
+el('networks-change').onsubmit=e=>{
+ e.preventDefault()
+ const data=[...new FormData(el('networks-change') as HTMLFormElement)].map(([k,v])=>[k,String(v)])
+ const cell=(v:string)=>'"'+v.replaceAll('"','""')+'"'
+ void checkNetworks([data.map(x=>cell(x[0])),data.map(x=>cell(x[1]))].map(x=>x.join(',')).join('\n'))
+}
+el('networks-sheet').onsubmit=async e=>{
+ e.preventDefault()
+ const file=input('networks-csv').files?.[0]
+ if(file)await checkNetworks(await file.text())
+}
+el('networks-submit').onsubmit=async e=>{
+ e.preventDefault()
+ const form=el('networks-submit') as HTMLFormElement,button=form.querySelector('button')!
+ button.disabled=true
+ try{
+  const c=await netCall('propose',{ID:netID,Rows:netSheet,Reason:String(new FormData(form).get('reason'))}) as NetRequest
+  form.reset()
+  form.hidden=true
+  netSheet=''
+  el('networks-preview').replaceChildren()
+  ;(el('networks-change') as HTMLFormElement).reset()
+  chooseNetAction()
+  await drawNetworks()
+  message(c.ID+' waits for approval by another person.')
+ }catch(err){message((err as Error).message)}
+ finally{button.disabled=false}
+}
+el('networks-find').onsubmit=e=>{
+ e.preventDefault()
+ drawNetworks(input('networks-term').value.trim()).catch(err=>message((err as Error).message))
+}
+el('networks-download').onclick=async()=>{
+ try{
+  const {Sheet}=await api('networksheet') as {Sheet:string}
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(new Blob([Sheet],{type:'text/csv'}))
+  a.download='networks.csv'
+  a.click()
+  URL.revokeObjectURL(a.href)
+ }catch(err){message((err as Error).message)}
+}
+type Renumbering={From:string,To:string,Checked:string,Ready:boolean,Problems:string[],Notes:string[],Devices:{Name:string,Device:string,Owner:string,From:string,To:string,State:string,Change?:string,Note?:string}[],Dynamic:number,Room:number,Records:{Zone:string,Name:string,Type:string,TTL:number,From:string,To:string,Note?:string}[],Settings:string[],Steps:{When:string,What:string}[],Leases:number,LastLease?:string}
+function resetRenumber(){
+ for(const id of ['renumber-status','renumber-problems','renumber-steps','renumber-devices','renumber-records','renumber-notes'])el(id).replaceChildren()
+}
+el('renumber-form').onsubmit=async e=>{
+ e.preventDefault()
+ resetRenumber()
+ el('renumber-status').textContent='Reading both networks.'
+ try{
+  const r=await api('renumber',JSON.stringify({Target:String(new FormData(el('renumber-form') as HTMLFormElement).get('Target'))})) as Renumbering
+  const list=(id:string,items:string[])=>el(id).replaceChildren(...items.map(text=>{const li=document.createElement('li');li.textContent=text;return li}))
+  const moved=r.Devices.filter(d=>d.State==='moved').length
+  el('renumber-status').textContent=(r.Ready?'Nothing known stands against the move from ':'Not ready to move from ')+r.From+' to '+r.To+'. '+moved+' of '+r.Devices.length+' devices with a fixed address have moved. '+r.Leases+(r.Leases===1?' active lease':' active leases')+' and '+r.Records.length+(r.Records.length===1?' record':' records')+' still use the old network.'+(r.LastLease?' The last lease ends '+r.LastLease+'.':'')+' Checked '+r.Checked+'.'
+  list('renumber-problems',r.Problems)
+  table('renumber-steps',['When','What to do'],r.Steps.map(s=>[s.When,s.What]))
+  if(r.Devices.length)table('renumber-devices',['Device','Now','New address','State','Note'],r.Devices.map(d=>[(d.Name||'No name')+'\n'+d.Device+(d.Owner?'\n'+d.Owner:''),d.From,d.To||'None',d.State,[d.Note??'',d.Change?'Managed by zonectl as '+d.Change:''].filter(Boolean).join('\n')]))
+  if(r.Records.length)table('renumber-records',['Record','Lifetime','Now','New value','Note'],r.Records.map(x=>[x.Name+'\n'+x.Type,x.TTL+' s',x.From,x.To||'Decide by hand',x.Note??'']))
+  list('renumber-notes',[...r.Settings,...r.Notes])
+ }catch(err){el('renumber-status').textContent=(err as Error).message}
+}
 function drawDomains(d:DomainReport,role:string){
  el('domains-next').textContent=d.Next+(d.Checked?' Last check '+d.Checked+'.':'')
  el('domains-tools').hidden=role!=='operator'
@@ -726,6 +936,10 @@ async function changes(){
  el('netbox').hidden=user.Role!=='operator'||!user.PlanSource
  el('save-csv').hidden=!!user.PlanSource
  el('move').hidden=!user.Move
+ el('renumber').hidden=user.Role!=='operator'
+ el('networks').hidden=!user.Networks
+ // The rest of this site must stay usable while the plan cannot be read.
+ if(user.Networks)await drawNetworks().catch(err=>{el('networks-next').textContent=(err as Error).message})
  moveUser=user
  if(restoreRole!==user.Role)resetRestore(user.Role)
  el('plan-owner').textContent=user.PlanSource

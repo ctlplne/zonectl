@@ -15,6 +15,9 @@ const DomainState = "domain"
 // AlertState marks a problem that the site watch found.
 const AlertState = "alert"
 
+// NetworkState marks a request to change the network plan.
+const NetworkState = "network"
+
 // Attention is one device change or domain problem that someone should act on.
 type Attention struct {
 	ID, Name, Address, Owner, State string

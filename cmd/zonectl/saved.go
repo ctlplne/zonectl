@@ -34,6 +34,9 @@ type siteCache struct {
 	work    atomic.Pointer[workEntry]
 	entries atomic.Pointer[entriesEntry]
 	list    atomic.Pointer[listEntry]
+	use     atomic.Pointer[useEntry]
+	// networks is set only at the site that looks after the network plan.
+	networks atomic.Pointer[netState]
 }
 
 // listEntry is the complete change list as sent to clients.

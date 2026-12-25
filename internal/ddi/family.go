@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -90,4 +91,30 @@ func PoolRange(pool string) (lo, hi netip.Addr, err error) {
 	}
 	hi, _ = netip.AddrFromSlice(raw)
 	return p.Addr(), hi, nil
+}
+
+// ReverseAddress reads the address from a reverse name. It returns an empty
+// text for a name that stands for no single address.
+func ReverseAddress(owner string) string {
+	if digits, ok := strings.CutSuffix(owner, ".ip6.arpa."); ok {
+		parts := strings.Split(digits, ".")
+		slices.Reverse(parts)
+		text := strings.Join(parts, "")
+		if raw, err := hex.DecodeString(text); err == nil && len(raw) == 16 && len(parts) == 32 {
+			ip, _ := netip.AddrFromSlice(raw)
+			return ip.String()
+		}
+		return ""
+	}
+	reversed, ok := strings.CutSuffix(owner, ".in-addr.arpa.")
+	if !ok {
+		return ""
+	}
+	parts := strings.Split(reversed, ".")
+	slices.Reverse(parts)
+	ip, err := netip.ParseAddr(strings.Join(parts, "."))
+	if err != nil || !ip.Is4() {
+		return ""
+	}
+	return ip.String()
 }

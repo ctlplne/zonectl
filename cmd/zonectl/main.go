@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -49,6 +50,8 @@ type Server struct {
 	Emergency []string `json:",omitempty"`
 	// Remote sites have a worker beside their DNS and DHCP servers.
 	Remote bool `json:",omitempty"`
+	// Networks names the tenant's network plan. The users of this site look after it.
+	Networks string `json:",omitempty"`
 	// Move names the provider that will serve this site's zones next.
 	Move      *provider.Move `json:",omitempty"`
 	Templates []ddi.Template `json:",omitempty"`
@@ -56,6 +59,7 @@ type Server struct {
 	cache     *siteCache
 	watched   *atomic.Int64 // Unix time of the last watch by this process
 	logins    *logins
+	estate    *Estate
 }
 type Report struct {
 	Snapshot ddi.Snapshot
@@ -192,6 +196,12 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 	case "POST /v1/sighting":
 		s.sighting(ctx, w, r, u)
 		return
+	case "GET /v1/networks", "GET /v1/networksheet", "POST /v1/networks":
+		s.networks(ctx, w, r, u)
+		return
+	case "POST /v1/renumber":
+		s.renumber(ctx, w, r, u)
+		return
 	case "GET /v1/move", "POST /v1/move":
 		s.move(ctx, w, r, u)
 		return
@@ -242,7 +252,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = s.allChanges(t); return e })
 	case "GET /v1/device":
@@ -391,6 +401,7 @@ func run(args []string) error {
 	}
 	input := bufio.NewReader(os.Stdin)
 	method := "GET"
+	sheet := false
 	var body io.Reader
 	switch args[0] {
 	case "dhcp6":
@@ -431,6 +442,26 @@ func run(args []string) error {
 	case "ready", "sites", "overview", "metrics", "windows", "domains", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
+		}
+	case "networks":
+		if len(args) > 2 || len(args) == 2 && !validSearch(strings.TrimSpace(args[1])) {
+			return errors.New("use networks with an optional address, prefix, VLAN or text")
+		}
+		if len(args) == 2 {
+			args[0] += "?q=" + url.QueryEscape(args[1])
+		}
+	case "network", "renumber":
+		if sheet = len(args) == 2 && args[0] == "network" && args[1] == "sheet"; sheet {
+			args = []string{"networksheet"}
+			break
+		}
+		raw, err := networkCall(args, input)
+		if err != nil {
+			return err
+		}
+		method, body = "POST", bytes.NewReader(raw)
+		if args[0] == "network" {
+			args = []string{"networks"}
 		}
 	case "delegation", "logout":
 		if len(args) != 1 {
@@ -489,6 +520,14 @@ func run(args []string) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if sheet && resp.StatusCode == 200 {
+		var out struct{ Sheet string }
+		if err = json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			return errors.New("unexpected answer")
+		}
+		_, err = io.WriteString(os.Stdout, out.Sheet)
+		return err
+	}
 	if _, err = io.Copy(os.Stdout, resp.Body); err != nil {
 		return err
 	}

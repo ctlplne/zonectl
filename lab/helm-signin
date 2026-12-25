@@ -1,0 +1,20 @@
+# Part of lab/helm-live. Runs in the network of the management pod, with curl of
+# the node. Arguments: a synthetic account and the address of the sign-in
+# service. Prints the session token.
+user=$1; at=$2
+umask 077
+jar=$(mktemp); trap 'rm -f "$jar" "$jar.page"' EXIT
+web(){ curl -s --max-time 20 --cacert /tmp/id-ca.crt --resolve "id.example.test:8443:$at" -b "$jar" -c "$jar" "$@"; }
+b64(){ openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+verifier=$(openssl rand 32 | b64)
+challenge=$(printf %s "$verifier" | openssl dgst -sha256 -binary | b64)
+start=$(web -o /dev/null -w '%{redirect_url}' "http://127.0.0.1:8771/login?name=Example&challenge=$challenge")
+case "$start" in https://id.example.test:8443/*) ;; *) echo "no sign-in service: $start" >&2; exit 1 ;; esac
+web -o "$jar.page" "$start"
+form=$(sed -n 's/.*action="\([^"]*\)".*/\1/p' "$jar.page" | head -1 | sed 's/&amp;/\&/g')
+back=$(web -o /dev/null -w '%{redirect_url}' --data-urlencode "username=$user" --data-urlencode "password=$password" "$form")
+case "$back" in http://127.0.0.1:8771/callback*) ;; *) echo "the sign-in service refused: $back" >&2; exit 1 ;; esac
+code=$(web -o /dev/null -w '%{redirect_url}' "$back" | sed -n 's/.*#login=//p')
+web -H 'Content-Type: application/json' -d "{\"ID\":\"$code\",\"Verifier\":\"$verifier\"}" http://127.0.0.1:8771/v1/session | jq -er .Token
+# Nothing else is open to the pod.
+if curl -s -k --max-time 4 -o /dev/null https://10.96.0.1:443/; then echo 'the pod reached the Kubernetes API' >&2; exit 1; fi

@@ -57,7 +57,8 @@ type siteEntry struct {
 func siteID(s ddi.Scope) string { return ddi.Fingerprint(s)[:12] }
 
 // loadServer reads one site. Management of a remote site has no use for the
-// credential files, so only a program at the site checks them.
+// credential files of its servers, so only a program at the site checks them.
+// The site's worker in turn needs no secret for sign-in or webhooks.
 func loadServer(path string) (*Server, error) { return loadSite(path, false) }
 
 func loadSite(path string, atSite bool) (*Server, error) {
@@ -101,9 +102,6 @@ func loadSite(path string, atSite bool) (*Server, error) {
 		}
 		s.watched = newWatched()
 	}
-	for _, h := range s.Webhooks {
-		files = append(files, h.SecretFile)
-	}
 	if atSite || !s.Remote {
 		if err = secret.Check(files...); err != nil {
 			return nil, err
@@ -130,8 +128,10 @@ func loadSite(path string, atSite bool) (*Server, error) {
 		if err = s.Login.validate(); err != nil {
 			return nil, err
 		}
-		if err = secret.Check(s.Login.ClientSecretFile); err != nil {
-			return nil, err
+		if !atSite {
+			if err = secret.Check(s.Login.ClientSecretFile); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, x := range s.Templates {
@@ -155,21 +155,27 @@ func loadSite(path string, atSite bool) (*Server, error) {
 	if err = provider.ValidateDomains(s.Domains); err != nil {
 		return nil, err
 	}
-	hooks := map[string]bool{}
-	if s.Watch != nil {
-		if err := s.Watch.validate(); err != nil {
-			return nil, err
-		}
-		s.watched = newWatched()
+	if s.Networks != "" && !networkPlanName.MatchString(s.Networks) {
+		return nil, errors.New("Networks is a short name for the network plan, such as main")
 	}
+	hooks := map[string]bool{}
 	for _, h := range s.Webhooks {
 		if err = h.validate(); err != nil {
 			return nil, err
 		}
-		if _, err = h.secret(); err != nil || hooks[h.Name] {
-			return nil, errors.New("webhook " + h.Name + " has no readable secret or is configured twice")
+		if hooks[h.Name] {
+			return nil, errors.New("webhook " + h.Name + " is configured twice")
 		}
 		hooks[h.Name] = true
+		if atSite {
+			continue
+		}
+		if err = secret.Check(h.SecretFile); err != nil {
+			return nil, err
+		}
+		if _, err = h.secret(); err != nil {
+			return nil, errors.New("webhook " + h.Name + " has no readable secret")
+		}
 	}
 	return &s, nil
 }
@@ -183,6 +189,7 @@ func newEstate(servers []*Server) (*Estate, error) {
 	people := map[string][2]string{}
 	locks := map[string]string{}
 	owners := map[string]string{}
+	planners := map[string]string{}
 	for _, s := range servers {
 		a := s.Provider.Scope
 		p := netip.MustParsePrefix(a.Prefix)
@@ -219,7 +226,13 @@ func newEstate(servers []*Server) (*Estate, error) {
 				return nil, err
 			}
 		}
-		s.logins = e.logins
+		if s.Networks != "" {
+			if old, ok := planners[a.Tenant]; ok {
+				return nil, fmt.Errorf("sites %s and %s both look after the network plan. Keep Networks at one of them", old, a.Site)
+			}
+			planners[a.Tenant] = a.Site
+		}
+		s.logins, s.estate = e.logins, e
 		s.cache = new(siteCache)
 		e.sites = append(e.sites, &estateSite{Server: s, id: siteID(a), slots: make(chan struct{}, siteSlots)})
 	}

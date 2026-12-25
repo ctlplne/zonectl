@@ -22,7 +22,13 @@ type DB struct {
 	Remote bool
 	// Leases tells that this database has the tables for workers.
 	Leases bool
+	// plan names a network plan. Its events belong to the tenant, not to a site.
+	plan string
 }
+
+// NetworkPlan opens a network plan of the same tenant instead of this site.
+func (db DB) NetworkPlan(name string) DB { return DB{Pool: db.Pool, Scope: db.Scope, plan: name} }
+
 type Event struct {
 	Seq                  int64
 	Actor, Kind, Request string
@@ -38,8 +44,19 @@ type Tx struct {
 // key names the scope in every row.
 func (db DB) key() string {
 	s := db.Scope
-	b, _ := json.Marshal([]string{s.Site, s.Domain, s.View, s.Prefix, s.Zone, s.Reverse})
+	parts := []string{s.Site, s.Domain, s.View, s.Prefix, s.Zone, s.Reverse}
+	if db.plan != "" {
+		parts = []string{"network plan", db.plan}
+	}
+	b, _ := json.Marshal(parts)
 	return string(b)
+}
+
+func (db DB) subnet() string {
+	if db.plan != "" {
+		return "1"
+	}
+	return strconv.Itoa(db.Scope.SubnetID)
 }
 
 // guard refuses a runtime role or tables that would bypass row-level security.
@@ -75,7 +92,7 @@ func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {
 	if err = guard(ctx, tx); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, setScope, s.Tenant, key, strconv.Itoa(s.SubnetID)); err != nil {
+	if _, err = tx.Exec(ctx, setScope, s.Tenant, key, db.subnet()); err != nil {
 		return err
 	}
 	if write {
@@ -320,6 +337,26 @@ func (t *Tx) Moves() ([]ddi.ZoneMove, error) {
 		return nil, err
 	}
 	return ddi.Moves(events)
+}
+
+// NetSeq returns the number of the last event of a network plan, or 0.
+func (t *Tx) NetSeq() (int64, error) {
+	var n int64
+	err := t.QueryRow(t.ctx, workSeq, ddi.NetEvents).Scan(&n)
+	return n, err
+}
+
+// Networks rebuilds a network plan and every request to change it.
+func (t *Tx) Networks() (ddi.Networks, []ddi.NetChange, error) {
+	rows, err := t.Query(t.ctx, byKind, ddi.NetEvents)
+	if err != nil {
+		return ddi.Networks{}, nil, err
+	}
+	events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.WindowEvent])
+	if err != nil {
+		return ddi.Networks{}, nil, err
+	}
+	return ddi.NetHistory(events)
 }
 
 // Windows rebuilds change freezes and schedules from the stored events.

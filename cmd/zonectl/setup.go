@@ -50,6 +50,9 @@ Use - for an input file to read the body from stdin after any token line.
   windows | freeze FILE.json | unfreeze FILE.json
   schedule FILE.json | unschedule FILE.json
   domains | register FILE.csv | delegation
+  networks [ADDRESS, PREFIX, VLAN OR TEXT] | network sheet | network check SHEET.csv
+  network ask ID REASON SHEET.csv | network approve ID REVISION
+  network withdraw ID REVISION REASON | renumber NEW_NETWORK (rehearsal only)
   login NAME TOKEN_FILE | logout
   request FILE.json | approve FILE.json | apply FILE.json | observe FILE.json
   retire FILE.json | review FILE.json | withdraw FILE.json | release FILE.json

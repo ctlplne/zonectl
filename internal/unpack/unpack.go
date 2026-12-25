@@ -27,6 +27,8 @@ type Bundle struct {
 	Inventory  ddi.Snapshot
 	Ownership  []Change
 	Exceptions []string
+	// NetworkPlan is there if this site looked after it.
+	NetworkPlan *struct{ Entries []ddi.Block }
 }
 
 // Change is a device that zonectl added or removed itself.
@@ -73,6 +75,11 @@ func Files(b Bundle) (map[string][]byte, error) {
 		return nil, err
 	}
 	out["plan.csv"] = plan
+	if b.NetworkPlan != nil {
+		if out["networks.csv"], err = table(ddi.NetSheet(b.NetworkPlan.Entries)); err != nil {
+			return nil, err
+		}
+	}
 	if err := source(s, out, note); err != nil {
 		return nil, err
 	}

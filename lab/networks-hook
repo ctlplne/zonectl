@@ -1,0 +1,15 @@
+#!/bin/sh
+# ISC dhclient hook for every device in the disposable client guest. It takes the
+# old address away when a device moves to another network.
+set -eu
+case "$interface" in ddi0) out=/run/observations ;; plotter0|laptop0) out=/run/$interface.records ;; *) exit 1 ;; esac
+case "$reason" in
+ BOUND|RENEW|REBIND|REBOOT)
+  if [ "${old_ip_address:-$new_ip_address}" != "$new_ip_address" ]; then ip -4 address del "$old_ip_address/24" dev "$interface" 2>/dev/null || true; fi
+  route=; if [ "$interface" != ddi0 ]; then route=noprefixroute; fi
+  ip -4 address replace "$new_ip_address/24" dev "$interface" $route
+  servers=$(echo "$new_domain_name_servers" | tr ' ' ',')
+  printf '%s %s %s %s %s %s\n' "$reason" "$new_ip_address" "$servers" "$new_domain_name" "$new_dhcp_lease_time" "$(date +%s)" >>"$out"
+ ;;
+ EXPIRE|FAIL|RELEASE|STOP) ip -4 address flush dev "$interface" ;;
+esac

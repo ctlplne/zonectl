@@ -32,7 +32,7 @@ docker run -d $common --name "$db" --tmpfs /var/lib/postgresql/data -e PGPORT=54
 docker run -d $common --name "$cache" "$cache_image" valkey-server --bind 127.0.0.1 --port 6380 --save '' --appendonly no >/dev/null
 # launch starts an application guest on the named database.
 launch(){
-docker run -d $common --name "$netbox" --entrypoint sleep "$netbox_image" 1800 >/dev/null
+docker run -d $common --name "$netbox" --entrypoint sleep "$netbox_image" 5400 >/dev/null
 docker exec -i -e DATABASE="$1" "$netbox" sh -es <<'INNER'
 umask 077
 cat >/tmp/env <<END
@@ -54,11 +54,12 @@ INNER
 docker cp lab/netbox-fixture.py "$netbox:/tmp/fixture.py"
 docker exec -d "$netbox" bash -c '. /tmp/env; cd /opt/netbox/netbox; exec /opt/netbox/docker-entrypoint.sh /opt/netbox/launch-netbox.sh >/tmp/log 2>&1'
 ready=no
-for i in $(seq 1 150); do
+# NetBox first builds its database. On a busy computer that takes many minutes.
+for i in $(seq 1 600); do
  if docker exec "$netbox" sh -c 'grep -q "configuration loaded successfully" /tmp/log 2>/dev/null'; then ready=yes; break; fi
  sleep 2
 done
-if [ "$ready" != yes ]; then docker exec "$netbox" tail -20 /tmp/log; exit 1; fi
+if [ "$ready" != yes ]; then docker exec "$netbox" tail -20 /tmp/log; echo 'NetBox itself did not start within 20 minutes'; exit 1; fi
 # The first request loads the application. Do not time that as a product read.
 docker exec "$netbox" curl -s -o /dev/null --max-time 180 http://127.0.0.1:8080/api/status/
 }

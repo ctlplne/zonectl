@@ -1,0 +1,281 @@
+#!/bin/sh
+# The network plan with two sites on one Kea server, then a rehearsed and a real
+# move of three live devices to a new network. Run after ./lab/run managed,
+# ./lab/execute, ./lab/client printer and ./lab/attest. Finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+client=zonectl-ddi-device
+phase(){
+ { cat; echo "echo $2 >/run/networks-phase"; } | docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/netops "$1" sh -es
+ test "$(docker exec "$1" cat /run/networks-phase)" = "$2"
+}
+docker exec "$server" sh -ec 'jq -e ".Execution.Exclusive==true and .Networks==null" /run/zc/config >/dev/null; ZONECTL_TOKEN_FILE=/run/zc/netops zonectl changes | jq -e "length==1 and .[0].State==\"verified\"" >/dev/null'
+docker cp lab/. "$server:/lab/"
+docker cp examples/networks.csv "$server:/run/networks.csv"
+phase "$server" setup <<'INNER'
+umask 077
+# The new network sits beside the old one on the same link, as during a real
+# move. zonectl did not make it, the network team did. Its devices have no route
+# to the old address of the DHCP server, so the server has an own one for them.
+ip address add 198.18.96.10/24 dev ddi0
+jq '.Dhcp4 |= (.subnet4[0] as $old | .subnet4=[] | .["shared-networks"]=[{"name":"floor","subnet4":[
+ ($old|.["option-data"]+=[{"name":"routers","data":"192.0.2.1"}]),
+ {"id":10,"subnet":"198.18.96.0/24","pools":[{"pool":"198.18.96.100 - 198.18.96.149"}],"reservations":[],
+  "option-data":[{"name":"dhcp-server-identifier","data":"198.18.96.10"},{"name":"domain-name-servers","data":"198.18.96.10"},{"name":"domain-name","data":"lab.test"},{"name":"routers","data":"198.18.96.1"}]}]}])' /run/kea/kea.conf >/run/kea/next.conf
+kea-dhcp4 -t /run/kea/next.conf >/run/test4.log 2>&1 || { tail -5 /run/test4.log; exit 1; }
+pid=$(cat /run/kea.pid); test "$(cat /proc/$pid/comm)" = kea-dhcp4; kill "$pid"
+for i in $(seq 1 20); do if [ ! -e "/proc/$pid" ]; then break; fi; sleep 1; done
+mv /run/kea/next.conf /run/kea/kea.conf; rm -f /run/kea/dhcp4.sock
+kea-dhcp4 -c /run/kea/kea.conf >>/run/kea.log 2>&1 &
+echo $! >/run/kea.pid
+for i in $(seq 1 30); do if [ -S /run/kea/dhcp4.sock ]; then break; fi; sleep 1; done
+chmod 600 /run/kea/dhcp4.sock
+P="pdnsutil --config-dir=/run/pdns"
+$P create-zone 96.18.198.in-addr.arpa ns.lab.test >/dev/null 2>&1
+$P set-meta 96.18.198.in-addr.arpa SOA-EDIT-API DEFAULT >/dev/null
+$P delete-rrset 2.0.192.in-addr.arpa 45 PTR >/dev/null
+$P add-record 2.0.192.in-addr.arpa 46 PTR 20 plotter.lab.test. >/dev/null
+$P add-record lab.test forgotten A 20 192.0.2.99 >/dev/null
+$P add-record lab.test mail TXT 20 '"v=spf1 ip4:192.0.2.0/24 -all"' >/dev/null
+sed -i 's/^local-address=.*/local-address=192.0.2.10,198.18.96.10/' /run/pdns/pdns.conf
+kill "$(cat /run/authority.pid)"; sleep 2
+pdns_server --config-dir=/run/pdns --daemon=no --guardian=no >/run/pdns.log 2>&1 &
+echo $! >/run/authority.pid
+sed -i -e 's/^local-address=.*/local-address=192.0.2.10,198.18.96.10/' -e 's|^allow-from=.*|allow-from=192.0.2.0/24,198.18.96.0/24|' -e 's/^forward-zones=/forward-zones=96.18.198.in-addr.arpa=192.0.2.10:5300,/' /run/pdns-recursor/recursor.conf
+kill "$(cat /run/recursor.pid)"; sleep 1
+pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >/run/recursor.log 2>&1 &
+echo $! >/run/recursor.pid
+for i in $(seq 1 30); do if dig +short +tries=1 +time=1 @198.18.96.10 plotter.lab.test A | grep -q '^192'; then break; fi; sleep 1; done
+dig +short +tries=1 +time=2 @198.18.96.10 plotter.lab.test A | grep -q '^192.0.2.46$'
+python3 /lab/estate-proxy.py 10 96.18.198.in-addr.arpa. >/run/estate-proxy.log 2>&1 &
+echo $! >/run/estate-proxy.pid
+jq '.Networks="main"' /run/zc/config >/run/zc/old
+jq '.Provider.Scope |= (.Site="bench-new"|.Prefix="198.18.96.0/24"|.Reverse="96.18.198.in-addr.arpa."|.SubnetID=10) |
+ .Provider.Socket="/run/zc/annex.sock" | .Provider.API="127.0.0.1:8084" | .Provider.Authority="198.18.96.10:5300" | .Provider.Resolver="198.18.96.10:53" |
+ .Execution.Scope=.Provider.Scope | .Execution.API="127.0.0.1:8085" | .Delegated={First:"198.18.96.50",Last:"198.18.96.59"}' /run/zc/config >/run/zc/new
+chown zonectl_runtime /run/zc/old /run/zc/new
+cat >/run/networks-lib.sh <<'LIB'
+start(){
+ if [ -f /run/api.pid ]; then kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; fi
+ runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable' zonectl serve "$@" >/run/api.log 2>&1 &
+ echo $! >/run/api.pid
+ for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done
+ cat /run/api.log; return 1
+}
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+old(){ ZONECTL_SITE=$(jq -r '.[0].ID' /run/sites) as "$@"; }
+new(){ ZONECTL_SITE=$(jq -r '.[1].ID' /run/sites) as "$@"; }
+kea(){ jq -c "$1" | socat -T 5 - UNIX-CONNECT:/run/kea/dhcp4.sock; }
+# The network team changes Kea with its own tools. Argument: a jq filter on Dhcp4.
+team(){
+ echo '{"command":"config-get"}' | kea . | jq -c ".arguments|del(.hash)|.Dhcp4|=($1)|{command:\"config-set\",arguments:.}" >/run/kea-change
+ kea . </run/kea-change | jq -e '.result==0' >/dev/null
+ echo '{"command":"config-write"}' | kea . | jq -e '.result==0' >/dev/null
+}
+LIB
+. /run/networks-lib.sh
+jq '.Networks="main"' /run/zc/new >/run/zc/twice; chown zonectl_runtime /run/zc/twice
+if start /run/zc/old /run/zc/twice >/dev/null 2>&1; then echo 'two sites look after one plan'; exit 1; fi
+grep -q 'both look after the network plan' /run/api.log
+start /run/zc/old /run/zc/new
+zonectl sites >/run/sites
+jq -e '[.[].Site]==["bench","bench-new"]' /run/sites >/dev/null
+printf 'address,name,device,owner\n192.0.2.10,ns.lab.test,02:00:00:00:00:10,Network team\n192.0.2.46,plotter.lab.test,02:00:00:00:00:45,Facilities\n' >/run/old.csv
+printf 'address,name,device,owner\n198.18.96.1,router.lab.test,02:00:00:00:00:f1,Network team\n' >/run/new.csv
+old netops refresh /run/old.csv | jq -e '.Snapshot.Network.Shared=="floor" and all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
+new netops refresh /run/new.csv | jq -e '.Snapshot.Network.Prefix=="198.18.96.0/24" and all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
+old netops networks | jq -e '.Entries==[] and (.Findings|length)==2 and (.Next|test("empty"))' >/dev/null
+echo 'PASS two sites on one link, and one of them looks after the empty network plan'
+INNER
+# Two more stock devices on the same link. The kernel would send their unicast
+# renewals from the wrong interface, so they renew by broadcast after 20 of 30 s.
+docker cp lab/networks-hook "$client:/run/lease-hook.next"
+docker exec -i "$client" sh -es <<'INNER'
+chmod 755 /run/lease-hook.next; mv /run/lease-hook.next /run/lease-hook
+echo 'backoff-cutoff 3;' >/run/extra.conf
+station(){
+ ip link add link ddi0 name "$1" address "$2" type macvlan mode bridge; ip link set "$1" up
+ : >"/run/$1.leases"; : >"/run/$1.records"
+ dhclient -4 -d -v -pf "/run/$1.dhcp.pid" -lf "/run/$1.leases" -cf /run/extra.conf -sf /run/lease-hook "$1" >"/run/$1.log" 2>&1 &
+ echo $! >"/run/$1.pid"
+}
+station plotter0 02:00:00:00:00:45
+station laptop0 02:00:00:00:00:77
+for i in $(seq 1 60); do if grep -q '^BOUND 192.0.2.46 ' /run/plotter0.records && grep -q '^BOUND 192.0.2.1[0-4][0-9] ' /run/laptop0.records; then break; fi; sleep 1; done
+grep -q '^BOUND 192.0.2.46 192.0.2.10 lab.test 30 ' /run/plotter0.records || { tail /run/plotter0.log; exit 1; }
+grep -q '^BOUND 192.0.2.1[0-4][0-9] 192.0.2.10 lab.test 30 ' /run/laptop0.records || { tail /run/laptop0.log; exit 1; }
+test -z "$(ip route show default)"
+echo devices >/run/networks-phase
+INNER
+test "$(docker exec "$client" cat /run/networks-phase)" = devices
+echo 'PASS three live devices in the old network: a managed printer, a plotter with a reservation and a laptop without one'
+
+browser=$(docker run -d --pull never --rm --name zonectl-networks-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 900)
+extras(){
+ docker rm -f -v "$browser" >/dev/null 2>&1 || true
+ docker exec "$client" sh -c 'for d in plotter0 laptop0; do if [ -f /run/$d.pid ]; then kill -KILL "$(cat /run/$d.pid)" 2>/dev/null; rm /run/$d.pid; fi; if [ -d /sys/class/net/$d ]; then ip link del $d; fi; done' || true
+}
+trap extras EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/networks.cjs "$browser:/tmp/networks.cjs"
+docker cp examples/networks.csv "$browser:/tmp/networks.csv"
+for role in netops developer reviewer client; do
+ docker exec "$server" cat "/run/zc/$role" | docker exec -i "$browser" sh -c 'umask 077; cat >"/tmp/$1"' sh "$role"
+done
+docker exec "$browser" node /tmp/networks.cjs plan
+
+phase "$server" plan <<'INNER'
+. /run/networks-lib.sh
+old netops networks >/run/networks
+jq -e '([.Entries[]|select(.Domain=="office" and .Name=="Cameras" and .Prefix=="198.18.0.0/26")]|length)==1 and ([.Entries[]|select(.Prefix=="192.0.2.0/24" and .Domain=="office")][0].Sites[0]|.Site=="bench" and .Devices>=3) and (.Requests|length)==2' /run/networks >/dev/null || { cat /run/networks; exit 1; }
+# A live device on the border of two halves stops the split, before the request
+# and again before the approval.
+printf 'action,domain,prefix,length\nsplit,office,192.0.2.0/24,25\n' >/run/split.csv
+team '(."shared-networks"[0].subnet4[]|select(.id==7)|.reservations)+=[{"hw-address":"02:00:00:00:00:28","ip-address":"192.0.2.128","hostname":"badge"}]'
+if old netops network check /run/split.csv >/run/refused 2>&1; then exit 1; fi
+grep -q '192.0.2.128 (badge)' /run/refused
+team '(."shared-networks"[0].subnet4[]|select(.id==7)|.reservations)|=map(select(.hostname!="badge"))'
+old netops network ask net-split-old 'Two teams share this floor' /run/split.csv >/run/split
+jq -e '.State=="proposed" and (.Rows|length)==3 and any(.Notes[]; test("pool 192.0.2.100 ?- ?192.0.2.149 crosses a new border")) and any(.Notes[]; test("192.0.2.128/25"))' /run/split >/dev/null
+team '(."shared-networks"[0].subnet4[]|select(.id==7)|.reservations)+=[{"hw-address":"02:00:00:00:00:28","ip-address":"192.0.2.127","hostname":"badge"}]'
+if old reviewer network approve net-split-old "$(jq -r .Revision /run/split)" >/run/refused 2>&1; then exit 1; fi
+grep -q '192.0.2.127 (badge)' /run/refused
+team '(."shared-networks"[0].subnet4[]|select(.id==7)|.reservations)|=map(select(.hostname!="badge"))'
+# Without the DHCP server, nobody knows which addresses are in use.
+mv /run/zc/readonly.sock /run/zc/readonly.held
+if old reviewer network approve net-split-old "$(jq -r .Revision /run/split)" >/run/refused 2>&1; then exit 1; fi
+mv /run/zc/readonly.held /run/zc/readonly.sock
+grep -q 'Site bench did not answer completely' /run/refused
+old reviewer network approve net-split-old "$(jq -r .Revision /run/split)" >/dev/null
+old netops networks | jq -e 'any(.Findings[]; .Where=="Site bench" and (.Problem|test("divides 192.0.2.0/24 into 192.0.2.0/25, 192.0.2.128/25")))' >/dev/null
+echo 'PASS a live device stopped a split when it was requested and when it was approved, a silent DHCP server did too, and the approved split shows as a difference to the subnet that Kea serves'
+printf 'action,domain,prefix,name\nmerge,office,192.0.2.0/24,Printers and desks\n' >/run/merge.csv
+old netops network ask net-merge-old 'One team again' /run/merge.csv >/run/merge
+old reviewer network approve net-merge-old "$(jq -r .Revision /run/merge)" >/dev/null
+printf 'action,domain,prefix,kind,name,owner,vlan,group\nadd,office,198.18.96.0/24,network,Printers and desks,Network team,20,hq\n' >/run/target.csv
+old netops network ask net-target-1 'New range for the floor' /run/target.csv >/run/target
+old reviewer network approve net-target-1 "$(jq -r .Revision /run/target)" >/dev/null
+old netops networks | jq -e '.Findings==[]' >/dev/null
+# The sheet of the plan sets the same plan again.
+old netops network sheet >/run/again.csv
+if old netops network check /run/again.csv >/run/refused 2>&1; then exit 1; fi
+grep -q 'changes nothing' /run/refused
+# No sign of the plan at the servers.
+test "$(grep -c '^accepted' /run/read-trace)" = 2
+echo 'PASS the plan was merged back, extended and written as a sheet, and none of it reached DNS or DHCP'
+INNER
+
+phase "$server" rehearse <<'INNER'
+. /run/networks-lib.sh
+if old developer renumber 198.18.96.0/24 >/run/refused 2>&1; then exit 1; fi
+old netops renumber 198.18.96.0/24 >/run/rehearsal
+jq -e '.Ready and .Problems==[] and .Dynamic==1 and .Room>=48 and .Leases==3 and
+ ([.Devices[]|[.From,.To,.State]]==[["192.0.2.10","198.18.96.10","waiting"],["192.0.2.46","198.18.96.46","waiting"],["192.0.2.50","198.18.96.50","waiting"]]) and
+ (.Devices[2].Change=="printer-07-001") and
+ any(.Records[]; .Name=="forgotten.lab.test." and .To=="") and any(.Records[]; .Type=="TXT" and .Name=="mail.lab.test.") and
+ any(.Records[]; .Type=="PTR" and .To=="46.96.18.198.in-addr.arpa. plotter.lab.test.") and
+ any(.Settings[]; test("Clients of site bench get domain-name-servers 192.0.2.10. Change it to 198.18.96.10")) and
+ any(.Steps[]; .When=="No earlier than 30 seconds after the change") and any(.Notes[]; test("up to 35 seconds"))' /run/rehearsal >/dev/null || { cat /run/rehearsal; exit 1; }
+old netops renumber 198.18.97.0/24 | jq -e '(.Ready|not) and any(.Problems[]; test("No site of zonectl serves"))' >/dev/null
+echo 'PASS the rehearsal found every device, record and setting, and changed nothing'
+# The network team makes the change it rehearsed, with its own tools.
+date +%s >/run/changed
+team '(."shared-networks"[0].subnet4[]|select(.id==7))|=(.pools=[]|.reservations|=map(select(.hostname!="plotter"))) | (."shared-networks"[0].subnet4[]|select(.id==10)|.reservations)+=[{"hw-address":"02:00:00:00:00:45","ip-address":"198.18.96.46","hostname":"plotter"}]'
+P="pdnsutil --config-dir=/run/pdns"
+$P replace-rrset lab.test plotter A 20 198.18.96.46 >/dev/null
+$P replace-rrset lab.test ns A 30 198.18.96.10 >/dev/null
+$P replace-rrset lab.test mail TXT 20 '"v=spf1 ip4:198.18.96.0/24 -all"' >/dev/null
+$P delete-rrset lab.test forgotten A >/dev/null
+$P delete-rrset 2.0.192.in-addr.arpa 46 PTR >/dev/null
+$P add-record 96.18.198.in-addr.arpa 46 PTR 20 plotter.lab.test. >/dev/null
+INNER
+docker exec -i "$client" sh -es <<'INNER'
+for i in $(seq 1 60); do if grep -q ' 198.18.96.46 ' /run/plotter0.records && grep -q ' 198.18.96.1[0-4][0-9] ' /run/laptop0.records; then break; fi; sleep 1; done
+grep ' 198.18.96.46 198.18.96.10 lab.test 30 ' /run/plotter0.records | head -1 >/run/plotter.moved
+grep ' 198.18.96.1[0-4][0-9] 198.18.96.10 lab.test 30 ' /run/laptop0.records | head -1 >/run/laptop.moved
+test -s /run/plotter.moved && test -s /run/laptop.moved || { tail /run/plotter0.log /run/laptop0.log; exit 1; }
+if [ "$(ip -4 -o address show dev plotter0 | wc -l)" != 1 ]; then ip -4 address show dev plotter0; exit 1; fi
+grep -q '^RENEW 192.0.2.50 ' /run/observations
+# These devices have an address without a route. Ask from the plotter's place.
+ip route add 198.18.96.10/32 dev plotter0 src 198.18.96.46
+# The resolver may still remember the old address for the lifetime of 20 seconds.
+for i in $(seq 1 30); do if [ "$(dig +short +tries=1 +time=3 @198.18.96.10 plotter.lab.test A)" = 198.18.96.46 ]; then break; fi; sleep 1; done
+test "$(dig +short +tries=1 +time=3 @198.18.96.10 plotter.lab.test A)" = 198.18.96.46
+test "$(dig +short +tries=1 +time=3 @198.18.96.10 -x 198.18.96.46)" = plotter.lab.test.
+ip route del 198.18.96.10/32 dev plotter0
+echo moved >/run/networks-phase
+INNER
+test "$(docker exec "$client" cat /run/networks-phase)" = moved
+changed=$(docker exec "$server" cat /run/changed)
+for d in plotter laptop; do
+ took=$(( $(docker exec "$client" cut -d' ' -f6 /run/$d.moved) - changed ))
+ test "$took" -le 32 # the predicted 30 seconds, and the clocks count whole ones
+ echo "PASS the $d moved to its predicted network by itself after $took s, within the 30 s that the rehearsal gave"
+done
+
+phase "$server" printer <<'INNER'
+. /run/networks-lib.sh
+# Leases of the old network that nobody renews any more must end first.
+for i in $(seq 1 40); do old netops renumber 198.18.96.0/24 >/run/progress; if [ "$(jq .Leases /run/progress)" = 1 ]; then break; fi; sleep 1; done
+jq -e '([.Devices[]|.State]==["moved","moved","waiting"]) and .Leases==1 and .Dynamic==0 and ([.Records[]|.Name]|sort)==["50.2.0.192.in-addr.arpa.","printer-07.lab.test."]' /run/progress >/dev/null || { cat /run/progress; exit 1; }
+echo 'PASS the same rehearsal shows two devices moved and what is left: the printer that zonectl manages'
+# The new site refuses the printer while the old one holds it.
+jq '.ID="printer-07-new"|.Request.Reason="Moved with the floor"' /lab/request.json >/run/again
+if new developer request /run/again >/run/refused 2>&1; then exit 1; fi
+grep -q 'printer-07-new\|another\|already' /run/refused
+jq '.Reason="Moves to the new network"' /run/approve >/run/retire-request
+old developer retire /run/retire-request >/run/retirement || { cat /run/retirement; exit 1; }
+jq '{ID:.Plan.ID,Revision}' /run/retirement >/run/removal
+old reviewer review /run/removal >/dev/null
+date +%s >/run/withdrawn
+old netops withdraw /run/removal | jq -e '.State=="on-hold"' >/dev/null
+if new developer request /run/again >/run/refused 2>&1; then exit 1; fi
+grep -q 'Another site in this routing domain holds this device' /run/refused
+for i in $(seq 1 40); do if old netops release /run/removal | jq -e '.State=="retired"' >/dev/null; then break; fi; sleep 1; done
+new developer request /run/again >/run/second || { cat /run/second; exit 1; }
+jq -e '.Plan.Claim.Address=="198.18.96.50"' /run/second >/dev/null
+jq '{ID:.Plan.ID,Revision}' /run/second >/run/approve
+new reviewer approve /run/approve >/dev/null
+new netops apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+gap=$(( $(date +%s)-$(cat /run/withdrawn) ))
+test "$gap" -le 60 # 35 s for the release that the rehearsal gave, and the commands in between
+echo "PASS the printer was released, requested, approved and published in the new network at the predicted address. Its name had no address for $gap s"
+INNER
+docker exec "$client" sh -ec 'for i in $(seq 1 60); do if grep -q "^RENEW 198.18.96.50 198.18.96.10 lab.test 30 " /run/observations; then exit; fi; sleep 1; done; cat /run/observations; tail /run/client.log; exit 1'
+docker exec "$client" sh -ec '
+ set -- $(grep "^RENEW 198.18.96.50 " /run/observations | tail -1)
+ bound=$(grep "^BOUND " /run/observations | tail -1 | cut -d" " -f6)
+ name=$(dig +short +tries=1 +time=3 @"$3" -x "$2"); a=$(dig +short +tries=1 +time=3 @"$3" "$name" A)
+ printf "{\"Device\":\"%s\",\"Address\":\"%s\",\"Domain\":\"%s\",\"DNS\":\"%s\",\"Forward\":\"%s\",\"Reverse\":\"%s\",\"Lifetime\":%s,\"Bound\":%s,\"Renewed\":%s,\"Queried\":%s,\"Location\":\"bench-new/internal\"}" "$(cat /sys/class/net/ddi0/address)" "$2" "$4" "$3" "$a" "$name" "$5" "$bound" "$6" "$(date +%s)"
+' | docker exec -i "$server" sh -c 'jq -s ".[0]*.[1]" /run/approve - >/run/new-report'
+phase "$server" finish <<'INNER'
+. /run/networks-lib.sh
+new client observe /run/new-report >/run/verified || { cat /run/verified; exit 1; }
+jq -e '.State=="verified"' /run/verified >/dev/null
+for i in $(seq 1 40); do old netops renumber 198.18.96.0/24 >/run/progress; if [ "$(jq .Leases /run/progress)" = 0 ]; then break; fi; sleep 1; done
+jq -e '.Leases==0 and .Records==[] and (.Steps|length)==1 and (.Steps[0].What|test("Remove the old network"))' /run/progress >/dev/null || { cat /run/progress; exit 1; }
+echo 'PASS a real client verified the printer at its new address, and the rehearsal finds nothing left in the old network'
+printf 'action,domain,prefix\nremove,office,192.0.2.0/24\n' >/run/remove.csv
+if old netops network check /run/remove.csv >/run/refused 2>&1; then exit 1; fi
+grep -q 'Site bench' /run/refused
+old netops export >/run/old-export
+zonectl unpack /run/old-export /run/leaving >/dev/null
+# The plan belongs to the tenant. The new site looks after it once the old one is gone.
+start /run/zc/twice
+as netops networks | jq -e '([.Entries[]|select(.Domain=="office")]|length)>=7 and .Findings==[] and any(.Requests[]; .ID=="net-split-old" and .Decider=="reviewer")' >/dev/null
+as netops network check /run/leaving/networks.csv >/run/refused 2>&1 && exit 1
+grep -q 'changes nothing' /run/refused
+as netops network ask net-remove-old 'The floor has moved' /run/remove.csv >/run/remove
+as reviewer network approve net-remove-old "$(jq -r .Revision /run/remove)" >/dev/null
+as netops networks 192.0.2.7 | jq -e '[.Entries[]|.Domain]|unique==["lab","office"] or .==["lab","office"]' >/dev/null
+as netops networks 192.0.2.7 | jq -e 'all(.Entries[]; .Prefix!="192.0.2.0/24" or .Domain=="lab")' >/dev/null
+echo 'PASS the old network left the plan only after its site was gone, and the export held the whole plan'
+INNER
+for kind in networks rehearsal split; do docker exec "$server" cat "/run/$kind" | ruby api/response.rb "$(echo $kind | sed 's/rehearsal/renumber/;s/split/network/')"; done
+extras
+trap - EXIT
+docker exec "$server" sh -c 'kill "$(cat /run/estate-proxy.pid)"; ip address del 198.18.96.10/24 dev ddi0'
+./lab/run verify
+echo 'PASS extra devices and addresses removed. Run ./lab/run clean next'

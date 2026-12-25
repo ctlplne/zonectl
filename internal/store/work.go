@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"slices"
 	"zonectl/internal/ddi"
 )
@@ -74,12 +75,33 @@ func (t *Tx) Claims(except string) ([]ddi.Assignment, error) {
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[ddi.Assignment])
 }
+
+// Held explains why a claim is refused although this site has no such device or
+// address. The other site stays unnamed, because this one cannot see it.
+type Held struct{ problem string }
+
+func (h Held) Error() string { return h.problem }
+
+func heldElsewhere(err error) error {
+	var bad *pgconn.PgError
+	if !errors.As(err, &bad) || bad.Code != "23505" || bad.TableName != "claims" {
+		return err
+	}
+	switch bad.ConstraintName {
+	case "claims_tenant_domain_device_key":
+		return Held{"another site in this routing domain holds this device. Retire it there first. Its old address must be released before you ask again"}
+	case "claims_pkey":
+		return Held{"another site in this routing domain holds this address"}
+	}
+	return err
+}
+
 func (t *Tx) Propose(plan ddi.Plan) (Work, error) {
 	w := Work{ddi.Fingerprint(plan), "proposed", plan}
 	a := plan.Claim
 	_, err := t.Exec(t.ctx, "INSERT INTO zonectl.claims (tenant,domain,scope,address,name,device,change_id) VALUES ($1,$2,$3,$4,$5,$6,$7)", t.Tenant, plan.Scope.Domain, t.Key, a.Address, a.Name, a.Device, plan.ID)
 	if err != nil {
-		return Work{}, err
+		return Work{}, heldElsewhere(err)
 	}
 	_, err = t.Exec(t.ctx, "INSERT INTO zonectl.work (tenant,scope,id,revision,state,plan) VALUES ($1,$2,$3,$4,$5,$6)", t.Tenant, t.Key, plan.ID, w.Revision, w.State, plan)
 	if err != nil {

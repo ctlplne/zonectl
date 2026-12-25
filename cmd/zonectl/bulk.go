@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -158,6 +159,10 @@ func (s *Server) requestAll(ctx context.Context, id string, list []ddi.Request, 
 		var stored []store.Work
 		for _, p := range plans {
 			w, e := t.Propose(p)
+			if held := (store.Held{}); errors.As(e, &held) {
+				problem = "Nothing was claimed. " + strings.TrimSuffix(p.Claim.Name, ".") + ": " + held.Error() + "."
+				return errStop
+			}
 			if e != nil {
 				return e
 			}
@@ -166,6 +171,9 @@ func (s *Server) requestAll(ctx context.Context, id string, list []ddi.Request, 
 		out = bulkOf(id, stored, nil)
 		return nil
 	})
+	if errors.Is(err, errStop) {
+		err = nil
+	}
 	return out, problem, err
 }
 

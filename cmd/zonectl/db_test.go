@@ -251,6 +251,20 @@ func newBench(t *testing.T) *bench {
 
 func (b *bench) do(who, path string, body any, want int, out any) string {
 	b.t.Helper()
+	w := b.try(who, path, body)
+	if w.Code != want {
+		b.t.Fatalf("%s %s: %d, want %d: %s", who, path, w.Code, want, w.Body.String())
+	}
+	if out != nil {
+		if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
+			b.t.Fatal(err)
+		}
+	}
+	return w.Body.String()
+}
+
+// try sends one request and leaves the judgement to the caller.
+func (b *bench) try(who, path string, body any) *httptest.ResponseRecorder {
 	method, raw := "GET", ""
 	switch v := body.(type) {
 	case nil:
@@ -264,15 +278,7 @@ func (b *bench) do(who, path string, body any, want int, out any) string {
 	r.Header.Set("Authorization", "Bearer "+b.tokens[who])
 	w := httptest.NewRecorder()
 	b.ServeHTTP(w, r)
-	if w.Code != want {
-		b.t.Fatalf("%s %s: %d, want %d: %s", who, path, w.Code, want, w.Body.String())
-	}
-	if out != nil {
-		if err := json.Unmarshal(w.Body.Bytes(), out); err != nil {
-			b.t.Fatal(err)
-		}
-	}
-	return w.Body.String()
+	return w
 }
 
 type obj = map[string]any

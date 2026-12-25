@@ -123,6 +123,21 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 			out.Attention = append(out.Attention, ddi.Attention{ID: a.ID, Name: a.Name, Address: a.Address, State: ddi.AlertState, Role: "operator", Action: a.Problem + " " + a.Action})
 		}
 	}
+	if s.Networks != "" && (e.Role == "operator" || e.Role == "approver") {
+		st, err := s.readNetworks(ctx)
+		if err != nil {
+			return siteSummary{siteEntry: e, Problem: "The network plan could not be read.", Changes: map[string]int{}, Attention: []ddi.Attention{}, Next: "Check the database, then reload."}
+		}
+		for _, c := range st.changes {
+			if c.State == "proposed" {
+				a := ddi.Attention{ID: c.ID, Name: "Network plan", Owner: c.Requester, State: ddi.NetworkState, Role: "approver", Action: "Decide about this request. " + strings.Join(c.Summary[:min(len(c.Summary), 3)], ". ") + "."}
+				if !c.Current(st.plan) {
+					a.Role, a.Action = "requester", "The network plan changed after this request was made. Withdraw it and ask again."
+				}
+				out.Attention = append(out.Attention, a)
+			}
+		}
+	}
 	if s.watched != nil {
 		out.watched = s.watched.Load()
 	}

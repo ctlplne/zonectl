@@ -122,6 +122,10 @@ func (s *Server) change(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		}
 		return t.Transition(&result, u.ID, "approved")
 	})
+	if held := (store.Held{}); errors.As(err, &held) {
+		send(w, 409, sentence(held.Error()))
+		return
+	}
 	if err != nil {
 		send(w, 409, "Claim could not be committed. Refresh the inventory.")
 		return

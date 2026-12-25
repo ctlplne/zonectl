@@ -1,21 +1,24 @@
-"""Site-scoped lab access for the annex subnet. Separate from the bench proxies
-so that the test can stall one site without touching the other."""
+"""Site-scoped lab access for a second subnet. Separate from the bench proxies
+so that a test can stall one site without touching the other. Arguments: the Kea
+subnet ID and the reverse zone. Without them it serves the annex site."""
 import http.client
 import http.server
 import json
 import os
 import socket
 import socketserver
+import sys
 import threading
 
-ZONES = ['/api/v1/servers/localhost/zones/' + z for z in ('lab.test.', '18.198.in-addr.arpa.')]
+SUBNET, REVERSE = (int(sys.argv[1]), sys.argv[2]) if len(sys.argv) == 3 else (8, '18.198.in-addr.arpa.')
+ZONES = ['/api/v1/servers/localhost/zones/' + z for z in ('lab.test.', REVERSE)]
 OWNER = os.stat('/run/zc').st_uid
 
 class Kea(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(4)
         cmd = json.loads(self.rfile.readline(1024))
-        if cmd not in [{'command': 'config-get'}, {'command': 'lease4-get-all', 'arguments': {'subnets': [8]}}]:
+        if cmd not in [{'command': 'config-get'}, {'command': 'lease4-get-all', 'arguments': {'subnets': [SUBNET]}}]:
             return
         with socket.socket(socket.AF_UNIX) as up:
             up.settimeout(4)

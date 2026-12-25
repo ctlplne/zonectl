@@ -52,6 +52,61 @@
 <div id="space-moves"></div>
 <ul id="space-notes"></ul>
 </details>
+<details id="renumber" hidden>
+<summary>Rehearse a new address range</summary>
+<p>See what would happen if this site moved to another network: the new address of each device, the records and settings that name the old one, and how long clients can keep it. Nothing is changed. Run it again during the move to see what is left.</p>
+<form id="renumber-form"><label>New network <input name="Target" required placeholder="198.51.100.0/24" autocomplete="off"></label>
+<button>Rehearse the move</button></form>
+<p id="renumber-status" role="status"></p>
+<ul id="renumber-problems"></ul>
+<div id="renumber-steps"></div>
+<div id="renumber-devices"></div>
+<div id="renumber-records"></div>
+<ul id="renumber-notes"></ul>
+</details>
+<section id="networks" hidden aria-labelledby="networks-title">
+<h2 id="networks-title">Network plan</h2>
+<p>Every network of your organization, with its routing domain, VLAN and owner. The plan states what should be. It does not configure DNS, DHCP or routers.</p>
+<p id="networks-next" role="status"></p>
+<form id="networks-find"><label for="networks-term">Find a network</label>
+<input type="search" id="networks-term" maxlength="256" autocomplete="off" placeholder="Address, prefix, vlan 20, owner or text"><button>Find networks</button></form>
+<div id="networks-list"></div>
+<h3 id="networks-findings-title" hidden>Findings in the network plan</h3>
+<div id="networks-findings"></div>
+<h3 id="networks-requests-title" hidden>Requests to change the network plan</h3>
+<div id="networks-requests"></div>
+<details id="networks-panel"><summary>Ask for a change of the network plan</summary>
+<p>First check what a change would do. Another person then approves exactly what you see. Devices that would lose their network stop it.</p>
+<form id="networks-change">
+<label>What to do <select name="action">
+<option value="next">Take the next free network</option>
+<option value="add">Add an entry</option>
+<option value="edit">Change details</option>
+<option value="split">Split into equal parts</option>
+<option value="merge">Merge the parts of a network</option>
+<option value="remove">Remove an entry</option></select></label>
+<label>Routing domain <input name="domain" required autocomplete="off"></label>
+<label><span id="networks-where">Prefix</span> <input name="prefix" autocomplete="off" placeholder="10.20.0.0/16"></label>
+<label>New prefix length <input name="length" type="number" min="1" max="128" step="1"></label>
+<label>Kind of entry <select name="kind"><option value="">As it is, or a network</option><option value="network">Network</option><option value="container">Container to divide further</option><option value="reserved">Reserved, nobody may use it</option><option value="domain">Routing domain</option></select></label>
+<label>Name of the entry <input name="name" autocomplete="off"></label>
+<label>Responsible <input name="owner" autocomplete="off"></label>
+<label>VLAN number <input name="vlan" autocomplete="off"></label>
+<label>VLAN group <input name="group" autocomplete="off" placeholder="Where this number is valid"></label>
+<label>May ask for changes inside <input name="team" autocomplete="off" placeholder="user | group:NAME"></label>
+<label>May approve changes inside <input name="reviewers" autocomplete="off" placeholder="user | group:NAME"></label>
+<label>Custom fields <input name="fields" autocomplete="off" placeholder="room=B2 | cost-center=4711"></label>
+<label>Note on the entry <input name="note" autocomplete="off"></label>
+<p>Leave a field empty to keep its value. Enter a hyphen to clear it.</p>
+<button>Check this change</button>
+</form>
+<form id="networks-sheet"><label>Change sheet <input id="networks-csv" type="file" accept=".csv" required></label>
+<button>Check this sheet</button> <button id="networks-download" type="button">Download the plan as a sheet</button></form>
+<div id="networks-preview"></div>
+<form id="networks-submit" hidden><label>Reason for this request <input name="reason" required maxlength="500" autocomplete="off"></label>
+<button>Ask for approval</button></form>
+</details>
+</section>
 <section id="netbox" hidden aria-labelledby="netbox-title">
 <h2 id="netbox-title">External address plan</h2>
 <p><span id="plan-owner"></span> owns this site's plan. zonectl reads it and never changes it. Held addresses stay unavailable for new devices.</p>

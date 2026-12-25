@@ -1,0 +1,9 @@
+domain,prefix,kind,name,owner,vlan,group,team,reviewers,fields,note
+office,,domain,Office networks,Network team,,,,,rd=65000:1,
+office,192.0.0.0/16,container,Headquarters,Network team,,,,,,
+office,192.0.2.0/24,network,Printers and desks,Network team,20,hq,,,room=B2 | cost-center=4711,
+office,192.0.4.0/22,reserved,Kept for the new hall,Network team,,,,,,Decide by March
+office,198.18.0.0/16,container,Branches,Branch IT,,,developer,client,,Handed to the branch team
+office,198.18.1.0/24,network,Branch desks,Branch IT,30,branch-1,,,,
+lab,,domain,Test benches,Network team,,,,,,
+lab,192.0.2.0/24,network,A bench with the same addresses,Network team,,,,,,

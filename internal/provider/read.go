@@ -652,7 +652,7 @@ func options4(opts []option4) map[string]string {
 	out := map[string]string{}
 	for _, opt := range opts {
 		switch opt.Name {
-		case "domain-name", "domain-name-servers", "routers", "ntp-servers", "dns-servers", "domain-search":
+		case "domain-name", "domain-name-servers", "routers", "ntp-servers", "dns-servers", "domain-search", "dhcp-server-identifier":
 			out[opt.Name] = opt.Data
 		}
 	}

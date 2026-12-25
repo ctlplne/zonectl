@@ -90,7 +90,7 @@ paths:
                           Name: {type: string}
                           Address: {type: string, description: Address of the device. Empty for a domain}
                           Owner: {type: string}
-                          State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain, and alert one that the site watch found}
+                          State: {type: string, description: State of a device change. The value domain marks a problem of a registered domain, alert one that the site watch found, and network a request to change the network plan}
                           Role: {type: string, enum: [operator, requester, approver, observer]}
                           Action: {type: string}
                           Due: {type: string, description: Retirement date when it is near or past}
@@ -181,6 +181,7 @@ paths:
                   IPv6: {type: boolean}
                   Validation: {type: boolean}
                   Move: {type: boolean, description: A next provider is configured}
+                  Networks: {type: boolean, description: This site looks after the network plan}
                   Identifier: {type: string, enum: [MAC address, DUID], description: What identifies a device at this site}
                   Templates:
                     type: array
@@ -575,6 +576,153 @@ paths:
                 Reason: {type: string, minLength: 1, maxLength: 500}
       responses:
         '200': {$ref: '#/components/responses/Move'}
+        default: {$ref: '#/components/responses/Error'}
+  /networks:
+    get:
+      operationId: networks
+      summary: The network plan as this person may see it, with use, findings and requests
+      description: Needs a site whose profile names a network plan. Operators and approvers of that site see all of it. Others see the containers handed to them and what lies inside. Device counts come from saved data.
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema: {type: string, minLength: 1, maxLength: 256}
+          description: An address finds every entry that holds it, a prefix every entry that shares addresses with it. Also a VLAN such as vlan 20, or text
+      responses:
+        '200':
+          description: Entries in order, each container before what it holds
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [Plan, Entries, Requests, Findings, Next]
+                properties:
+                  Plan: {type: string}
+                  Entries: {type: array, items: {$ref: '#/components/schemas/NetEntry'}}
+                  Requests: {type: array, items: {$ref: '#/components/schemas/NetRequest'}, description: Open requests and the last 20 decided ones}
+                  Findings:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [Where, Problem, Action]
+                      properties:
+                        Where: {type: string}
+                        Problem: {type: string}
+                        Action: {type: string}
+                  Next: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: network
+      summary: Preview, request, approve or withdraw a change of the network plan
+      description: An operator, or the team of a container inside it, previews and requests a change with a sheet. An approver, or a reviewer of that container, approves exactly the revision. Nobody approves their own request. The approval changes the plan and nothing else. A change that takes the network from a device, or that concerns a site which cannot be read, is refused both when it is requested and when it is approved. Repeating the same request with the same ID is safe.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Action, ID, Rows, Revision, Reason]
+              properties:
+                Action: {type: string, enum: [preview, propose, approve, withdraw]}
+                ID: {type: string, description: Your ID for the request, with 8 to 80 letters, digits, hyphens or underscores. Empty for a preview}
+                Rows: {type: string, description: 'The change sheet as CSV for preview and propose. The columns are action, domain, prefix, length, kind, name, owner, vlan, group, team, reviewers, fields and note, in any order. The action is set, add, edit, next, split, merge or remove. Empty otherwise'}
+                Revision: {type: string, description: Revision of the request to approve or withdraw. Empty otherwise}
+                Reason: {type: string, maxLength: 500, description: Needed to propose and to withdraw}
+      responses:
+        '200':
+          description: The request as it is now, or the preview
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NetRequest'}
+        default: {$ref: '#/components/responses/Error'}
+  /networksheet:
+    get:
+      operationId: networkSheet
+      summary: The visible part of the network plan as a change sheet that sets the same entries again
+      responses:
+        '200':
+          description: CSV text
+          content: {application/json: {schema: {type: object, additionalProperties: false, required: [Sheet], properties: {Sheet: {type: string}}}}}
+        default: {$ref: '#/components/responses/Error'}
+  /renumber:
+    post:
+      operationId: renumber
+      summary: Operator rehearses moving this site to another network
+      description: Reads this site and, if one serves the new network, that site as they are now. Remote sites count with saved data from the last hour. Other sites count with their saved data. Nothing is changed or stored. The same call shows during a move what is left in the old network.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [Target]
+              properties:
+                Target: {type: string, description: The new network in the same address family}
+      responses:
+        '200':
+          description: What the move would mean
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [From, To, Checked, Ready, Problems, Notes, Devices, Dynamic, Room, Records, Settings, Steps, Leases]
+                properties:
+                  From: {type: string}
+                  To: {type: string}
+                  Checked: {type: string, format: date-time}
+                  Ready: {type: boolean, description: Every device has a place and nothing known stands against the move}
+                  Problems: {type: array, items: {type: string}}
+                  Notes: {type: array, items: {type: string}}
+                  Devices:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [Name, Device, Owner, From, To, State]
+                      properties:
+                        Name: {type: string}
+                        Device: {type: string}
+                        Owner: {type: string}
+                        From: {type: string}
+                        To: {type: string, description: Empty if there is no place}
+                        State: {type: string, enum: [waiting, moving, moved]}
+                        Change: {type: string, description: The change of zonectl that manages this device}
+                        Note: {type: string}
+                  Dynamic: {type: integer, minimum: 0, description: Devices with a lease and no fixed address}
+                  Room: {type: integer, description: Free pool addresses in the new network}
+                  Records:
+                    type: array
+                    description: Every value in DNS that names the old network
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [Site, Zone, Name, Type, TTL, From, To]
+                      properties:
+                        Site: {type: string}
+                        Zone: {type: string}
+                        Name: {type: string}
+                        Type: {type: string}
+                        TTL: {type: integer, minimum: 0}
+                        From: {type: string}
+                        To: {type: string, description: Empty if a person must decide}
+                        Note: {type: string}
+                  Settings: {type: array, items: {type: string}, description: DHCP options that name an address of the old network}
+                  Steps:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [When, What]
+                      properties:
+                        When: {type: string}
+                        What: {type: string}
+                  Leases: {type: integer, minimum: 0, description: Active leases in the old network}
+                  LastLease: {type: string, format: date-time}
         default: {$ref: '#/components/responses/Error'}
   /freeze:
     post:
@@ -1016,6 +1164,15 @@ paths:
                   Ownership: {type: array, items: {$ref: '#/components/schemas/Work'}}
                   History: {type: array, items: {$ref: '#/components/schemas/Event'}}
                   Exceptions: {type: array, items: {type: string}}
+                  NetworkPlan:
+                    type: object
+                    description: Only from the site that looks after the network plan
+                    additionalProperties: false
+                    required: [Name, Entries, Requests]
+                    properties:
+                      Name: {type: string}
+                      Entries: {type: array, items: {$ref: '#/components/schemas/NetBlock'}}
+                      Requests: {type: array, items: {type: object}}
         default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
@@ -1154,6 +1311,88 @@ components:
         State: {type: string, enum: [pending, published, removing, removed]}
         Updated: {type: string, format: date-time}
     Names: {type: array, items: {type: string}}
+    NetBlock:
+      type: object
+      additionalProperties: false
+      required: [Domain, Prefix, Kind, Name, Owner]
+      properties:
+        Domain: {type: string, description: Routing domain}
+        Prefix: {type: string, description: Empty for the routing domain itself}
+        Kind: {type: string, enum: [domain, container, network, reserved]}
+        Name: {type: string}
+        Owner: {type: string}
+        VLAN: {type: integer, minimum: 1, maximum: 4094}
+        Group: {type: string, description: Where the VLAN number is valid}
+        Team: {$ref: '#/components/schemas/Names'}
+        Reviewers: {$ref: '#/components/schemas/Names'}
+        Fields: {type: object, additionalProperties: {type: string}}
+        Note: {type: string}
+    NetEntry:
+      type: object
+      additionalProperties: false
+      required: [Domain, Prefix, Kind, Name, Owner, Depth, Percent, Hosts, Sites, Ask]
+      properties:
+        Domain: {type: string, description: Routing domain}
+        Prefix: {type: string, description: Empty for the routing domain itself}
+        Kind: {type: string, enum: [domain, container, network, reserved]}
+        Name: {type: string}
+        Owner: {type: string}
+        VLAN: {type: integer, minimum: 1, maximum: 4094}
+        Group: {type: string, description: Where the VLAN number is valid}
+        Team: {$ref: '#/components/schemas/Names'}
+        Reviewers: {$ref: '#/components/schemas/Names'}
+        Fields: {type: object, additionalProperties: {type: string}}
+        Note: {type: string}
+        Depth: {type: integer, minimum: 0}
+        Size: {type: string, description: Number of addresses}
+        Free: {type: string, description: Free addresses of a container}
+        Largest: {type: string, description: Largest free piece of a container}
+        Percent: {type: integer, minimum: 0, maximum: 100, description: The share of a container that is given to other entries}
+        Hosts: {type: string, description: How many addresses devices can have in a network}
+        Sites:
+          type: array
+          description: Sites that serve exactly this network
+          items:
+            type: object
+            additionalProperties: false
+            required: [ID, Site, Devices, Percent, Saved, Problem]
+            properties:
+              ID: {type: string}
+              Site: {type: string}
+              Devices: {type: integer, minimum: 0, description: Addresses that are in use or promised}
+              Percent: {type: integer, minimum: 0, maximum: 100}
+              Saved: {type: [string, 'null'], format: date-time}
+              Problem: {type: string}
+        Ask: {type: boolean, description: This person may ask for changes inside}
+    NetRequest:
+      type: object
+      additionalProperties: false
+      required: [ID, Revision, Reason, State, Requester, Decider, Proposed, Answer, Sheet, Summary, Rows, Notes, Near, Current, May]
+      properties:
+        ID: {type: string}
+        Revision: {type: string, description: Empty for a preview}
+        Reason: {type: string}
+        State: {type: string, enum: [preview, proposed, approved, withdrawn]}
+        Requester: {type: string}
+        Decider: {type: string}
+        Proposed: {type: string, format: date-time}
+        Decided: {type: string, format: date-time}
+        Answer: {type: string, description: What the person who decided wrote}
+        Sheet: {type: string, description: Identifies the sheet and reason of a repeated request}
+        Summary: {type: array, items: {type: string}}
+        Rows:
+          type: array
+          description: Every entry that changes. Left out of the list for a decided request with more than 100
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              Before: {$ref: '#/components/schemas/NetBlock'}
+              After: {$ref: '#/components/schemas/NetBlock'}
+        Notes: {type: array, items: {type: string}, description: What the change means for the sites it concerns}
+        Near: {type: string, description: Identifies the entries that the decision rests on}
+        Current: {type: boolean, description: False if the plan changed since. The request can then only be withdrawn}
+        May: {type: array, items: {type: string, enum: [approve, withdraw]}, description: What this person can do with it now}
     AddressMap:
       type: object
       additionalProperties: {type: array, items: {type: string}}

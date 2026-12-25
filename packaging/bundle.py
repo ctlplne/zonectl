@@ -86,6 +86,7 @@ files[docs+'sbom.cdx.json'] = encode(sbom)
 files[docs+'build.json'] = encode(meta)
 for dest,src in {'README.md':'README.md', 'zoneproof.md':'cmd/zoneproof/README.md',
                  'openapi.yaml':'api/openapi.yaml', 'site.json':'examples/site.json', 'site-windows.json':'examples/site-windows.json',
+                 'networks.csv':'examples/networks.csv',
                  'prometheus.yml':'examples/prometheus.yml', 'prometheus-alerts.yml':'examples/prometheus-alerts.yml',
                  'install.md':'packaging/README.md', 'helm/README.md':'packaging/helm/README.md', 'boundaries.md':'lab/BOUNDARIES.md'}.items():
     files[docs+dest] = (root/src).read_bytes()
