@@ -79,6 +79,32 @@ func guard(ctx context.Context, tx pgx.Tx) error {
 	return nil
 }
 
+// ErrLogin means that the database shows nothing of a site to this login.
+var ErrLogin = errors.New("the database login does not belong to this site. Management logs in as zonectl_runtime, and a worker with the login that zonectl worker-sql created for its site")
+
+// Registered checks that this login may see the site. To any other login, every
+// table looks empty.
+func (db DB) Registered(ctx context.Context) error {
+	return db.Do(ctx, false, func(t *Tx) error {
+		var ok bool
+		if err := t.QueryRow(ctx, "SELECT session_user='zonectl_runtime'").Scan(&ok); err != nil || ok {
+			return err
+		}
+		err := t.QueryRow(ctx, "SELECT EXISTS (SELECT FROM zonectl.worker_logins WHERE tenant=$1 AND scope=$2 AND subnet_id=$3)", t.Tenant, t.Key, db.Scope.SubnetID).Scan(&ok)
+		if err == nil && !ok {
+			err = ErrLogin
+		}
+		return err
+	})
+}
+
+// Outdated tells whether this database still has the rules of an earlier
+// release, which zonectl update-sql replaces.
+func (db DB) Outdated(ctx context.Context) (old bool, err error) {
+	err = db.Pool.QueryRow(ctx, "SELECT NOT EXISTS (SELECT FROM pg_policies WHERE schemaname='zonectl' AND tablename='claims' AND policyname='own_space')").Scan(&old)
+	return old, err
+}
+
 const setScope = "SELECT set_config('zonectl.tenant',$1,true),set_config('zonectl.scope',$2,true),set_config('zonectl.subnet_id',$3,true)"
 
 func (db DB) Do(ctx context.Context, write bool, fn func(*Tx) error) error {

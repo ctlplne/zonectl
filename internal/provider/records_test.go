@@ -109,6 +109,56 @@ func TestCloudChangesSetsTogether(t *testing.T) {
 	}
 }
 
+// Others may have written a value in another spelling. zonectl compares what it
+// means, and a provider can insist on the very same text.
+func TestCloudSetsInAnotherSpelling(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range cloudProviders[:3] {
+		c := newCloud(t, name, false)
+		w, err := c.site.Writer(c.grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const reverse = "2.0.192.in-addr.arpa."
+		stored := []standin.Set{{Name: "Shared.lab.test.", Type: "A", TTL: 20, Values: []string{"192.0.2.89", "192.0.2.50"}}}
+		change := []ddi.SetChange{recordSet("shared.lab.test.", "A", was(20, "192.0.2.50", "192.0.2.89"), was(20, "192.0.2.50"))}
+		if name != "azure" { // zonectl writes only addresses there.
+			stored = append(stored, standin.Set{Name: "lab.test.", Type: "MX", TTL: 300, Values: []string{"20 Mail2.Example.COM.", "10 Mail.Example.COM."}},
+				standin.Set{Name: "six.lab.test.", Type: "AAAA", TTL: 60, Values: []string{"2001:DB8:0:0::7"}})
+			change = append(change, recordSet("lab.test.", "MX", was(300, "10 mail.example.com.", "20 mail2.example.com."), was(300, "10 mail.example.com.")),
+				recordSet("six.lab.test.", "AAAA", was(60, "2001:db8::7"), nil))
+		}
+		c.store.Apply("lab.test.", []standin.Set{{Name: "shared.lab.test.", Type: "A"}}, stored)
+		c.store.Apply(reverse, nil, []standin.Set{{Name: "50." + reverse, Type: "PTR", TTL: 20, Values: []string{"Printer-07.LAB.test."}}})
+		if err := w.ChangeSets(ctx, change); err != nil {
+			t.Fatal(name, err)
+		}
+		now, err := c.site.RecordZones(ctx)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		if left, err := ddi.Remaining(change, now); err != nil || len(left) != 0 {
+			t.Fatal(name, err, left)
+		}
+		back, err := c.site.ReadZone(ctx, reverse)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		set := find(back, "50."+reverse, "PTR")
+		if err := w.Withdraw(ctx, ddi.Removal{Before: set, Remove: "printer-07.lab.test."}); err != nil {
+			t.Fatal(name, err)
+		}
+		if back, err = c.site.ReadZone(ctx, reverse); err != nil || find(back, "50."+reverse, "PTR").Name != "" {
+			t.Fatal(name, "the record is still there", err)
+		}
+		// Another value in between is another set, however it is spelled.
+		c.store.Apply("lab.test.", []standin.Set{{Name: "shared.lab.test.", Type: "A"}}, []standin.Set{{Name: "shared.lab.test.", Type: "A", TTL: 20, Values: []string{"192.0.2.51"}}})
+		if err := w.ChangeSets(ctx, []ddi.SetChange{recordSet("shared.lab.test.", "A", was(20, "192.0.2.50"), nil)}); !errors.Is(err, ErrPrerequisite) {
+			t.Fatal(name, err)
+		}
+	}
+}
+
 func TestBINDChangesSetsTogether(t *testing.T) {
 	var got atomic.Pointer[dns.Msg]
 	inMemory(t, &dns.Server{TsigSecret: map[string]string{"update.": testSecret}, MsgAcceptFunc: func(dns.Header) dns.MsgAcceptAction { return dns.MsgAccept }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {

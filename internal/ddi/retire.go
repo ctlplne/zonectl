@@ -38,32 +38,38 @@ func (m Removal) Updated() Record {
 	return r
 }
 
-// Match returns true after exactly the approved removal. Mixed values, changed
-// TTLs and disabled records never silently become a different change.
+// Match tells whether the approved value is gone. While it is there, its whole
+// set must be the approved one, so mixed values, changed TTLs and disabled
+// records never silently become a different change. Once it is gone, the rest of
+// the set belongs to others, who may change or remove it.
 func (m Removal) Match(records []Record) (bool, error) {
 	for _, r := range records {
-		if r.Name != m.Before.Name || r.Zone != m.Before.Zone {
+		if r.Name != m.Before.Name || r.Zone != m.Before.Zone || r.Type != m.Before.Type {
 			continue
 		}
-		if r.Type == "CNAME" {
-			return false, ErrDrift
-		}
-		if r.Type != m.Before.Type {
-			continue
-		}
-		if Fingerprint(r) == Fingerprint(m.Before) {
+		if Fingerprint(r.ordered()) == Fingerprint(m.Before.ordered()) {
 			return false, nil
 		}
-		if len(m.After) > 0 && Fingerprint(r) == Fingerprint(m.Updated()) {
-			return true, nil
+		if r.holds(m.Remove) {
+			return false, ErrDrift
 		}
-		return false, ErrDrift
 	}
-	if len(m.After) == 0 {
-		return true, nil
-	}
-	return false, ErrDrift
+	return true, nil
 }
+
+// ordered sorts the values of a set, which have no order of their own. PowerDNS
+// can list them differently after a change elsewhere in the zone.
+func (r Record) ordered() Record {
+	r.Values, r.Disabled = slices.Clone(r.Values), slices.Clone(r.Disabled)
+	slices.Sort(r.Values)
+	slices.Sort(r.Disabled)
+	return r
+}
+
+func (r Record) holds(value string) bool {
+	return slices.Contains(r.Values, value) || slices.Contains(r.Disabled, value)
+}
+
 func removal(records []Record, name, typ, value string, ttl uint32) (Removal, error) {
 	for _, r := range records {
 		if r.Name != name || r.Type != typ {
@@ -150,6 +156,10 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 	p.Steps = append(p.Steps, Step{"Kea", a.Device, a.Address, "absent", "Keep the live lease on hold."}, Step{"IPAM", a.Address, a.Owner, fmt.Sprintf("hold %ds after lease and cache expiry", seconds), "Recheck ownership and observers before reuse."})
 	return p, nil
 }
+
+// Removed counts how far the removal is: 1 without the forward value, 2 without
+// the reverse value as well, and 3 without the reservation. If somebody else
+// removed one of them, its step has nothing left to do.
 func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 	r := p.Retirement
 	if r == nil || s.Network.DDNS || s.replicaTarget() != p.Secondary || !s.Complete(now) || p.Scope != s.Scope || r.SettingsDigest != s.Network.SettingsDigest {
@@ -160,22 +170,22 @@ func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 		return 0, err
 	}
 	v, err := r.Reverse.Match(s.Records)
-	if err != nil || v && !f {
-		return 0, ErrDrift
+	if err != nil {
+		return 0, err
 	}
 	d, err := ReservationDigest(s.Network, p.Claim)
-	if err != nil || d != "" && d != r.ReservationDigest || d == "" && !v {
+	if err != nil || d != "" && d != r.ReservationDigest {
 		return 0, ErrDrift
 	}
 	switch {
-	case d == "":
-		return 3, nil
-	case v:
-		return 2, nil
-	case f:
-		return 1, nil
-	default:
+	case !f:
 		return 0, nil
+	case !v:
+		return 1, nil
+	case d != "":
+		return 2, nil
+	default:
+		return 3, nil
 	}
 }
 
@@ -247,15 +257,30 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 			block("Wait for Kea to reclaim the lease.")
 		}
 	}
+	// What others keep beside our values is theirs. It must not hold this address
+	// for ever, and no device gets an address whose reverse name is in use.
+	reverse := p.Retirement.Reverse.Before.Name
 	for _, r := range s.Records {
-		if r.Name == p.Retirement.Reverse.Before.Name || r.Type == AddressType(p.Claim.Address) && (slices.Contains(r.Values, p.Claim.Address) || slices.Contains(r.Disabled, p.Claim.Address)) {
+		switch {
+		case r.Type == AddressType(p.Claim.Address) && r.holds(p.Claim.Address), r.Name == reverse && r.holds(p.Claim.Name):
 			block("Check remaining DNS records with the zone owner.")
+		case r.Name == reverse:
+			h.Notes = append(h.Notes, "Someone else keeps a "+r.Type+" record at the reverse name ("+strings.Join(append(slices.Clone(r.Values), r.Disabled...), ", ")+"). No device gets "+p.Claim.Address+" while it exists.")
+		}
+	}
+	for _, m := range []Removal{p.Retirement.Forward, p.Retirement.Reverse} {
+		for _, v := range m.After {
+			if !slices.ContainsFunc(s.Records, func(r Record) bool {
+				return r.Name == m.Before.Name && r.Type == m.Before.Type && r.holds(v)
+			}) {
+				h.Notes = append(h.Notes, m.Before.Name+" "+m.Before.Type+" also had the value "+v+" of someone else. It is gone too, and zonectl did not remove it. Ask its owner.")
+			}
 		}
 	}
 	for _, ans := range s.Answers {
 		valid := ans.Status == "NOERROR" || ans.Status == "NXDOMAIN" && len(ans.Values) == 0
-		unchanged := ans.Type == AddressType(p.Claim.Address) && sameValues(ans.Values, p.Retirement.Forward.After) || ans.Type == "PTR" && len(ans.Values) == 0
-		if !valid || !unchanged || slices.Contains(ans.Values, p.Claim.Address) {
+		ours := slices.Contains(ans.Values, p.Claim.Address) || ans.Type == "PTR" && slices.ContainsFunc(ans.Values, func(v string) bool { return strings.EqualFold(v, p.Claim.Name) })
+		if !valid || ours {
 			block("DNS still differs from the approved result. Recheck publication and cache expiry.")
 			if ans.Source.Fresh(now) && ans.Source.System == "resolver" && len(ans.Values) > 0 {
 				h.CacheUntil = max(h.CacheUntil, ans.Source.Observed.Unix()+int64(ans.TTL))

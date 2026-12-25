@@ -259,7 +259,7 @@ zone "2.0.192.in-addr.arpa" {
 };
 ```
 
-BIND rewrites the zone file of a dynamic zone. If you edit that file by hand, use `rndc freeze` and `rndc thaw`. The zone directory must be writable by BIND. The update key must also select the same view.
+BIND rewrites the zone file of a dynamic zone. If you edit that file by hand, use `rndc freeze` and `rndc thaw`. The zone directory must be writable by BIND. The update key must also select the same view. Before each update, zonectl compares the SOA record that both keys see and stops if they differ. Keep the clocks of both machines right, because BIND rejects a signature that is more than five minutes off.
 
 In the server configuration, set the `Execution` grant as you would for PowerDNS, with two differences. `API` is the literal address and port that receives updates. `UpdateKeyFile` is the second key. The server refuses to start if the grant is incomplete, covers another scope or reuses the transfer key.
 
@@ -600,7 +600,7 @@ People use the console and commands at the head office as before. Saved data, hi
 
 - **One worker acts at a time.** It holds the site for 30 seconds and renews every 8. Start a second one on another machine as a standby. It takes over when the first one stops or loses its connection. Every write checks a number that rises with each takeover, so a worker that was only stalled cannot continue beside its replacement. Point both at the same Kea and DNS servers.
 - **An interrupted change continues.** Repeat it, and the new worker reads the live state first and sends only what is missing.
-- **A stolen branch login reaches one site.** PostgreSQL itself ties the login to the site, whatever the program asks for. Remove access with `DROP ROLE` and delete its row from `zonectl.worker_logins`.
+- **A stolen branch login reaches one site.** PostgreSQL itself ties the login to the site, whatever the program asks for. At that site it can do what the worker does: read and add history, approve, and give orders that the worker carries out. Guard it like the DNS and DHCP keys beside it. It can also find out whether another site in the same routing domain has a certain device. To remove access, delete its row from `zonectl.worker_logins`, which works at once, and then use `DROP ROLE`.
 - **The head office is trusted.** A worker accepts the user and role that management recorded, and checks the role again before it acts. Whoever can write to the central database can give orders to every site.
 
 `Worker` in **All sites** and the metric `zonectl_worker_connected` show whether each worker is connected. Run `./lab/workers` after a fresh `./lab/run managed` to rehearse a crash, a cut line and a takeover.
@@ -630,7 +630,8 @@ At the provider, register the redirect address `http://127.0.0.1:8771/callback`,
 
 - `Roles` can differ at each site. If a person's groups give two different roles at one site, they get none there, because one person must not both request and approve.
 - The user ID is the account name and a fixed number, such as `ana@example.com#3f9c01b27a5d6e80`. The number stays the same if the account is renamed, and zonectl compares only the number when it separates duties.
-- A session lasts 8 hours, or `Hours` up to 12. It also ends at sign-out and at a restart. Removing someone from a group takes effect at their next sign-in, so restart zonectl to remove access at once.
+- A session lasts 8 hours, or `Hours` up to 12. It also ends at sign-out and at a restart. One person can have 20 sessions, and another sign-in ends the oldest. Removing someone from a group takes effect at their next sign-in, so restart zonectl to remove access at once.
+- The sign-in page offers a button for each login. If one zonectl serves several tenants with a login of their own, it shows no names, and people type theirs. Tell them how it is spelled.
 - Every sign-in is recorded in the history with its role. A scheduled change starts only if its operator signed in as an operator during the last 30 days.
 - In a terminal, use `zonectl login Example ~/.zonectl-token` and enter the code that the browser shows. Never enter a code that someone sends you.
 - Keep configured tokens for programs, and one for each emergency user. Each use of an emergency token is recorded once an hour and sent to [webhooks](#webhooks). If it cannot be recorded, it does not work. Someone with both an account and an emergency token counts as two people, so give emergency tokens out with care.
@@ -897,7 +898,7 @@ A restored database does not know the changes made after the backup. Writing fro
 
 Accepting corrects the states only. A change that no longer exists at the services becomes **superseded** and gives up its claim. Unknown reservations stay as they are, and zonectl never gives their addresses to another device. Certificate validation values and provider moves are not compared. Check those yourself.
 
-Keep `Execution.Lock` in a directory that zonectl can write and that survives a restart, not under `/run`. The note does not help if this directory is lost too, for example after moving to another machine. In that case, compare and accept before anyone applies a change.
+Keep `Execution.Lock` in a directory that zonectl can write and that survives a restart, not under `/run`. A standby worker on another machine keeps its own copy of the note, at most a few seconds behind. The note does not help if every such directory is lost too, for example after moving to a new machine together with an old backup. In that case, compare and accept before anyone applies a change.
 
 Run `./lab/run managed` and then `./lab/backup` to rehearse this with an address that has moved to another live device.
 
@@ -997,7 +998,9 @@ The managed and exercise fixtures explicitly grant the worker execution privileg
 
 Immediately after `./lab/attest` on the printer, run `./lab/retire` then `./lab/reuse`. These deliberately exercise shared A values, an out-of-band edit, early release refusal and a second client. The original client stops without releasing its lease. The next device waits for fresh checks, lease expiration and hold-down.
 
-The requester uses `zonectl retire FILE` with the verified ID, Revision and Reason. The reviewer posts the new retirement revision with `zonectl review FILE`. The operator uses `zonectl withdraw FILE`, then `zonectl release FILE` with the reviewed retirement ID and Revision. The matching four POST endpoints use the same JSON. An on-hold response retains the claim. Inspect the reasons and the CacheUntil, LeaseUntil and HoldUntil times in UTC epoch seconds. A late lease or cached answer can extend the deadline. Release still requires fresh A and PTR observations at both the authority and the resolver for the original site and view. If a foreign edit appears, stop and contact the owner. The fixture's restoration of synthetic data is part of the test.
+The requester uses `zonectl retire FILE` with the verified ID, Revision and Reason. The reviewer posts the new retirement revision with `zonectl review FILE`. The operator uses `zonectl withdraw FILE`, then `zonectl release FILE` with the reviewed retirement ID and Revision. The matching four POST endpoints use the same JSON. An on-hold response retains the claim. Inspect the reasons and the CacheUntil, LeaseUntil and HoldUntil times in UTC epoch seconds. A late lease or cached answer can extend the deadline. Release still requires fresh A and PTR observations at both the authority and the resolver for the original site and view. The fixture's restoration of synthetic data is part of the test.
+
+Someone else can have a value beside one of ours. zonectl keeps it, and stops if the set changes before our value is removed. Afterwards the others may change or remove theirs, which no longer delays the release. If a foreign record stays at the reverse name, the release check names it, and no device gets that address until it is gone. A part that somebody has already removed by hand is passed over.
 
 ## Operator console rehearsal
 
@@ -1030,9 +1033,11 @@ zonectl unpack export.json leaving
 | `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. |
 | `kea-dhcp4.json` or `kea-dhcp6.json` | The subnet with its pools, options, timers and reservations. Add the interfaces, lease database, control socket and hooks. |
 | `plan.csv` | The address plan in the format that zonectl reads. |
-| `networks.csv` | Only from the site that looks after the [network plan](#plan-networks-and-vlans). `zonectl network check` reads it again. A text that a spreadsheet would run as a formula starts with an apostrophe, which zonectl removes when it reads the file. |
-| `source-records.csv` | Only if another product owned the plan. Every record with its identifier, the addresses it held and the names of fields that were not read. Keep held addresses out of a new site's reservation range, because `plan.csv` cannot hold them. A text that a spreadsheet would run as a formula starts with an apostrophe here. The other files keep every value as it is, so import their columns as text if you open them in a spreadsheet. |
+| `networks.csv` | Only from the site that looks after the [network plan](#plan-networks-and-vlans). `zonectl network check` reads it again. |
+| `source-records.csv` | Only if another product owned the plan. Every record with its identifier, the addresses it held and the names of fields that were not read. Keep held addresses out of a new site's reservation range, because `plan.csv` cannot hold them. |
 | `netbox/NN-NAME.csv` | Files for the import pages of NetBox 4. Import them in the order of their numbers. IPv4 only. |
+
+In the CSV files, a text that a spreadsheet would run as a formula starts with an apostrophe. zonectl removes it when it reads such a file. NetBox does not, so `REVIEW.txt` names each one in the files for NetBox.
 
 Keys, signatures and records that a provider decides, such as aliases, are left out of the zone files. A signed zone must be signed again. NetBox needs a site, role and type for each device. The export has none, so the files use "Imported from zonectl" for them. Held single addresses become reserved addresses.
 

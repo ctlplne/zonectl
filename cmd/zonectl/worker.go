@@ -255,8 +255,13 @@ func (s *Server) hold(ctx context.Context, holder string, tick time.Duration) er
 
 // keep waits for the lease of a site and takes over whenever it is free.
 func (s *Server) keep(ctx context.Context, holder string, tick time.Duration) {
-	waiting := false
+	waiting, unsure := false, false
 	for ctx.Err() == nil {
+		note := s.remember(ctx)
+		if note != nil && !unsure && ctx.Err() == nil {
+			slog.Warn("the last change cannot be noted here, so a restored database might not be recognized after a takeover", "site", s.Provider.Scope.Site, "problem", note.Error())
+		}
+		unsure = note != nil
 		err := s.hold(ctx, holder, tick)
 		if err != nil && ctx.Err() == nil && !waiting {
 			slog.Info("standing by", "site", s.Provider.Scope.Site, "reason", err.Error())
@@ -293,11 +298,16 @@ func runWorker(paths []string) error {
 	var all sync.WaitGroup
 	for _, s := range servers {
 		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool}
-		if err := s.DB.Do(ctx, false, func(t *store.Tx) error { _, e := t.Worker(); return e }); err != nil {
+		err := s.DB.Do(ctx, false, func(t *store.Tx) error { _, e := t.Worker(); return e })
+		if err == nil {
+			err = s.DB.Registered(ctx)
+		}
+		if err != nil {
 			return fmt.Errorf("site %s: %w", s.Provider.Scope.Site, databaseProblem(err))
 		}
 		all.Go(func() { s.keep(ctx, holder, time.Second) })
 	}
+	warnOutdated(ctx, servers[0].DB)
 	slog.Info("worker ready", "sites", len(servers), "holder", holder)
 	all.Wait()
 	return nil

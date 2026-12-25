@@ -346,16 +346,12 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 		send(w, 401, "Sign in with a valid token.")
 		return
 	}
-	switch r.Method + " " + r.URL.Path {
-	case "GET /v1/metrics":
-		e.metrics(w, r, allowed, list)
-		return
-	}
-	// A monitor token gives no other site data, not even on another site. A
-	// validator token has no cross-site views.
-	cross := r.URL.Path == "/v1/overview" || r.URL.Path == "/v1/find"
+	// A monitor token reads metrics and nothing else, not even on another site.
+	// The tokens of validators and probes only find their site in the list.
+	metrics := r.Method+" "+r.URL.Path == "GET /v1/metrics"
+	cross := metrics || r.URL.Path == "/v1/overview" || r.URL.Path == "/v1/find"
 	hidden := func(role string) bool {
-		return role == monitorRole || (role == validatorRole || role == probeRole) && cross
+		return role == monitorRole && !metrics || (role == validatorRole || role == probeRole) && cross
 	}
 	allowed = slices.DeleteFunc(allowed, func(s *estateSite) bool {
 		u, _ := s.user(r)
@@ -367,6 +363,9 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 		return
 	}
 	switch r.Method + " " + r.URL.Path {
+	case "GET /v1/metrics":
+		e.metrics(w, r, allowed, list)
+		return
 	case "GET /v1/sites":
 		send(w, 200, list)
 		return
@@ -427,6 +426,13 @@ func databaseLimit(ctx context.Context, conf *pgxpool.Config) (int, error) {
 	var n int
 	err = conn.QueryRow(ctx, "SELECT current_setting('max_connections')::int").Scan(&n)
 	return n * 4 / 5, err
+}
+
+// warnOutdated reminds the administrator of a step that an upgrade needs.
+func warnOutdated(ctx context.Context, db store.DB) {
+	if old, err := db.Outdated(ctx); err == nil && old {
+		slog.Warn("the database has the rules of an earlier release. Run zonectl update-sql of this release as the database administrator")
+	}
 }
 
 func loadServers(paths []string, atSite bool) ([]*Server, error) {
@@ -492,9 +498,12 @@ func serve(paths []string) error {
 		return err
 	}
 	defer pool.Close()
-	for _, s := range servers {
+	for i, s := range servers {
 		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool, Remote: s.Remote}
-		if err = s.DB.Do(ctx, false, func(*store.Tx) error { return nil }); err != nil {
+		if err = s.DB.Do(ctx, false, func(*store.Tx) error { return nil }); err == nil && i == 0 {
+			err = s.DB.Registered(ctx)
+		}
+		if err != nil {
 			return databaseProblem(err)
 		}
 		// One subnet has one writer. A worker and direct management of the same
@@ -509,6 +518,7 @@ func serve(paths []string) error {
 			return errors.New("a worker holds site " + s.Provider.Scope.Site + ". Set Remote for it, or stop the worker")
 		}
 	}
+	warnOutdated(ctx, servers[0].DB)
 	estate.ready = func(ctx context.Context) error {
 		return servers[0].DB.Do(ctx, false, func(*store.Tx) error { return nil })
 	}
@@ -528,6 +538,9 @@ func serve(paths []string) error {
 			go site.watch(ctx, site.slots, watchTick)
 		}
 		if site.Execution.Exclusive {
+			if err := site.remember(ctx); err != nil {
+				slog.Warn("the last change cannot be noted on this machine", "site", site.Provider.Scope.Site, "problem", err.Error())
+			}
 			go site.scheduler(ctx, site.slots, scheduleEvery)
 			go site.recordWatch(ctx, site.slots, recordTick)
 		}

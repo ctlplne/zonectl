@@ -241,9 +241,21 @@ func (r route53) create(ctx context.Context, z cloudZone, s ddi.Record) error {
 	return r.change(ctx, z, route53Action("CREATE", s))
 }
 func (r route53) replace(ctx context.Context, z cloudZone, before, after ddi.Record) error {
-	actions := []route53Change{route53Action("DELETE", before)}
+	var add []ddi.Record
 	if len(after.Values) > 0 {
-		actions = append(actions, route53Action("CREATE", after))
+		add = append(add, after)
 	}
-	return r.change(ctx, z, actions...)
+	return r.swap(ctx, z, []ddi.Record{before}, add)
+}
+func (r route53) swap(ctx context.Context, z cloudZone, remove, add []ddi.Record) error {
+	return exactly(ctx, r, z, remove, add, func(remove, add []ddi.Record) error {
+		var actions []route53Change
+		for _, x := range remove {
+			actions = append(actions, route53Action("DELETE", x))
+		}
+		for _, x := range add {
+			actions = append(actions, route53Action("CREATE", x))
+		}
+		return r.change(ctx, z, actions...)
+	})
 }

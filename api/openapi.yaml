@@ -396,7 +396,7 @@ paths:
       security: []
       responses:
         '200':
-          description: Open /login with a name and a challenge in a browser to start
+          description: Open /login with a name and a challenge in a browser to start. If the server has sign-ins of several tenants, the list holds one empty name, and people must know theirs.
           content: {application/json: {schema: {type: array, items: {type: string}}}}
         default: {$ref: '#/components/responses/Error'}
   /session:
@@ -1236,8 +1236,8 @@ paths:
                   properties:
                     Name: {type: string}
                     Device: {type: string, description: Unicast MAC address}
-                    Owner: {type: string}
-                    Reason: {type: string}
+                    Owner: {type: string, maxLength: 200, description: One line}
+                    Reason: {type: string, maxLength: 500, description: One line}
                     RetireOn: {type: string, format: date}
       responses:
         '200': {$ref: '#/components/responses/Change'}

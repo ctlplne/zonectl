@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
@@ -323,6 +324,64 @@ func TestBINDAuthorityLookupStaysSignedOverTCP(t *testing.T) {
 	unsigned.Store(true)
 	if a = c.Lookup(context.Background(), true, "printer-07.lab.test.", dns.TypeA); a.Source.Problem == "" || len(a.Values) != 0 {
 		t.Fatal("unsigned authority answer accepted", a)
+	}
+}
+
+// The update key may select another view. Its zone has the same name, so BIND
+// would accept every update there.
+func TestBINDUpdateNeedsTheSameCopy(t *testing.T) {
+	var updates atomic.Int32
+	var behind atomic.Int32 // how many more times the copy that zonectl reads is old
+	var late atomic.Bool
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		if q.IsTsig() == nil || w.TsigStatus() != nil {
+			return
+		}
+		key := q.IsTsig().Hdr.Name
+		m := new(dns.Msg).SetReply(q)
+		m.Authoritative = true
+		serial := "7"
+		switch {
+		case late.Load():
+			m.Rcode = dns.RcodeNotAuth
+			sign := &dns.TSIG{Hdr: dns.RR_Header{Name: key, Rrtype: dns.TypeTSIG, Class: dns.ClassANY}, Algorithm: dns.HmacSHA256, Fudge: 300, OrigId: q.Id, Error: dns.RcodeBadTime}
+			m.Extra = []dns.RR{sign}
+			raw, _ := m.Pack()
+			w.Write(raw)
+			return
+		case q.Opcode == dns.OpcodeUpdate:
+			updates.Add(1)
+		case key == "guest.", key == "reader." && behind.Add(-1) >= 0:
+			serial = "5"
+		}
+		if q.Opcode == dns.OpcodeQuery {
+			m.Answer = []dns.RR{rr(t, "lab.test. 60 IN SOA ns.lab.test. host.lab.test. "+serial+" 1 2 3 4")}
+		}
+		m.SetTsig(key, dns.HmacSHA256, 300, int64(q.IsTsig().TimeSigned))
+		w.WriteMsg(m)
+	})
+	inMemory(t, &dns.Server{Handler: handler, MsgAcceptFunc: func(dns.Header) dns.MsgAcceptAction { return dns.MsgAccept }, TsigSecret: map[string]string{"reader.": testSecret, "update.": testSecret, "guest.": testSecret}})
+	key := func(name string) string {
+		return writeKey(t, `key "`+name+`" { algorithm hmac-sha256; secret "`+testSecret+`"; };`)
+	}
+	b := BIND{Transfer: testServer, KeyFile: key("reader"), update: &bindUpdate{testServer, key("guest")}}
+	publish := func() error {
+		return b.publish(t.Context(), "lab.test.", "printer-07.lab.test.", "A", "192.0.2.50", 20, false)
+	}
+	short, cancel := context.WithTimeout(t.Context(), 600*time.Millisecond)
+	defer cancel()
+	if err := b.publish(short, "lab.test.", "printer-07.lab.test.", "A", "192.0.2.50", 20, false); err == nil || !strings.Contains(err.Error(), "reaches another copy of lab.test.") || updates.Load() != 0 {
+		t.Fatal("published in another view", err, updates.Load())
+	}
+	// A secondary server catches up in a moment.
+	b.update.keyFile = key("update")
+	behind.Store(2)
+	if err := publish(); err != nil || updates.Load() != 1 {
+		t.Fatal(err, updates.Load())
+	}
+	late.Store(true)
+	if err := publish(); err == nil || !strings.Contains(err.Error(), "Correct the clock") {
+		t.Fatal(err)
 	}
 }
 

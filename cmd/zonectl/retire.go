@@ -27,8 +27,8 @@ func (s *Server) retire(ctx context.Context, w http.ResponseWriter, r *http.Requ
 	if action == "/v1/retire" {
 		reason = &in.Reason
 	}
-	if !readDecision(r.Body, &in.ID, &in.Revision, reason) {
-		send(w, 400, "Supply ID, Revision and a Reason only when requesting retirement.")
+	if !readDecision(r.Body, &in.ID, &in.Revision, reason) || len(in.Reason) > 500 {
+		send(w, 400, "Supply ID, Revision and, only when requesting retirement, a Reason of up to 500 bytes.")
 		return
 	}
 	job, hold, code, problem := s.removal(ctx, action, in.ID, in.Revision, in.Reason, u.ID)
@@ -131,27 +131,26 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 				}
 				return nil
 			}
-			if n == 0 {
+			if n == 0 || job.State == "retire-approved" {
 				if frozen, err = startable(t, id, now); err != nil || frozen != "" {
 					return err
 				}
 			}
+			// A step that somebody else has done already is passed over.
 			next := ""
 			switch job.State {
 			case "retire-approved":
-				if n == 0 {
-					next = "withdrawing-A"
-				}
+				next = "withdrawing-A"
 			case "withdrawing-A":
 				if n == 0 {
 					dispatch = "remove-A"
-				} else if n == 1 {
+				} else {
 					next = "withdrawing-PTR"
 				}
 			case "withdrawing-PTR":
 				if n == 1 {
 					dispatch = "remove-PTR"
-				} else if n == 2 {
+				} else if n > 1 {
 					next = "unreserving"
 				}
 			case "unreserving":

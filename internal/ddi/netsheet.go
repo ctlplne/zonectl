@@ -121,11 +121,11 @@ func ReadNetSheet(text string) ([]NetStep, error) {
 }
 
 // formula lists the characters with which a spreadsheet starts a calculation.
-const formula = "=+-@"
+const formula = "=+-@\t\r"
 
-// quoted keeps a spreadsheet from running a text as a formula. unquoted takes
-// that mark away again.
-func quoted(s string) string {
+// Quoted keeps a spreadsheet from running a text as a formula. unquoted takes
+// that mark away again when zonectl reads the file.
+func Quoted(s string) string {
 	if len(s) > 1 && strings.ContainsRune(formula+"'", rune(s[0])) {
 		return "'" + s
 	}
@@ -422,7 +422,7 @@ func NetSheet(blocks []Block) [][]string {
 		}
 		row := []string{"set", b.Domain, b.Prefix, b.Kind, b.Name, b.Owner, vlan, b.Group, strings.Join(b.Team, " | "), strings.Join(b.Reviewers, " | "), strings.Join(fields, " | "), b.Note}
 		for i := range row {
-			row[i] = quoted(row[i])
+			row[i] = Quoted(row[i])
 		}
 		out = append(out, row)
 	}

@@ -296,7 +296,7 @@ func (a azure) replace(ctx context.Context, z cloudZone, before, after ddi.Recor
 	if err != nil {
 		return err
 	}
-	if now.Name != before.Name || now.Type != before.Type || now.TTL != before.TTL || now.Policy != "" || now.HasComments || !ddi.SameSet(now.Values, before.Values) {
+	if !sameSpelled(now, before) {
 		return ErrPrerequisite
 	}
 	if len(after.Values) > 0 {

@@ -18,8 +18,9 @@ CREATE TABLE IF NOT EXISTS zonectl.jobs (
  PRIMARY KEY (tenant,scope,subnet_id,id)
 );
 CREATE INDEX IF NOT EXISTS jobs_by_age ON zonectl.jobs (tenant,scope,subnet_id,seq);
--- A login listed here can only ever reach the one site named beside it, no
--- matter which scope it asks for.
+-- Management logs in as zonectl_runtime. Any other login reaches only the site
+-- named beside it here, no matter which scope it asks for. Without a row it
+-- reaches nothing.
 CREATE TABLE IF NOT EXISTS zonectl.worker_logins (
  login name PRIMARY KEY, tenant text NOT NULL, scope text NOT NULL, subnet_id bigint NOT NULL
 );
@@ -41,9 +42,14 @@ BEGIN
  FOREACH t IN ARRAY ARRAY['events','claims','work','site_lease','jobs'] LOOP
   EXECUTE format('DROP POLICY IF EXISTS worker_guard ON zonectl.%I',t);
   EXECUTE format('CREATE POLICY worker_guard ON zonectl.%I AS RESTRICTIVE FOR ALL TO zonectl_runtime USING (
-      NOT EXISTS (SELECT FROM zonectl.worker_logins)
+      session_user=''zonectl_runtime''
       OR (tenant,scope,subnet_id) IN (SELECT w.tenant,w.scope,w.subnet_id FROM zonectl.worker_logins w))',t);
  END LOOP;
+ -- A claim lies inside its own site, so no login can hold or try out the
+ -- addresses of another one.
+ DROP POLICY IF EXISTS own_space ON zonectl.claims;
+ CREATE POLICY own_space ON zonectl.claims AS RESTRICTIVE FOR INSERT TO zonectl_runtime
+  WITH CHECK (domain=scope::jsonb->>1 AND address<<=(scope::jsonb->>3)::inet);
 END $$;
 GRANT SELECT,INSERT,UPDATE ON zonectl.site_lease TO zonectl_runtime;
 GRANT SELECT,INSERT,UPDATE,DELETE ON zonectl.jobs TO zonectl_runtime;

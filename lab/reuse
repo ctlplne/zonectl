@@ -7,12 +7,16 @@ if ./lab/client reuse serving >/dev/null 2>&1; then echo 'two devices were conne
 ./lab/poweroff
 docker exec -i zonectl-ddi-service sh -es <<'INNER'
 export ZONECTL_TOKEN_FILE=/run/zc/netops
+# The other owner changes the value beside ours. Our part is done, so that must
+# not keep the address from being released.
+sh /lab/foreign set lab.test printer-07 A 20 192.0.2.91
 for i in $(seq 1 28);do
  zonectl release /run/removal >/run/checkhold
  if jq -e '.State=="retired"' /run/checkhold >/dev/null;then break;fi
  sleep 2
 done
-jq -e '.State=="retired" and .Hold.HoldUntil<=now' /run/checkhold
+jq -e '.State=="retired" and .Hold.HoldUntil<=now and any(.Hold.Notes[]; contains("also had the value 192.0.2.89 of someone else"))' /run/checkhold
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.91
 jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
 ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/next >/run/second
 jq -e '.Plan.Claim.Address=="192.0.2.50"' /run/second

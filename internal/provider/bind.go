@@ -222,6 +222,49 @@ func (c *Config) Manage(g Grant) error {
 	return nil
 }
 
+// copyWait bounds the wait for a secondary server that zonectl reads.
+const copyWait = 8 * time.Second
+
+// sameCopy compares the zone that takes the updates with the one that zonectl
+// reads. BIND picks a view by the key, so an update key in the wrong view would
+// publish names where nobody expects them.
+func (b BIND) sameCopy(ctx context.Context, zone string) error {
+	differs := false
+	for end := time.Now().Add(copyWait); ; time.Sleep(250 * time.Millisecond) {
+		there, here := apex(ctx, b.update.endpoint, b.update.keyFile, zone), apex(ctx, b.Transfer, b.KeyFile, zone)
+		silent := there == "" || here == ""
+		if !silent && there == here || silent && !differs {
+			return nil // A server may answer only updates, and refuses those of a wrong key itself.
+		}
+		differs = true
+		if ctx.Err() != nil || time.Now().After(end) {
+			return fmt.Errorf("nothing was written, because the update key reaches another copy of %s than the transfer key. Check which view of BIND 9 each key selects. If zonectl reads a secondary server, check why it is behind", zone)
+		}
+	}
+}
+
+// apex returns the SOA record that a server shows to the holder of a key, or
+// nothing if it gives no signed answer.
+func apex(ctx context.Context, server, file, zone string) string {
+	key, err := readTSIG(file)
+	if err != nil {
+		return ""
+	}
+	m := new(dns.Msg).SetQuestion(zone, dns.TypeSOA)
+	m.RecursionDesired = false
+	m.SetTsig(key.name, key.algorithm, 300, time.Now().Unix())
+	r, err := exchange(ctx, dns.Client{Net: "tcp", Timeout: 2 * time.Second, TsigSecret: map[string]string{key.name: key.secret}}, m, server)
+	if err != nil || r.IsTsig() == nil || !r.Authoritative || r.Rcode != dns.RcodeSuccess {
+		return ""
+	}
+	for _, x := range r.Answer {
+		if soa, ok := x.(*dns.SOA); ok && strings.EqualFold(soa.Hdr.Name, zone) {
+			return strings.ToLower(strings.TrimPrefix(soa.String(), soa.Hdr.String()))
+		}
+	}
+	return ""
+}
+
 // send dispatches one update message. BIND applies all of it or none of it.
 func (b BIND) send(ctx context.Context, m *dns.Msg) error {
 	if b.update == nil {
@@ -231,11 +274,18 @@ func (b BIND) send(ctx context.Context, m *dns.Msg) error {
 	if err != nil {
 		return err
 	}
+	if err = b.sameCopy(ctx, m.Question[0].Name); err != nil {
+		return err
+	}
 	m.SetTsig(key.name, key.algorithm, 300, time.Now().Unix())
 	client := dns.Client{Net: "tcp", Timeout: 5 * time.Second, TsigSecret: map[string]string{key.name: key.secret}}
 	r, err := exchange(ctx, client, m, b.update.endpoint)
 	if err != nil {
 		if errors.Is(err, dns.ErrAuth) {
+			// This answer proves nothing, but it can name the cause.
+			if t := r.IsTsig(); t != nil && t.Error == dns.RcodeBadTime {
+				return errors.New("BIND 9 rejected the time of the signature. Correct the clock of this machine or of the server")
+			}
 			return errors.New("BIND 9 rejected the update key")
 		}
 		return errors.New("no usable BIND 9 update response")

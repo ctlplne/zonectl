@@ -293,6 +293,7 @@ async function finishLogin(){
  if(mark.startsWith('#login')){history.replaceState(null,'','/');sessionStorage.removeItem('login')}
  if(mark==='#login-failed'){message('The sign-in did not work. Try again, or ask your administrator.');return}
  if(mark==='#login-unavailable'){message('The sign-in service cannot be reached.');return}
+ if(mark==='#login-unknown'){message('There is no sign-in with this name. Ask your administrator how it is spelled.');return}
  if(!mark.startsWith('#login='))return
  const ID=mark.slice(7)
  if(!secret){
@@ -316,7 +317,15 @@ async function offerLogins(){
   b.type='button'
   b.textContent='Sign in with '+name
   b.onclick=()=>void startLogin(name)
-  return b
+  if(name)return b
+  // Several organizations use this server, and it names none of them.
+  const both=document.createElement('span'),label=document.createElement('label'),field=document.createElement('input')
+  label.append('Name of your sign-in ',field)
+  b.textContent='Sign in'
+  b.onclick=()=>{const own=field.value.trim();if(own)void startLogin(own)}
+  field.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();b.click()}}
+  both.append(label,' ',b)
+  return both
  }))
 }
 void offerLogins()

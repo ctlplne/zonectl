@@ -91,6 +91,7 @@ type bench struct {
 	kea     map[string]any
 	leases  []any
 	keaSets int
+	keaNo   string // a command that Kea refuses
 	tokens  map[string]string
 	dnsDown atomic.Bool
 }
@@ -116,6 +117,8 @@ func (b *bench) serveKea(path string) {
 			b.mu.Lock()
 			out := map[string]any{"result": 0}
 			switch in.Command {
+			case b.keaNo:
+				out = map[string]any{"result": 1, "text": "refused by the test"}
 			case "config-get":
 				out["arguments"] = b.kea
 			case "lease4-get-all", "lease6-get-all":
@@ -464,31 +467,33 @@ func TestFreezeAndSchedule(t *testing.T) {
 	}
 }
 
+// verified lets the device of a published change report itself.
+func (b *bench) verified(id, mac, address string) store.Work {
+	b.t.Helper()
+	var w store.Work
+	var all []store.Work
+	b.do("netops", "changes", nil, 200, &all)
+	for _, x := range all {
+		if x.Plan.ID == id {
+			w = x
+		}
+	}
+	now := time.Now().Unix()
+	b.mu.Lock()
+	b.leases = append(b.leases, obj{"ip-address": address, "hw-address": "02:00:00:00:00:" + mac, "cltt": now - 5, "valid-lft": 30, "state": 0, "subnet-id": 7})
+	b.mu.Unlock()
+	b.do("client", "observe", obj{"ID": id, "Revision": w.Revision, "Device": "02:00:00:00:00:" + mac, "Address": address, "DNS": "192.0.2.10", "Domain": "lab.test", "Forward": address, "Reverse": "printer-" + mac + ".lab.test.",
+		"Location": "bench/internal", "Bound": now - 20, "Renewed": now - 5, "Queried": now, "Lifetime": 30}, 200, &w)
+	if w.State != "verified" {
+		b.t.Fatal(w.State)
+	}
+	return w
+}
+
 // The old printer goes only after a real client has verified the new one.
 func TestScheduledRetirementWaits(t *testing.T) {
 	b := newBench(t)
-	ctx := context.Background()
-	verify := func(id, mac, address string) store.Work {
-		t.Helper()
-		var w store.Work
-		var all []store.Work
-		b.do("netops", "changes", nil, 200, &all)
-		for _, x := range all {
-			if x.Plan.ID == id {
-				w = x
-			}
-		}
-		now := time.Now().Unix()
-		b.mu.Lock()
-		b.leases = append(b.leases, obj{"ip-address": address, "hw-address": "02:00:00:00:00:" + mac, "cltt": now - 5, "valid-lft": 30, "state": 0, "subnet-id": 7})
-		b.mu.Unlock()
-		b.do("client", "observe", obj{"ID": id, "Revision": w.Revision, "Device": "02:00:00:00:00:" + mac, "Address": address, "DNS": "192.0.2.10", "Domain": "lab.test", "Forward": address, "Reverse": "printer-" + mac + ".lab.test.",
-			"Location": "bench/internal", "Bound": now - 20, "Renewed": now - 5, "Queried": now, "Lifetime": 30}, 200, &w)
-		if w.State != "verified" {
-			t.Fatal(w.State)
-		}
-		return w
-	}
+	ctx, verify := context.Background(), b.verified
 	run := func(at time.Time) {
 		t.Helper()
 		if err := b.runDue(ctx, at); err != nil {
@@ -595,6 +600,21 @@ func TestRestoredDatabaseIsFenced(t *testing.T) {
 	}
 	first, second, third := b.approved("printer-07-001", "07"), b.approved("printer-08-001", "08"), b.approved("printer-09-001", "09")
 	apply(first, 200)
+	// Other machines stand by. One stopped before the backup was made.
+	machine := func() *bench {
+		s := *b.Server
+		s.Execution.Lock = filepath.Join(t.TempDir(), "lock")
+		return b.on(&s)
+	}
+	standby, early := machine(), machine()
+	follow := func(x *bench) {
+		t.Helper()
+		if err := x.remember(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	follow(standby)
+	follow(early)
 	var clean restoreReport
 	if b.do("reviewer", "restore", nil, 200, &clean); clean.Older || len(clean.Items) != 3 || len(clean.Unknown) != 0 {
 		t.Fatalf("%+v", clean)
@@ -608,6 +628,7 @@ func TestRestoredDatabaseIsFenced(t *testing.T) {
 	apply(second, 200)
 	tenth := b.approved("printer-10-001", "10")
 	apply(tenth, 200)
+	follow(standby)
 	b.mu.Lock()
 	sub := b.kea["Dhcp4"].(map[string]any)["subnet4"].([]any)[0].(map[string]any)
 	sub["reservations"] = slices.DeleteFunc(sub["reservations"].([]any), func(r any) bool { return r.(map[string]any)["hw-address"] == "02:00:00:00:00:07" })
@@ -617,6 +638,7 @@ func TestRestoredDatabaseIsFenced(t *testing.T) {
 	b.zones.Apply("2.0.192.in-addr.arpa.", []standin.Set{{Name: rev, Type: "PTR"}}, nil)
 
 	b.DB.Pool = restoreInto(t, b.DB.Pool, "restored", dump)
+	standby.DB.Pool, early.DB.Pool = b.DB.Pool, b.DB.Pool
 	keaSets, writes := b.keaSets, b.cloud.Writes
 	// Ordinary use soon passes the old event number. The guard must stay.
 	for range 40 {
@@ -629,6 +651,11 @@ func TestRestoredDatabaseIsFenced(t *testing.T) {
 	}
 	if err := b.runDue(context.Background(), time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	// The standby never wrote itself, and takes over now.
+	follow(standby)
+	if got := standby.do("netops", "apply", obj{"ID": third.Plan.ID, "Revision": third.Revision}, 409, nil); !strings.Contains(got, "restored from a backup") {
+		t.Fatal(got)
 	}
 	if b.keaSets != keaSets || b.cloud.Writes != writes {
 		t.Fatal("wrote from an older database")
@@ -652,7 +679,14 @@ func TestRestoredDatabaseIsFenced(t *testing.T) {
 	if r.Older || b.state("printer-07-001") != ddi.Superseded || b.state("printer-08-001") != "awaiting-observation" {
 		t.Fatal(r.Older, b.state("printer-07-001"), b.state("printer-08-001"))
 	}
-	// Writes work again, and neither the live nor the unknown device loses its address.
+	// Writes work again, and neither the live nor the unknown device loses its
+	// address. One approver settles it for every machine.
+	for _, x := range []*bench{standby, early} {
+		follow(x)
+		if x.do("reviewer", "restore", nil, 200, &r); r.Older {
+			t.Fatal("still fenced on another machine")
+		}
+	}
 	apply(third, 200)
 	again := b.approved("printer-11-001", "11")
 	if got := again.Plan.Claim.Address; got == tenth.Plan.Claim.Address || got == second.Plan.Claim.Address || got == third.Plan.Claim.Address {

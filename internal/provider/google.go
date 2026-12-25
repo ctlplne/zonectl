@@ -169,9 +169,21 @@ func (g google) create(ctx context.Context, z cloudZone, r ddi.Record) error {
 	return g.change(ctx, z, []googleSet{}, []googleSet{googleRecord(r)})
 }
 func (g google) replace(ctx context.Context, z cloudZone, before, after ddi.Record) error {
-	add := []googleSet{}
+	var add []ddi.Record
 	if len(after.Values) > 0 {
-		add = append(add, googleRecord(after))
+		add = append(add, after)
 	}
-	return g.change(ctx, z, []googleSet{googleRecord(before)}, add)
+	return g.swap(ctx, z, []ddi.Record{before}, add)
+}
+func (g google) swap(ctx context.Context, z cloudZone, remove, add []ddi.Record) error {
+	return exactly(ctx, g, z, remove, add, func(remove, add []ddi.Record) error {
+		gone, there := []googleSet{}, []googleSet{}
+		for _, x := range remove {
+			gone = append(gone, googleRecord(x))
+		}
+		for _, x := range add {
+			there = append(there, googleRecord(x))
+		}
+		return g.change(ctx, z, gone, there)
+	})
 }

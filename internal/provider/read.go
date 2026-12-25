@@ -563,6 +563,30 @@ func (n sections) understand(raw map[string]any) (conf Config4, err error) {
 	return conf, nil
 }
 
+// plainIdentifier writes a MAC address or DUID from Kea as zonectl writes it, so
+// that one device always compares equal. Kea also takes bytes of one digit,
+// hyphens, and digits without any separator.
+func plainIdentifier(text string) string {
+	text = strings.ToLower(strings.TrimSpace(text))
+	parts := strings.FieldsFunc(text, func(r rune) bool { return r == ':' || r == '-' || r == ' ' })
+	if digits := strings.TrimPrefix(text, "0x"); len(parts) == 1 && len(digits)%2 == 0 {
+		parts = nil
+		for part := range slices.Chunk([]byte(digits), 2) {
+			parts = append(parts, string(part))
+		}
+	}
+	for i, part := range parts {
+		if len(part) == 1 {
+			part = "0" + part
+		}
+		if len(part) != 2 || strings.Trim(part, "0123456789abcdef") != "" {
+			return text
+		}
+		parts[i] = part
+	}
+	return strings.Join(parts, ":")
+}
+
 // reservations lists the addresses that one entry reserves. A DHCPv6 entry can
 // hold several addresses and prefixes. Each is listed, so none looks free and
 // only an entry with exactly our address counts as ours.
@@ -571,7 +595,7 @@ func (sub subnet4) reservations(v6 bool, at int) []ddi.Assignment {
 	if !v6 {
 		// Kea can also reserve by client ID, circuit ID or flexible ID, and an
 		// entry can set options only. Its address is taken all the same.
-		a := ddi.Assignment{Address: r.IP, Device: strings.ToLower(r.MAC), Name: r.Hostname}
+		a := ddi.Assignment{Address: r.IP, Device: plainIdentifier(r.MAC), Name: r.Hostname}
 		if a.Device == "" {
 			a.Device = ddi.OtherIdentifier
 		}
@@ -580,11 +604,11 @@ func (sub subnet4) reservations(v6 bool, at int) []ddi.Assignment {
 		}
 		return []ddi.Assignment{a}
 	}
-	device := strings.ToLower(r.DUID)
+	device := plainIdentifier(r.DUID)
 	if device == "" {
 		device = ddi.OtherIdentifier
 		if r.MAC != "" {
-			device = "MAC " + strings.ToLower(r.MAC)
+			device = "MAC " + plainIdentifier(r.MAC)
 		}
 	}
 	var out []ddi.Assignment
@@ -647,10 +671,7 @@ func (c Config) Network(ctx context.Context) (ddi.DHCP, error) {
 				continue
 			}
 			for n := range x.Reservations {
-				for _, a := range x.reservations(c.Scope.V6(), n) {
-					a.Device = strings.ToLower(a.Device)
-					d.Nearby = append(d.Nearby, a)
-				}
+				d.Nearby = append(d.Nearby, x.reservations(c.Scope.V6(), n)...)
 			}
 		}
 	}
@@ -846,9 +867,9 @@ func (c Config) Leases(ctx context.Context) ([]ddi.Lease, error) {
 		if l.ID != c.Scope.SubnetID || e != nil || !netip.MustParsePrefix(c.Scope.Prefix).Contains(ip) || l.CLTT <= 0 || l.Lifetime < 0 {
 			return nil, errors.New("unexpected lease")
 		}
-		device := l.MAC
+		device := plainIdentifier(l.MAC)
 		if c.Scope.V6() {
-			device = strings.ToLower(l.DUID)
+			device = plainIdentifier(l.DUID)
 		}
 		leases = append(leases, ddi.Lease{Address: ip.String(), Device: device, Start: l.CLTT, End: l.CLTT + l.Lifetime, State: l.State})
 	}

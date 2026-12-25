@@ -181,6 +181,42 @@ func listZone(ctx context.Context, api cloudAPI, z cloudZone) ([]ddi.Record, err
 	return records, nil
 }
 
+// sameSpelled tells whether a set at the provider is the expected one in
+// everything but spelling, such as the case of a name.
+func sameSpelled(now, want ddi.Record) bool {
+	x := ddi.SameSpelling([]ddi.Record{now, want})
+	a, b := x[0], x[1]
+	return a.Name == b.Name && a.Type == b.Type && a.TTL == b.TTL && a.Policy == "" && !a.HasComments && slices.Equal(a.Values, b.Values)
+}
+
+// exactly removes and adds sets in one step. Route 53 and Google Cloud DNS
+// remove a set only if the request spells it as they store it. So if they refuse,
+// read the sets once more and repeat the step in their spelling, provided that
+// the sets are still the expected ones.
+func exactly(ctx context.Context, api cloudAPI, z cloudZone, remove, add []ddi.Record, send func(remove, add []ddi.Record) error) error {
+	err := send(remove, add)
+	if !errors.Is(err, ErrPrerequisite) || len(remove) == 0 {
+		return err
+	}
+	stored, e := api.list(ctx, z)
+	if e != nil {
+		return err
+	}
+	spelled, other := slices.Clone(remove), false
+	for i, want := range remove {
+		at := slices.IndexFunc(stored, func(x ddi.Record) bool { return sameSpelled(x, want) })
+		if at < 0 {
+			return err
+		}
+		other = other || !slices.Equal(stored[at].Values, want.Values)
+		spelled[i].Values = stored[at].Values
+	}
+	if !other {
+		return err
+	}
+	return send(spelled, add)
+}
+
 func (c Cloud) publish(ctx context.Context, z cloudZone, name, typ, value string, ttl uint32) error {
 	ctx, cancel := context.WithTimeout(ctx, cloudBudget)
 	defer cancel()

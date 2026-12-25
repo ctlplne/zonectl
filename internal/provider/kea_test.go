@@ -41,6 +41,9 @@ func keaStub(t *testing.T, config string) (string, func() map[string]any) {
 	if json.Unmarshal([]byte(config), &live) != nil {
 		t.Fatal("bad fixture")
 	}
+	// Prepared before the first question, because zonectl gives up on a server
+	// that is silent for four seconds and this machine can be busy.
+	leases, _ := json.Marshal(live["test-leases"])
 	state := make(chan map[string]any, 1)
 	state <- live
 	go func() {
@@ -64,7 +67,7 @@ func keaStub(t *testing.T, config string) (string, func() map[string]any) {
 				out["arguments"] = now
 			}
 			if in.Command == "lease4-get-all" {
-				out["arguments"] = map[string]any{"leases": now["test-leases"]}
+				out["arguments"] = map[string]any{"leases": json.RawMessage(leases)}
 			}
 			json.NewEncoder(c).Encode(out)
 			state <- now
@@ -72,6 +75,22 @@ func keaStub(t *testing.T, config string) (string, func() map[string]any) {
 		}
 	}()
 	return path, func() map[string]any { now := <-state; state <- now; return now }
+}
+
+func TestOneSpellingForADevice(t *testing.T) {
+	for text, want := range map[string]string{
+		"02:00:00:00:00:07": "02:00:00:00:00:07", "2:0:0:0:0:7": "02:00:00:00:00:07", "02-00-00-00-0A-07": "02:00:00:00:0a:07", "0200000000AB": "02:00:00:00:00:ab",
+		"0x000100012a": "00:01:00:01:2a", "0:1:0:1:2a": "00:01:00:01:2a", "": "", "'printer'": "'printer'", "abc": "abc", "02:00:zz": "02:00:zz", "02:000:01": "02:000:01",
+	} {
+		if got := plainIdentifier(text); got != want {
+			t.Error(text, got)
+		}
+	}
+	socket, _ := keaStub(t, strings.Replace(sharedKea, "02:00:00:00:00:45", "2:0:0:0:0:45", 1))
+	d, err := keaSite(socket).Network(context.Background())
+	if err != nil || d.Reservations[0].Device != "02:00:00:00:00:45" {
+		t.Fatal(d.Reservations, err)
+	}
 }
 
 func keaSite(socket string) Config {

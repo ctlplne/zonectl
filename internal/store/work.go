@@ -5,6 +5,7 @@ package store
 import (
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"slices"
@@ -189,10 +190,31 @@ func (t *Tx) Mark() (Mark, error) {
 	err := t.QueryRow(t.ctx, "SELECT seq,request FROM zonectl.events ORDER BY seq DESC LIMIT 1").Scan(&m.Seq, &m.Request)
 	return m, err
 }
+
+func (m Mark) String() string { return fmt.Sprintf("%d %s", m.Seq, m.Request) }
+
+// Has tells whether this database holds an event. An event that was lost in a
+// restore counts as well, once an approver has accepted that by its mark.
 func (t *Tx) Has(m Mark) (bool, error) {
 	var ok bool
-	err := t.QueryRow(t.ctx, "SELECT EXISTS(SELECT FROM zonectl.events WHERE seq=$1 AND request=$2)", m.Seq, m.Request).Scan(&ok)
+	err := t.QueryRow(t.ctx, `SELECT EXISTS(SELECT FROM zonectl.events WHERE seq=$1 AND request=$2)
+ OR EXISTS(SELECT FROM zonectl.events WHERE kind='restore-accepted' AND body->'Lost' ? $3)`, m.Seq, m.Request, m.String()).Scan(&ok)
 	return ok, err
+}
+
+// announced lists the events that are stored right before a write to the DNS or
+// DHCP servers, and the one that settles a restored database.
+var announced = []string{"dispatch", "record-dispatch", "key-dispatch", "challenge", "challenge-removing", "restore-accepted"}
+
+// LastWrite returns the newest of these events, or an empty mark.
+func (t *Tx) LastWrite() (Mark, error) {
+	var m Mark
+	err := t.QueryRow(t.ctx, `SELECT e.seq,e.request FROM unnest($1::text[]) k
+ CROSS JOIN LATERAL (SELECT seq,request FROM zonectl.events WHERE kind=k ORDER BY seq DESC LIMIT 1) e ORDER BY e.seq DESC LIMIT 1`, announced).Scan(&m.Seq, &m.Request)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	}
+	return m, err
 }
 
 // Supersede ends a change that a restored history still holds but the services

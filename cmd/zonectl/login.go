@@ -43,7 +43,8 @@ type Login struct {
 const (
 	loginWait   = 10 * time.Minute // from the start to the return from the provider
 	handoffWait = 2 * time.Minute  // from the return to the first use
-	loginLimit  = 1000
+	openSignIns = 1000             // that one login keeps. The oldest gives way to a new one
+	maxSessions = 20               // of one person. The oldest ends when another begins
 	// A person must have signed in as an operator this recently for a change
 	// they scheduled to start.
 	scheduleTrust = 30 * 24 * time.Hour
@@ -149,6 +150,22 @@ func (l *logins) add(c Login) error {
 	return nil
 }
 
+// makeRoom drops the oldest of these entries until one more fits. A flood of
+// sign-ins can so never keep anyone out for long, and never touches the entries
+// of another login or person. The caller holds the lock.
+func makeRoom[K comparable, V any](m map[K]V, limit int, these func(V) bool, until func(V) time.Time) {
+	var keys []K
+	for k, v := range m {
+		if these(v) {
+			keys = append(keys, k)
+		}
+	}
+	slices.SortFunc(keys, func(a, b K) int { return until(m[a]).Compare(until(m[b])) })
+	for _, k := range keys[:max(0, len(keys)-limit+1)] {
+		delete(m, k)
+	}
+}
+
 // sweep drops everything that expired. The caller holds the lock.
 func (l *logins) sweep() {
 	now := l.now()
@@ -246,8 +263,14 @@ func (l *logins) start(w http.ResponseWriter, r *http.Request) {
 	l.mu.Lock()
 	c, ok := l.config[q.Get("name")]
 	l.mu.Unlock()
-	if !ok || r.Method != http.MethodGet || !challengeOK.MatchString(q.Get("challenge")) {
+	// Browsers tell where a request comes from. No other website may start this.
+	from := r.Header.Get("Sec-Fetch-Site")
+	if r.Method != http.MethodGet || !challengeOK.MatchString(q.Get("challenge")) || from != "" && from != "none" && from != "same-origin" {
 		http.Error(w, "Start the sign-in from zonectl.", 400)
+		return
+	}
+	if !ok {
+		http.Redirect(w, r, "/#login-unknown", http.StatusFound)
 		return
 	}
 	_, conf, _, err := l.connect(c)
@@ -260,15 +283,9 @@ func (l *logins) start(w http.ResponseWriter, r *http.Request) {
 	state := rand.Text()
 	l.mu.Lock()
 	l.sweep()
-	full := len(l.pending) >= loginLimit
-	if !full {
-		l.pending[state] = x
-	}
+	makeRoom(l.pending, openSignIns, func(p pendingLogin) bool { return p.login == x.login }, func(p pendingLogin) time.Time { return p.until })
+	l.pending[state] = x
 	l.mu.Unlock()
-	if full {
-		http.Error(w, "Too many sign-ins are open. Try again in a few minutes.", 503)
-		return
-	}
 	http.Redirect(w, r, conf.AuthCodeURL(state, oidc.Nonce(x.nonce), oauth2.S256ChallengeOption(x.verifier)), http.StatusFound)
 }
 
@@ -418,15 +435,9 @@ func (e *Estate) openSession(w http.ResponseWriter, r *http.Request) {
 	}
 	token := rand.Text() + rand.Text()
 	e.logins.mu.Lock()
-	full := len(e.logins.sessions) >= loginLimit
-	if !full {
-		e.logins.sessions[sha256.Sum256([]byte(token))] = p
-	}
+	makeRoom(e.logins.sessions, maxSessions, func(x person) bool { return same(x.id, p.id) }, func(x person) time.Time { return x.until })
+	e.logins.sessions[sha256.Sum256([]byte(token))] = p
 	e.logins.mu.Unlock()
-	if full {
-		send(w, 503, "Too many sessions are open.")
-		return
-	}
 	slog.Info("signed in", "user", p.id, "login", p.login, "sites", count)
 	send(w, 200, map[string]any{"Token": token, "User": p.id, "Expires": p.until.UTC()})
 }
@@ -439,7 +450,19 @@ func (e *Estate) closeSession(w http.ResponseWriter, r *http.Request) {
 	send(w, 200, "Signed out.")
 }
 
+// loginNames lists what the sign-in page offers to anyone who opens it. Tenants
+// must not learn about each other there. With several of them the list holds
+// only an empty name, and the page asks people for the name of their sign-in.
 func (e *Estate) loginNames() []string {
+	tenants := map[string]bool{}
+	for _, s := range e.sites {
+		if s.Login != nil {
+			tenants[s.Provider.Scope.Tenant] = true
+		}
+	}
+	if len(tenants) > 1 {
+		return []string{""}
+	}
 	out := []string{}
 	for name := range e.logins.config {
 		out = append(out, name)

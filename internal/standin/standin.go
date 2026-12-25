@@ -36,11 +36,12 @@ type Set struct {
 	Note       string // tags or metadata
 }
 
+// equal is as strict about values as a provider may be. Names have no case.
 func (s Set) equal(o Set) bool {
 	a, b := slices.Clone(s.Values), slices.Clone(o.Values)
 	slices.Sort(a)
 	slices.Sort(b)
-	return s.Name == o.Name && s.Type == o.Type && s.TTL == o.TTL && slices.Equal(a, b)
+	return strings.EqualFold(s.Name, o.Name) && s.Type == o.Type && s.TTL == o.TTL && slices.Equal(a, b)
 }
 
 // Store keeps the records. Apply runs after every condition was checked.
@@ -63,7 +64,7 @@ func (m *Memory) Apply(zone string, remove, add []Set) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.Zones[zone] = append(slices.DeleteFunc(m.Zones[zone], func(s Set) bool {
-		return slices.ContainsFunc(remove, func(r Set) bool { return r.Name == s.Name && r.Type == s.Type })
+		return slices.ContainsFunc(remove, func(r Set) bool { return strings.EqualFold(r.Name, s.Name) && r.Type == s.Type })
 	}), add...)
 	return nil
 }
@@ -362,7 +363,9 @@ func (s *Server) write(zone string, remove, add []Set, refuse failure) error {
 	if err != nil {
 		return err
 	}
-	same := func(a Set) func(Set) bool { return func(b Set) bool { return a.Name == b.Name && a.Type == b.Type } }
+	same := func(a Set) func(Set) bool {
+		return func(b Set) bool { return strings.EqualFold(a.Name, b.Name) && a.Type == b.Type }
+	}
 	for _, x := range remove {
 		i := slices.IndexFunc(now, same(x))
 		if i < 0 || !now[i].equal(x) || now[i].Policy != "" {
@@ -373,7 +376,7 @@ func (s *Server) write(zone string, remove, add []Set, refuse failure) error {
 	}
 	for _, x := range add {
 		if slices.ContainsFunc(now, func(b Set) bool {
-			return b.Name == x.Name && (b.Type == x.Type || b.Type == "CNAME" || x.Type == "CNAME")
+			return strings.EqualFold(b.Name, x.Name) && (b.Type == x.Type || b.Type == "CNAME" || x.Type == "CNAME")
 		}) {
 			refuse.message = "record set already exists"
 			return refuse
@@ -595,7 +598,7 @@ func (s *Server) azure(w http.ResponseWriter, r *http.Request, body []byte) erro
 		if part[2] == "@" {
 			name = zone
 		}
-		i := slices.IndexFunc(sets, func(x Set) bool { return x.Name == name && x.Type == part[1] })
+		i := slices.IndexFunc(sets, func(x Set) bool { return strings.EqualFold(x.Name, name) && x.Type == part[1] })
 		refuse := failure{412, "PreconditionFailed", ""}
 		switch r.Method {
 		case "GET":
@@ -645,7 +648,7 @@ func (s *Server) tagged(w http.ResponseWriter, zone, name, typ, match string, ta
 	if err != nil {
 		return err
 	}
-	i := slices.IndexFunc(sets, func(x Set) bool { return x.Name == name && x.Type == typ })
+	i := slices.IndexFunc(sets, func(x Set) bool { return strings.EqualFold(x.Name, name) && x.Type == typ })
 	if i < 0 || tag(sets[i]) != match {
 		return refuse
 	}

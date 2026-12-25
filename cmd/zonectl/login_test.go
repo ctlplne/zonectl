@@ -5,6 +5,8 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,12 +41,39 @@ func TestLoginRules(t *testing.T) {
 	if _, err := newEstate([]*Server{a, b}); err == nil {
 		t.Fatal("one login served two tenants")
 	}
+	// The sign-in page names no customer to another one.
+	second := good
+	second.Name = "Other"
+	b.Login = &second
+	if e, err := newEstate([]*Server{a, b}); err != nil || !slices.Equal(e.loginNames(), []string{""}) {
+		t.Fatal(err)
+	}
 	b = testSite("a", "west", "198.18.32.0/22", "18.198.in-addr.arpa.", 8)
+	b.Login = &second
+	if e, err := newEstate([]*Server{a, b}); err != nil || !slices.Equal(e.loginNames(), []string{"Example", "Other"}) {
+		t.Fatal(err)
+	}
 	other := good
 	other.Issuer = "https://other.example/"
 	b.Login = &other
 	if _, err := newEstate([]*Server{a, b}); err == nil {
 		t.Fatal("one name stood for two providers")
+	}
+}
+
+func TestAFloodOfSignInsKeepsNobodyOut(t *testing.T) {
+	now := time.Now()
+	open := map[string]pendingLogin{"other": {login: "Other", until: now}}
+	for i := range 3000 {
+		mine := func(p pendingLogin) bool { return p.login == "Example" }
+		makeRoom(open, openSignIns, mine, func(p pendingLogin) time.Time { return p.until })
+		open[strconv.Itoa(i)] = pendingLogin{login: "Example", until: now.Add(time.Duration(i) * time.Millisecond)}
+	}
+	_, newest := open["2999"]
+	_, oldest := open["1999"]
+	_, other := open["other"]
+	if len(open) != openSignIns+1 || !newest || oldest || !other {
+		t.Fatal(len(open), newest, oldest, other)
 	}
 }
 

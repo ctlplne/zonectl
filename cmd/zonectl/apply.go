@@ -56,6 +56,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 		return job, 409, "Another writer is active."
 	}
 	note := s.notesAt(s.Execution.Lock)
+	checked := s.Provider.PlanSystem() == "" // the external address plan was read in this run
 	for range 10 {
 		if !s.Provider.CaughtUp(ctx, transferWait) {
 			return job, 409, behindText
@@ -85,12 +86,26 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			if job.State == "proposed" {
 				return errors.New("not approved")
 			}
-			var other []ddi.Assignment
-			snap, other, err = s.planInputs(ctx, t, job.Plan.ID, job.State == "approved")
-			if err != nil {
-				return err
+			n := 0
+			look := func(live bool) error {
+				inputs, other, e := s.planInputs(ctx, t, job.Plan.ID, live)
+				if e != nil {
+					hold = sentence(e.Error())
+					return nil
+				}
+				snap, checked = inputs, checked || live
+				n, e = ddi.Progress(job.Plan, snap, s.Delegated, other, time.Now())
+				return e
 			}
-			n, err := ddi.Progress(job.Plan, snap, s.Delegated, other, time.Now())
+			err = look(job.State == "approved")
+			if err == nil && hold == "" && n == 0 && !checked {
+				// An earlier run ended before its first write. Until that write,
+				// someone can give the address away in the external plan.
+				err = look(true)
+			}
+			if hold != "" {
+				return nil
+			}
 			if err != nil {
 				issue = err.Error()
 				return t.Append(actor, "conflict", rand.Text(), map[string]string{"ID": id, "Reason": issue})

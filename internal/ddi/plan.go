@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/miekg/dns"
 )
@@ -77,18 +78,34 @@ func (r Range) Addresses(s Scope, pools []string) (netip.Addr, netip.Addr, error
 
 // Propose requires a separately delegated range. Missing data is never an allocation policy.
 func Propose(s Snapshot, delegated Range, existing []Assignment, req Request, actor, id string, now time.Time) (Plan, error) {
-	return buildPlan(s, delegated, existing, req, actor, id, now, "", planRules, s.RecordTTL)
+	if len(req.Owner) > 200 || len(req.Reason) > 500 || strings.ContainsFunc(req.Owner+req.Reason, unicode.IsControl) {
+		return Plan{}, errors.New("write the owner in one line of up to 200 bytes and the reason in one of up to 500")
+	}
+	return buildPlan(s.ordered(), delegated, existing, req, actor, id, now, "", planRules, s.RecordTTL)
+}
+
+func (s Snapshot) ordered() Snapshot {
+	s.Records = slices.Clone(s.Records)
+	for i, r := range s.Records {
+		if len(r.Values) > 1 || len(r.Disabled) > 1 {
+			s.Records[i] = r.ordered()
+		}
+	}
+	return s
 }
 
 // Revalidate keeps the address assigned at proposal time. A newly available
 // lower address must never redirect an approved change or strand its work.
 func (p Plan) Revalidate(s Snapshot, delegated Range, other []Assignment, now time.Time) error {
 	a := p.Claim
-	fresh, err := buildPlan(s, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now, a.Address, p.Rules, p.RecordTTL)
-	if err != nil || Fingerprint(fresh) != Fingerprint(p) {
-		return errors.New("the held claim or its prerequisites changed")
+	// Plans of earlier versions took the values of a set as the server listed them.
+	for _, view := range []Snapshot{s.ordered(), s} {
+		fresh, err := buildPlan(view, delegated, other, Request{a.Name, a.Device, a.Owner, p.Reason, p.RetireOn}, p.Requester, p.ID, now, a.Address, p.Rules, p.RecordTTL)
+		if err == nil && Fingerprint(fresh) == Fingerprint(p) {
+			return nil
+		}
 	}
-	return nil
+	return errors.New("the held claim or its prerequisites changed")
 }
 
 // ErrReadOnlyZones rejects requests on a site whose zones zonectl only observes.

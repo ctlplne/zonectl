@@ -246,7 +246,7 @@ func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {
 		if ie != nil || !p.Contains(ip) || p.Addr() == ip || !p.Contains(ip.Next()) || ne != nil || !s.InZone(name) || me != nil || strings.TrimSpace(f[3]) == "" {
 			return nil, fmt.Errorf("invalid or out-of-scope CSV record %d", line)
 		}
-		a := Assignment{Address: ip.String(), Name: name, Device: mac, Owner: strings.TrimSpace(f[3])}
+		a := Assignment{Address: ip.String(), Name: name, Device: mac, Owner: strings.TrimSpace(unquoted(f[3]))}
 		if tagged {
 			tags := strings.Fields(strings.ToLower(f[4]))
 			for _, tag := range tags {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"zonectl/internal/ddi"
 	"zonectl/internal/store"
 )
 
@@ -259,6 +260,48 @@ func TestWorkerLoginReachesOneSite(t *testing.T) {
 	if err := rival.Do(t.Context(), true, func(tx *store.Tx) error { return tx.Submit(store.Job{ID: "x"}, time.Minute) }); err == nil {
 		t.Fatal("queued work for another tenant")
 	}
+	// It cannot hold addresses of a neighbour in the same routing domain, nor
+	// find out which of them are in use there.
+	hold := func(p *pgxpool.Pool, s ddi.Scope, domain, address, device string) error {
+		return (store.DB{Scope: s, Pool: p}).Do(t.Context(), true, func(tx *store.Tx) error {
+			_, err := tx.Exec(t.Context(), "INSERT INTO zonectl.claims (tenant,domain,scope,address,name,device,change_id) VALUES ($1,$2,$3,$4,$5,$5,$5)", tx.Tenant, domain, tx.Key, address, device)
+			return err
+		})
+	}
+	near := b.Provider.Scope
+	near.Site, near.Prefix, near.Zone, near.Reverse, near.SubnetID = "annex", "198.18.7.0/24", "annex.test.", "7.18.198.in-addr.arpa.", 8
+	if err := hold(pool, near, "office", "198.18.7.50", "theirs"); err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range [][2]string{{"office", "198.18.7.50"}, {"office", "198.18.7.51"}, {"lab", "192.0.2.51"}} {
+		if err := hold(stolen, b.Provider.Scope, x[0], x[1], "mine"); err == nil || !strings.Contains(err.Error(), "row-level security") {
+			t.Error("a claim outside the site", x, err)
+		}
+	}
+	if err := hold(stolen, b.Provider.Scope, "office", "192.0.2.51", "mine"); err != nil {
+		t.Fatal(err)
+	}
+	// A login without a site reaches nothing, whether its row was forgotten or
+	// deleted before the login.
+	admin(t, pool, "CREATE ROLE worker_lost LOGIN NOINHERIT; GRANT zonectl_runtime TO worker_lost")
+	lost := login(t, pool, "worker_lost")
+	if count(lost, "demo") != 0 || count(lost, "rival") != 0 {
+		t.Fatal("a login without a site sees", count(lost, "demo"), count(lost, "rival"))
+	}
+	if err := (store.DB{Scope: other, Pool: lost}).Do(t.Context(), true, secret); err == nil {
+		t.Fatal("a login without a site wrote")
+	}
+	for name, x := range map[string]struct {
+		db   store.DB
+		want error
+	}{
+		"management": {store.DB{Scope: b.Provider.Scope, Pool: pool}, nil}, "worker": {store.DB{Scope: b.Provider.Scope, Pool: stolen}, nil},
+		"other site": {store.DB{Scope: other, Pool: stolen}, store.ErrLogin}, "no site": {store.DB{Scope: b.Provider.Scope, Pool: lost}, store.ErrLogin},
+	} {
+		if err := x.db.Registered(t.Context()); !errors.Is(err, x.want) {
+			t.Error(name, err)
+		}
+	}
 	conn, err := stolen.Acquire(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -279,10 +322,26 @@ func TestWorkerLoginReachesOneSite(t *testing.T) {
 	if err := (store.DB{Scope: b.Provider.Scope, Pool: login(t, pool, "postgres")}).Do(t.Context(), false, func(*store.Tx) error { return nil }); err == nil {
 		t.Fatal("accepted a superuser session")
 	}
+	// Taking the row away ends the access at once, also on open connections.
+	admin(t, pool, "DELETE FROM zonectl.worker_logins WHERE login='worker_demo'")
+	if count(stolen, "demo") != 0 {
+		t.Fatal("a removed worker still sees its site")
+	}
+	admin(t, pool, "DROP ROLE worker_demo")
+	if err := (store.DB{Scope: b.Provider.Scope, Pool: stolen}).Do(t.Context(), true, secret); err == nil {
+		t.Fatal("a dropped login wrote")
+	}
 	// A database without the new tables keeps working for direct sites.
 	admin(t, pool, "DROP TABLE zonectl.jobs, zonectl.site_lease; DROP TABLE zonectl.worker_logins CASCADE")
 	b.do("netops", "changes", nil, 200, nil)
+	admin(t, pool, "DROP POLICY own_space ON zonectl.claims")
+	if old, err := b.DB.Outdated(t.Context()); err != nil || !old {
+		t.Fatal(old, err)
+	}
 	admin(t, pool, store.Update)
+	if old, err := b.DB.Outdated(t.Context()); err != nil || old {
+		t.Fatal(old, err)
+	}
 	if count(pool, "demo") != 1 {
 		t.Fatal("the update lost data")
 	}

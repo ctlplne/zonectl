@@ -5,6 +5,7 @@ package unpack
 import (
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -153,6 +154,36 @@ func TestPlanAndSubnet(t *testing.T) {
 	}
 	if !strings.Contains(string(out["REVIEW.txt"]), `A reservation for "by-circuit"`) {
 		t.Error("a dropped reservation is not mentioned")
+	}
+}
+
+// Whoever asks for a device chooses its owner, and an operator opens the export.
+func TestNoTextRunsInASpreadsheet(t *testing.T) {
+	b := sample()
+	for i, owner := range []string{`=HYPERLINK("https://example.test")`, "+49 30 1234", "-1+cmd|' /C calc'!A0", "@team", "'s-Hertogenbosch", "'=quoted"} {
+		b.Inventory.Plan = append(b.Inventory.Plan, ddi.Assignment{Address: fmt.Sprintf("192.0.2.%d", 61+i), Name: fmt.Sprintf("n%d.lab.test.", i), Device: fmt.Sprintf("02:00:00:00:01:%02x", i), Owner: owner, Tags: "x"})
+	}
+	out := files(t, b)
+	for _, row := range rows(t, out["plan.csv"]) {
+		for _, cell := range row {
+			if cell != "" && strings.ContainsRune("=+-@", rune(cell[0])) {
+				t.Error("plan.csv would run", cell)
+			}
+		}
+	}
+	plan, err := b.Inventory.Scope.CSV(strings.NewReader(string(out["plan.csv"])))
+	if err != nil || !slices.Equal(plan, b.Inventory.Plan) {
+		t.Fatal(plan, err)
+	}
+	got := map[string]string{}
+	for _, row := range rows(t, out["netbox/13-ip-addresses.csv"]) {
+		got[row[0]] = row[2]
+	}
+	if got["192.0.2.61/24"] != `'=HYPERLINK("https://example.test")` || got["192.0.2.62/24"] != "+49 30 1234" || got["192.0.2.63/24"] != "'-1+cmd|' /C calc'!A0" || got["192.0.2.64/24"] != "'@team" || got["192.0.2.65/24"] != "'s-Hertogenbosch" {
+		t.Error(got)
+	}
+	if n := strings.Count(string(out["REVIEW.txt"]), "Remove it in NetBox."); n != 6 {
+		t.Error("the marks in the NetBox files are not named", n)
 	}
 }
 

@@ -39,7 +39,14 @@ class Update(socketserver.BaseRequestHandler):
             query = message(self.request)
         except (EOFError, OSError):
             return
-        if (query[4] >> 3) & 15 != 5:
+        opcode = (query[4] >> 3) & 15
+        if opcode == 0:
+            # zonectl compares both keys' copies of the zone before it writes.
+            with socket.create_connection(UPSTREAM, timeout=5) as up:
+                up.sendall(query)
+                self.request.sendall(message(up))
+            return
+        if opcode != 5:
             trace('DENIED')
             return
         typ = {'lab.test': 'A', '2.0.192.in-addr.arpa': 'PTR'}[zone(query)]

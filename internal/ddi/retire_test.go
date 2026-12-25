@@ -25,8 +25,22 @@ func TestWithdrawalRequiresExactSet(t *testing.T) {
 	if _, e := m.Match([]Record{bad}); e == nil {
 		t.Fatal("stale removal allowed")
 	}
-	if _, e := m.Match(nil); e == nil {
-		t.Fatal("lost sibling value")
+	// The server may list the same values in another order.
+	other := r
+	other.Values = []string{r.Values[1], r.Values[0]}
+	if done, e := m.Match([]Record{other}); e != nil || done {
+		t.Fatal("the order of the values matters", done, e)
+	}
+	bad = r
+	bad.Values, bad.Disabled = r.Values[1:], r.Values[:1]
+	if _, e := m.Match([]Record{bad}); e == nil {
+		t.Fatal("a disabled value counts as removed")
+	}
+	// Once our value is gone, the others may do with the name what they like.
+	for _, left := range [][]Record{nil, {{Zone: r.Zone, Name: r.Name, Type: "A", Values: []string{"192.0.2.91"}, TTL: 77}}, {{Zone: r.Zone, Name: r.Name, Type: "CNAME", Values: []string{"new.lab.test."}, TTL: 60}}} {
+		if done, e := m.Match(left); e != nil || !done {
+			t.Fatal("a change of the others stopped the removal", left, e)
+		}
 	}
 	if _, e := removal([]Record{r}, r.Name, "A", r.Values[0], 3600); e == nil {
 		t.Fatal("a record with another lifetime is not the approved one")
@@ -100,6 +114,83 @@ func TestHoldFailsClosed(t *testing.T) {
 	s.Network.Leases = []Lease{{Address: p.Claim.Address, End: 1050, State: 1}}
 	if h, ready = p.UpdateHold(h, s, time.Unix(1036, 0)); ready || h.HoldUntil != 1055 {
 		t.Fatal("late decline did not extend hold")
+	}
+}
+
+// Whoever else has a value at one of our names keeps it. It must neither be
+// lost nor hold our address for ever.
+func TestOthersBesideARetiredDevice(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	a := Assignment{Address: "192.0.2.50", Name: "printer.lab.test.", Device: "02:00:00:00:00:07"}
+	reverse := "50.2.0.192.in-addr.arpa."
+	src := func(system string) Source {
+		return Source{System: system, Location: scope.Site + "/" + scope.View, Observed: now, Expires: now.Add(time.Minute)}
+	}
+	forward := Record{Zone: scope.Zone, Name: a.Name, Type: "A", TTL: PublishTTL, Values: []string{"192.0.2.89", a.Address}}
+	back := Record{Zone: scope.Reverse, Name: reverse, Type: "PTR", TTL: PublishTTL, Values: []string{"old.lab.test.", a.Name}}
+	f, err := removal([]Record{forward}, a.Name, "A", a.Address, PublishTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := removal([]Record{back}, reverse, "PTR", a.Name, PublishTTL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Plan{ID: "printer-1", Scope: scope, Claim: a, Retirement: &Retirement{HoldSeconds: 5, ReservationDigest: "ours", Forward: f, Reverse: r}}
+	s := Snapshot{Scope: scope, Network: DHCP{Prefix: scope.Prefix, Leases: []Lease{}, Reservations: []Assignment{a}, ReservationDigests: []string{"ours"}},
+		Sources: []Source{src("PowerDNS " + scope.Zone), src("PowerDNS " + scope.Reverse), src("Kea subnet"), src("Kea leases")}, Records: []Record{back, forward}}
+	is := func(want int) {
+		t.Helper()
+		if n, err := p.Removed(s, now); err != nil || n != want {
+			t.Fatal(n, err)
+		}
+	}
+	is(0)
+	// Somebody deleted the reservation by hand. The records still have to go.
+	s.Network.Reservations, s.Network.ReservationDigests = nil, nil
+	is(0)
+	s.Records = []Record{back, f.Updated()}
+	is(1)
+	s.Records = []Record{r.Updated(), f.Updated()}
+	is(3)
+	answer := func(forward, back []string) {
+		s.Answers = nil
+		for _, role := range []string{"authority", "resolver"} {
+			for _, q := range []Answer{{Name: a.Name, Type: "A", Values: forward}, {Name: reverse, Type: "PTR", Values: back}} {
+				q.Server, q.Source, q.Status = role, src(role), "NOERROR"
+				if len(q.Values) == 0 {
+					q.Status = "NXDOMAIN"
+				}
+				s.Answers = append(s.Answers, q)
+			}
+		}
+	}
+	past := Hold{ID: p.ID, CacheUntil: now.Unix() - 60}
+	answer(f.After, r.After)
+	h, free := p.UpdateHold(past, s, now)
+	if !free || len(h.Notes) != 1 || !strings.Contains(h.Notes[0], "Someone else keeps a PTR record at the reverse name (old.lab.test.). No device gets 192.0.2.50 while it exists.") {
+		t.Fatal(free, h)
+	}
+	// Our own value in a cache still counts.
+	answer(f.After, back.Values)
+	if h, free = p.UpdateHold(past, s, now); free || h.CacheUntil < now.Unix() {
+		t.Fatal("released while a resolver still names the device", h)
+	}
+	// The others may clean up as well. That is worth a word and nothing more.
+	s.Records = nil
+	is(3)
+	answer(nil, nil)
+	if h, free = p.UpdateHold(past, s, now); !free || len(h.Notes) != 2 || !strings.Contains(h.Notes[0], "printer.lab.test. A also had the value 192.0.2.89 of someone else. It is gone too") {
+		t.Fatal(free, h)
+	}
+	s.Records = []Record{{Zone: scope.Reverse, Name: reverse, Type: "PTR", Disabled: []string{a.Name}}}
+	if _, free = p.UpdateHold(past, s, now); free {
+		t.Fatal("a disabled record of ours counts as removed")
+	}
+	s.Records = nil
+	s.Network.Reservations, s.Network.ReservationDigests = []Assignment{{Address: a.Address, Device: "02:00:00:00:00:09"}}, []string{"theirs"}
+	if _, err := p.Removed(s, now); err == nil {
+		t.Fatal("the address was reserved for another device")
 	}
 }
 

@@ -21,7 +21,7 @@ func TestValidatorTokenIsConfined(t *testing.T) {
 		e.ServeHTTP(w, r)
 		return w.Code, w.Body.String()
 	}
-	for _, path := range []string{"overview", "find?q=x", "identity", "inventory", "history", "export", "changes", "windows", "search?q=x", "device?id=printer-01"} {
+	for _, path := range []string{"metrics", "overview", "find?q=x", "identity", "inventory", "history", "export", "changes", "windows", "search?q=x", "device?id=printer-01"} {
 		if code, body := call(tool, "GET", path, ""); code != 403 {
 			t.Fatal("validator reached", path, code, body)
 		}

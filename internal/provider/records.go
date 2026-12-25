@@ -180,30 +180,27 @@ func (b BIND) changeSets(ctx context.Context, zone string, list []ddi.SetChange)
 	return b.send(ctx, m)
 }
 
-func (r route53) apply(ctx context.Context, z cloudZone, list []ddi.SetChange) error {
-	var remove, add []route53Change
+// both lists the sets that a change removes and those that it adds.
+func both(list []ddi.SetChange) (remove, add []ddi.Record) {
 	for _, s := range list {
 		if s.Before != nil {
-			remove = append(remove, route53Action("DELETE", state(s, s.Before).Record()))
+			remove = append(remove, state(s, s.Before).Record())
 		}
 		if s.After != nil {
-			add = append(add, route53Action("CREATE", state(s, s.After).Record()))
+			add = append(add, state(s, s.After).Record())
 		}
 	}
-	return r.change(ctx, z, append(remove, add...)...)
+	return remove, add
+}
+
+func (r route53) apply(ctx context.Context, z cloudZone, list []ddi.SetChange) error {
+	remove, add := both(list)
+	return r.swap(ctx, z, remove, add)
 }
 
 func (g google) apply(ctx context.Context, z cloudZone, list []ddi.SetChange) error {
-	remove, add := []googleSet{}, []googleSet{}
-	for _, s := range list {
-		if s.Before != nil {
-			remove = append(remove, googleRecord(state(s, s.Before).Record()))
-		}
-		if s.After != nil {
-			add = append(add, googleRecord(state(s, s.After).Record()))
-		}
-	}
-	return g.change(ctx, z, remove, add)
+	remove, add := both(list)
+	return g.swap(ctx, z, remove, add)
 }
 
 func (a azure) apply(ctx context.Context, z cloudZone, list []ddi.SetChange) error {

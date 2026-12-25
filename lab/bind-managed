@@ -48,7 +48,7 @@ options {
 controls { };
 view "guest" {
  match-clients { key guest-view; };
- zone "lab.test" { type primary; file "guest.zone"; allow-transfer { key guest-view; }; };
+ zone "lab.test" { type primary; file "guest.zone"; allow-transfer { key guest-view; }; allow-update { key guest-view; }; };
 };
 view "internal" {
  match-clients { !key guest-view; any; };
@@ -140,6 +140,30 @@ echo 'PASS a record added between our read and update stopped the change. BIND a
 echo raced >/run/race-phase
 INNER
  test "$(docker exec "$server" cat /run/race-phase)" = raced
+ docker exec "$bind" cat /etc/bind/guest-view.key | docker exec -i "$server" sh -c 'umask 077; cat >/run/zc/guest-view.key; chown zonectl_runtime /run/zc/guest-view.key'
+ docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+key(){
+ jq --arg k "/run/zc/$1.key" '.Execution.UpdateKeyFile=$k' /run/zc/config >/run/zc/config.next; chown zonectl_runtime /run/zc/config.next; mv /run/zc/config.next /run/zc/config
+ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api
+ for i in $(seq 1 15); do if zonectl ready >/dev/null 2>&1; then return; fi; sleep 1; done; return 1
+}
+# The rival leaves. This key may change lab.test too, but in the view of guests.
+printf 'server 192.0.2.10 5300\nzone lab.test.\nupdate delete printer-07.lab.test. A\nsend\n' | nsupdate -v -k /run/bind-owner.key
+key guest-view
+if zonectl apply /run/approve >/run/astray 2>&1; then echo 'published in the view of guests'; exit 1; fi
+grep -q 'the update key reaches another copy of lab.test' /run/astray
+if grep -q accepted /run/read-trace; then exit 1; fi
+test -z "$(dig +short @192.0.2.10 -p 5300 -k /run/zc/guest-view.key printer-07.lab.test A)"
+test "$(dig +short @192.0.2.10 -p 5300 -k /run/zc/guest-view.key plotter.lab.test A)" = 192.0.2.48
+key internal-update
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
+test -z "$(dig +short @192.0.2.10 -p 5300 -k /run/zc/guest-view.key printer-07.lab.test A)"
+echo 'PASS an update key of another view was noticed before the first update. With the right key, the same approval finished'
+echo done >/run/race-phase
+INNER
+ test "$(docker exec "$server" cat /run/race-phase)" = done
  ;;
 *) echo 'use start, restart or race' >&2; exit 1 ;;
 esac

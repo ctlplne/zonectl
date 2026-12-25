@@ -148,9 +148,21 @@ func TestOrganizationSignIn(t *testing.T) {
 	if w := call("GET", "/v1/logins", "", nil); w.Body.String() != "[\"Example\"]\n" {
 		t.Fatal(w.Body)
 	}
-	for _, bad := range []string{"/login", "/login?name=Other&challenge=" + challengeOf("x"), "/login?name=Example&challenge=short"} {
+	for _, bad := range []string{"/login", "/login?name=Example&challenge=short"} {
 		if w := call("GET", bad, "", nil); w.Code != 400 {
 			t.Fatal(bad, w.Code)
+		}
+	}
+	if w := call("GET", "/login?name=Other&challenge="+challengeOf("x"), "", nil); w.Code != 302 || w.Header().Get("Location") != "/#login-unknown" {
+		t.Fatal(w.Code, w.Header())
+	}
+	// Another website, open in the same browser, starts nothing here.
+	for from, want := range map[string]int{"cross-site": 400, "same-site": 400, "same-origin": 302, "none": 302} {
+		r := httptest.NewRequest("GET", "http://"+endpoint+"/login?name=Example&challenge="+challengeOf("x"), nil)
+		r.Header.Set("Sec-Fetch-Site", from)
+		w := httptest.NewRecorder()
+		if e.ServeHTTP(w, r); w.Code != want {
+			t.Error(from, w.Code)
 		}
 	}
 	dev, code := signIn("u1", "dev@example.test", "net-dev", "staff")
@@ -247,6 +259,16 @@ func TestOrganizationSignIn(t *testing.T) {
 	signIn("u3", "ops@example.test", "net-dev")
 	if may(name, time.Now()) {
 		t.Fatal("a former operator still has authority")
+	}
+
+	// Another person's sessions, or a flood of sign-ins, end nobody else's.
+	var mine []string
+	for range maxSessions + 1 {
+		s, _ := signIn("u4", "eager@example.test", "net-dev")
+		mine = append(mine, s)
+	}
+	if call("GET", "/v1/identity", mine[0], nil).Code != 401 || call("GET", "/v1/identity", mine[1], nil).Code != 200 || call("GET", "/v1/identity", ops, nil).Code != 200 {
+		t.Fatal("the limit of sessions ended the wrong one")
 	}
 
 	if r = call("POST", "/v1/logout", ops, nil); r.Code != 200 {

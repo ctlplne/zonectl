@@ -96,7 +96,9 @@ func noteOf(h *history, e store.Event) (n ticketNote, ok bool) {
 	if !wanted || json.Unmarshal(e.Body, &b) != nil {
 		return n, false
 	}
-	who, _, _ := strings.Cut(e.Actor, "#")
+	// Some providers let people choose the name of their account, but never the
+	// number behind it. So a ticket shows both, like the history.
+	who := e.Actor
 	if who == "system" {
 		who = "zonectl"
 	}

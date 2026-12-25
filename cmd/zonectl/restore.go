@@ -35,6 +35,10 @@ func (s *Server) notesAt(lock string) notes {
 	return notes{lock + "-" + ddi.Fingerprint(s.Provider.Scope)[:16]}
 }
 
+// seen is the note of a program that stands by, or that has just started. It has
+// a file of its own, so it never replaces a newer note of the program that writes.
+func (n notes) seen() notes { return notes{n.path + "-seen"} }
+
 // write must succeed before the provider is called.
 func (n notes) write(e store.Mark) error {
 	next := n.path + ".next"
@@ -42,7 +46,7 @@ func (n notes) write(e store.Mark) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(file, "%d %s\n", e.Seq, e.Request)
+	_, err = fmt.Fprintf(file, "%s\n", e)
 	if err == nil {
 		err = file.Sync()
 	}
@@ -70,17 +74,63 @@ func (n notes) read() (store.Mark, bool, error) {
 	return m, true, nil
 }
 
+// lost lists what was noted here and is not in this database.
+func (n notes) lost(t *store.Tx) ([]string, error) {
+	out := []string{}
+	for _, x := range []notes{n, n.seen()} {
+		m, ok, err := x.read()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		known, err := t.Has(m)
+		if err != nil {
+			return nil, err
+		}
+		if !known {
+			out = append(out, m.String())
+		}
+	}
+	return out, nil
+}
+
 // older returns the reason to refuse every write, or an empty text.
 func (n notes) older(t *store.Tx) (string, error) {
-	m, ok, err := n.read()
-	if err != nil || !ok {
-		return "", err
-	}
-	known, err := t.Has(m)
-	if err != nil || known {
+	lost, err := n.lost(t)
+	if err != nil || len(lost) == 0 {
 		return "", err
 	}
 	return olderText, nil
+}
+
+// remember notes the last change on this machine, whoever made it. If this
+// program takes the site over later, it recognizes an older copy of the database
+// too. A note that the database lacks stays, because it is the evidence.
+func (s *Server) remember(ctx context.Context) error {
+	if !s.Execution.Exclusive {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	n := s.notesAt(s.Execution.Lock)
+	var last store.Mark
+	err := s.DB.Do(ctx, false, func(t *store.Tx) error {
+		why, err := n.older(t)
+		if err != nil || why != "" {
+			return err
+		}
+		last, err = t.LastWrite()
+		return err
+	})
+	if err != nil || last.Seq == 0 {
+		return err
+	}
+	if m, ok, err := n.seen().read(); err != nil || ok && m == last {
+		return err
+	}
+	return n.seen().write(last)
 }
 
 type restoreReport struct {
@@ -166,12 +216,16 @@ func (s *Server) restore(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	n := s.notesAt(s.Execution.Lock)
 	var out restoreReport
+	var lost []string
 	var problem string
 	var last store.Mark
 	err = s.DB.Do(ctx, accept, func(t *store.Tx) error {
 		var open []store.Work
 		var e error
 		if out, open, e = s.restored(ctx, t, n); e != nil || !accept {
+			return e
+		}
+		if lost, e = n.lost(t); e != nil {
 			return e
 		}
 		if out.Revision != revision {
@@ -198,7 +252,7 @@ func (s *Server) restore(ctx context.Context, w http.ResponseWriter, r *http.Req
 				return e
 			}
 		}
-		if e = t.Append(u.ID, "restore-accepted", rand.Text(), map[string]any{"Revision": revision, "Reason": reason, "Items": out.Items, "Unknown": out.Unknown}); e != nil {
+		if e = t.Append(u.ID, "restore-accepted", rand.Text(), map[string]any{"Revision": revision, "Reason": reason, "Items": out.Items, "Unknown": out.Unknown, "Lost": lost}); e != nil {
 			return e
 		}
 		last, e = t.Mark()

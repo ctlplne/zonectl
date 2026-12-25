@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
@@ -126,7 +127,24 @@ func planCSV(plan []ddi.Assignment) ([]byte, error) {
 		}
 		rows = append(rows, row)
 	}
-	return table(rows)
+	return table(quoted(rows))
+}
+
+// quoted marks every text that a spreadsheet would run as a formula. People
+// open these files in one, and others chose some of the texts.
+func quoted(rows [][]string) [][]string {
+	for _, row := range rows {
+		for i, cell := range row {
+			row[i] = ddi.Quoted(cell)
+		}
+	}
+	return rows
+}
+
+// runs tells whether a spreadsheet would do more with a text than show it. A
+// phone number is no formula.
+func runs(cell string) bool {
+	return cell != "" && (strings.ContainsRune("=@\t\r", rune(cell[0])) || strings.ContainsRune("+-", rune(cell[0])) && strings.ContainsFunc(cell, unicode.IsLetter))
 }
 
 // source writes one line for each record of the product that owned the plan,
@@ -147,16 +165,7 @@ func source(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) er
 	if held := len(s.IPAM.Occupied); held > 0 {
 		note("%s held %d addresses or ranges that are not devices. plan.csv cannot hold them, so a site that starts from it can give them to a device. Keep them out of its reservation range. They are the lines with a reason in %s.", s.IPAM.Source.System, held, name)
 	}
-	// These texts come from another product and people open this file in a
-	// spreadsheet, which would run a cell that begins like a formula.
-	for _, row := range rows {
-		for i, cell := range row {
-			if cell != "" && strings.ContainsRune("=+-@\t\r", rune(cell[0])) {
-				row[i] = "'" + cell
-			}
-		}
-	}
-	raw, err := table(rows)
+	raw, err := table(quoted(rows))
 	out[name] = raw
 	return err
 }
@@ -500,6 +509,14 @@ func netbox(s ddi.Snapshot, extra []ddi.Assignment, out map[string][]byte, note 
 	for i, f := range files {
 		if len(f.rows) == 1 {
 			continue
+		}
+		for _, row := range f.rows {
+			for n, cell := range row {
+				if runs(cell) {
+					row[n] = "'" + cell
+					note("A spreadsheet would run the text %q in the file of %s as a formula, so an apostrophe stands before it. Remove it in NetBox.", cell, f.name)
+				}
+			}
 		}
 		raw, err := table(f.rows)
 		if err != nil {
