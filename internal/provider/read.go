@@ -13,10 +13,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/http"
 	"net/netip"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -34,9 +32,11 @@ type Config struct {
 	External   *External `json:",omitempty"`
 	Cloud      *Cloud    `json:",omitempty"`
 	PeerSocket string    `json:",omitempty"`
-	Views      []View    `json:",omitempty"`
-	Secondary  string    `json:",omitempty"`
-	RecordTTL  uint32    `json:",omitempty"`
+	// Kea holds the login for Socket and PeerSocket if they are https addresses.
+	Kea       *KeaAccess `json:",omitempty"`
+	Views     []View     `json:",omitempty"`
+	Secondary string     `json:",omitempty"`
+	RecordTTL uint32     `json:",omitempty"`
 	// Policy names the response policy zone that the site's resolver loads from
 	// the same DNS server.
 	Policy string `json:",omitempty"`
@@ -47,6 +47,8 @@ type Config struct {
 	Zones                                     []MoreZone `json:",omitempty"`
 	Scope                                     ddi.Scope
 	API, KeyFile, Socket, Authority, Resolver string
+	// pairManaged is set once an operator let zonectl change both DHCP servers.
+	pairManaged bool
 }
 type Zone struct {
 	Name   string
@@ -218,7 +220,7 @@ func (c Config) Validate() error {
 	}
 	// A Windows server can own either role or both. Each other role needs its own
 	// source.
-	socket := strings.HasPrefix(c.Socket, "/")
+	socket := keaSocket(c.Socket)
 	if c.Windows != nil {
 		if e := c.Windows.validate(c.Scope); e != nil {
 			return e
@@ -230,29 +232,32 @@ func (c Config) Validate() error {
 			socket = true
 		}
 	}
-	if c.PeerSocket != "" && (!strings.HasPrefix(c.PeerSocket, "/") || c.PeerSocket == c.Socket) {
-		return errors.New("use a separate absolute peer socket")
+	if c.PeerSocket != "" && (!keaSocket(c.PeerSocket) || c.PeerSocket == c.Socket) {
+		return errors.New("PeerSocket needs the absolute path or the https address of the second DHCP server, not that of the first one")
+	}
+	if e := c.Kea.validate(c.Socket, c.PeerSocket); e != nil {
+		return e
 	}
 	if c.Windows != nil && c.Windows.DNS {
 		if c.Cloud != nil || c.BIND != nil || c.API != "" || c.KeyFile != "" || c.Secondary != "" || !socket {
-			return errors.New("a site with Windows DNS has no PowerDNS, BIND, cloud or secondary settings. Without Windows DHCP it needs an absolute Kea socket")
+			return errors.New("a site with Windows DNS has no PowerDNS, BIND, cloud or secondary settings. Without Windows DHCP it needs the path or https address of Kea in Socket")
 		}
 	} else if c.Cloud != nil {
 		if c.BIND != nil || c.API != "" || c.KeyFile != "" || c.Secondary != "" || !socket {
-			return errors.New("a cloud DNS site uses only its cloud account, an absolute Kea socket and no PowerDNS, BIND or secondary settings")
+			return errors.New("a cloud DNS site uses only its cloud account, the path or https address of Kea in Socket, and no PowerDNS, BIND or secondary settings")
 		}
 		if e := c.Cloud.validate(); e != nil {
 			return e
 		}
 	} else if c.BIND != nil {
 		if c.API != "" || c.KeyFile != "" || c.Secondary != "" || !socket {
-			return errors.New("a BIND 9 site uses only the transfer key, an absolute Kea socket and no PowerDNS or secondary settings")
+			return errors.New("a BIND 9 site uses only the transfer key, the path or https address of Kea in Socket, and no PowerDNS or secondary settings")
 		}
 		if e := c.BIND.validate(); e != nil {
 			return e
 		}
 	} else if api, e := netip.ParseAddrPort(c.API); e != nil || api.Port() == 0 || !api.Addr().IsLoopback() || api.Addr().Zone() != "" || !socket || !strings.HasPrefix(c.KeyFile, "/") {
-		return errors.New("expected loopback API, absolute Kea socket and secret file")
+		return errors.New("expected a loopback address in API, the path or https address of Kea in Socket, and an absolute KeyFile")
 	}
 	if c.Scope.V6() && (c.External != nil || c.NetBox != nil || len(c.Views) > 0) {
 		return errors.New("address plan imports and view checks cover IPv4 sites only")
@@ -316,6 +321,9 @@ func (c Config) Secrets() []string {
 	}
 	if c.Access != nil {
 		out = append(out, c.Access.KeyFile)
+	}
+	if c.Kea != nil {
+		out = append(out, c.Kea.LoginFile, c.Kea.KeyFile)
 	}
 	return out
 }
@@ -470,75 +478,6 @@ func plainValue(typ, value string) string {
 	}
 	return value
 }
-
-// A large subnet or zone gives a long answer. A silent server is given up soon,
-// and one that keeps sending may take longer.
-const maxServerReply = 64 << 20
-
-var (
-	keaPause     = 4 * time.Second
-	maxReplyTime = 15 * time.Second
-)
-
-// patient reads until the server pauses too long, sends too much or takes too
-// long altogether.
-type patient struct {
-	conn net.Conn
-	end  time.Time
-	size int
-}
-
-func (p *patient) Read(b []byte) (int, error) {
-	if p.size > maxServerReply {
-		return 0, io.ErrUnexpectedEOF
-	}
-	next := time.Now().Add(keaPause)
-	if next.After(p.end) {
-		next = p.end
-	}
-	p.conn.SetReadDeadline(next)
-	n, err := p.conn.Read(b)
-	p.size += n
-	return n, err
-}
-
-func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
-	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", c.Socket)
-	if err != nil {
-		return errors.New("Kea socket unavailable")
-	}
-	defer conn.Close()
-	conn.SetWriteDeadline(time.Now().Add(keaPause))
-	msg := map[string]any{"command": cmd}
-	if args != nil {
-		msg["arguments"] = args
-	}
-	if err = json.NewEncoder(conn).Encode(msg); err != nil {
-		return errors.New("Kea send failed")
-	}
-	var result struct {
-		Result    *int
-		Text      string
-		Arguments json.RawMessage
-	}
-	reply := &patient{conn: conn, end: time.Now().Add(maxReplyTime)}
-	if err = json.NewDecoder(reply).Decode(&result); reply.size > maxServerReply {
-		return errors.New("the Kea reply is larger than zonectl accepts")
-	}
-	if err != nil || result.Result == nil {
-		return errors.New("incomplete Kea reply")
-	}
-	if *result.Result != 0 && !((cmd == "lease4-get-all" || cmd == "lease6-get-all") && *result.Result == 3) {
-		return fmt.Errorf("Kea refused %s: %s", cmd, shorten(cmp.Or(place.ReplaceAllString(result.Text, ""), fmt.Sprintf("result %d", *result.Result))))
-	}
-	if out != nil && json.Unmarshal(result.Arguments, out) != nil {
-		return errors.New("missing Kea arguments")
-	}
-	return nil
-}
-
-// place is where Kea found a mistake in a command that no person has seen.
-var place = regexp.MustCompile(` ?\(?<wire>:\d+:\d+\)?`)
 
 // sections names the parts of a Kea configuration for one address family.
 type sections struct{ root, subnets, leases string }
@@ -723,13 +662,16 @@ func (c Config) network(ctx context.Context, raw map[string]any) (ddi.DHCP, erro
 			d.Unread = append(d.Unread, text)
 		}
 	}
-	status, err := c.haStatus(ctx, conf.Dhcp4.Hooks)
+	status, beat, err := c.haStatus(ctx, conf.Dhcp4.Hooks)
 	if err != nil {
 		return ddi.DHCP{}, err
 	}
 	d.HA = status
 	if err := conf.policy(in, sub, &d); err != nil {
 		return ddi.DHCP{}, err
+	}
+	if text := slow(beat); text != "" {
+		d.Restricts = append(d.Restricts, text)
 	}
 	if masked(raw) {
 		d.Restricts = append(d.Restricts, "Kea hides a password in its configuration, so zonectl cannot write it back")

@@ -241,10 +241,14 @@ func newEstate(servers []*Server) (*Estate, error) {
 		}
 		if g := s.Execution; g != (provider.Grant{}) {
 			// Kea replaces its whole configuration on a write.
-			if old, ok := locks[g.Socket]; ok && old != g.Lock {
-				return nil, errors.New("sites that write to one Kea server must share its lock file")
+			for _, socket := range []string{g.Socket, g.PeerSocket} {
+				if old, ok := locks[socket]; ok && old != g.Lock {
+					return nil, errors.New("sites that write to one Kea server must share its lock file")
+				}
+				if socket != "" {
+					locks[socket] = g.Lock
+				}
 			}
-			locks[g.Socket] = g.Lock
 		}
 		if s.Login != nil {
 			if old, ok := owners[s.Login.Name]; ok && old != a.Tenant {

@@ -1,14 +1,22 @@
 #!/bin/sh
-# Install the stock hot-standby configuration only in the three-guest lab.
+# Install a redundant pair only in the three-guest lab. The first argument is the
+# mode, hot-standby or load-balancing. The second one is the time between two
+# heartbeats in milliseconds, 1000 by default. Kea itself uses 10000. With https
+# as the third one, zonectl reaches the second server as on another machine.
 set -eu
 cd "$(dirname "$0")/.."
+mode=${1:-hot-standby}
+beat=${2:-1000}
+case "$mode" in hot-standby) role2=standby ;; load-balancing) role2=secondary ;; *) echo 'use hot-standby or load-balancing' >&2; exit 1 ;; esac
 ./lab/run verify
 test "$(docker network inspect --format '{{index .Labels "org.zonectl.topology"}}' zonectl-ddi-v1)" = ha
 primary=zonectl-ddi-service
 standby=zonectl-ddi-downstream
 uid=$(docker exec "$primary" id -u zonectl_runtime)
 docker cp lab/guard.py "$standby:/run/observer.py"
-docker exec -d -e HA_OBSERVER_UID="$uid" "$standby" sh -ec 'exec python3 /run/observer.py >/run/observer.log 2>&1'
+managed=no
+if docker exec "$primary" test -S /run/zc/writer.sock;then managed=yes;fi
+docker exec -d -e MANAGED="$managed" -e HA_OBSERVER_UID="$uid" "$standby" sh -ec 'exec python3 /run/observer.py >/run/observer.log 2>&1'
 docker exec "$primary" sh -ec '
  test ! -e /run/kea/site-template
  pid=$(cat /run/kea.pid)
@@ -23,20 +31,20 @@ docker exec "$primary" cat /run/kea/site-template | docker exec -i "$standby" sh
 '
 for peer in "$primary" "$standby";do
  if [ "$peer" = "$primary" ];then role=first;dev=ddi0;addr=198.18.1.1;else role=second;dev=lan0;addr=198.18.1.2;fi
- docker exec -i -e ROLE="$role" -e DEV="$dev" -e ADDR="$addr" "$peer" sh -es <<'INNER'
+ docker exec -i -e MODE="$mode" -e ROLE2="$role2" -e BEAT="$beat" -e ROLE="$role" -e DEV="$dev" -e ADDR="$addr" "$peer" sh -es <<'INNER'
 umask 077
 hook=$(find /usr/lib -name libdhcp_ha.so | head -1)
 test -n "$hook"
 ip -4 address show dev ha0 | grep -F "$ADDR/30"
-jq --arg self "$ROLE" --arg dev "$DEV" --arg hook "$hook" '
+jq --arg self "$ROLE" --arg dev "$DEV" --arg hook "$hook" --arg mode "$MODE" --arg role2 "$ROLE2" --argjson beat "$BEAT" '
  .Dhcp4 |= (
    .["interfaces-config"].interfaces=[$dev] |
    .["multi-threading"]={"enable-multi-threading":false} |
    .["hooks-libraries"]+=[{"library":$hook,"parameters":{"high-availability":[{
-     "this-server-name":$self,"mode":"hot-standby",
-     "heartbeat-delay":1000,"max-response-delay":5000,"max-ack-delay":3000,"max-unacked-clients":1,
+     "this-server-name":$self,"mode":$mode,
+     "heartbeat-delay":$beat,"max-response-delay":([5000,$beat*6]|max),"max-ack-delay":3000,"max-unacked-clients":1,
      "peers":[{"name":"first","role":"primary","url":"http://198.18.1.1:8000/","auto-failover":true},
-              {"name":"second","role":"standby","url":"http://198.18.1.2:8000/","auto-failover":true}]
+              {"name":"second","role":$role2,"url":"http://198.18.1.2:8000/","auto-failover":true}]
    }]}}]
  )' /run/kea/site-template >/run/kea/kea.conf
 jq -n --arg ip "$ADDR" '{"Control-agent":{"http-host":$ip,"http-port":8000,
@@ -54,10 +62,10 @@ for peer in "$primary" "$standby";do
  '
 done
 for peer in "$primary" "$standby";do
- docker exec -i "$peer" sh -es <<'INNER'
-for n in $(seq 1 45);do
+ docker exec -i -e MODE="$mode" "$peer" sh -es <<'INNER'
+for n in $(seq 1 120);do
  if printf '{"command":"status-get"}' | socat -T 4 - UNIX-CONNECT:/run/kea/dhcp4.sock 2>/dev/null >/run/ha-status &&
- jq -e '.result==0 and .arguments["high-availability"][0]["ha-servers"].local.state=="hot-standby" and .arguments["high-availability"][0]["ha-servers"].remote["last-state"]=="hot-standby" and .arguments["high-availability"][0]["ha-servers"].remote["in-touch"]==true' /run/ha-status >/dev/null;then
+ jq -e --arg mode "$MODE" '.result==0 and .arguments["high-availability"][0]["ha-servers"].local.state==$mode and .arguments["high-availability"][0]["ha-servers"].remote["last-state"]==$mode and .arguments["high-availability"][0]["ha-servers"].remote["in-touch"]==true' /run/ha-status >/dev/null;then
   jq '.arguments["high-availability"]' /run/ha-status
   exit 0
  fi
@@ -69,4 +77,42 @@ jq '.arguments["high-availability"]' /run/ha-status
 exit 1
 INNER
 done
-echo 'PASS hot-standby peers report agreement'
+echo "PASS both servers of the $mode pair report agreement"
+if [ "${3:-}" = https ];then
+ docker exec -i "$standby" sh -es <<'INNER'
+umask 077
+mkdir /run/far
+cd /run/far
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=lab authority' -keyout ca.key -out ca.pem 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj '/CN=second' -keyout tls.key -out tls.csr 2>/dev/null
+printf 'subjectAltName=IP:198.18.1.2\n' >ext
+openssl x509 -req -in tls.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out tls.crt 2>/dev/null
+password=$(openssl rand -hex 16)
+printf 'zonectl:%s\n' "$password" >login
+jq -n --arg password "$password" '{"Control-agent":{"http-host":"198.18.1.2","http-port":8443,
+ "trust-anchor":"/run/far/ca.pem","cert-file":"/run/far/tls.crt","key-file":"/run/far/tls.key","cert-required":false,
+ "authentication":{"type":"basic","realm":"kea","clients":[{"user":"zonectl","password":$password}]},
+ "control-sockets":{"dhcp4":{"socket-type":"unix","socket-name":"/run/kea/dhcp4.sock"}}}}' >far.conf
+kea-ctrl-agent -t far.conf >test.log 2>&1 || { tail test.log; exit 1; }
+kea-ctrl-agent -c /run/far/far.conf >agent.log 2>&1 &
+INNER
+ for f in ca.pem login;do
+  docker exec "$standby" cat "/run/far/$f" | docker exec -i "$primary" sh -ec 'umask 077; cat >"/run/zc/$1"; chown zonectl_runtime "/run/zc/$1"' sh "kea-$f"
+ done
+ docker exec -i "$primary" sh -es <<'INNER'
+python3 - <<'PY'
+import json
+c=json.load(open('/run/zc/config'))
+far='https://198.18.1.2:8443/'
+c['Provider'].update(PeerSocket=far,Kea=dict(CAFile='/run/zc/kea-ca.pem',LoginFile='/run/zc/kea-login'))
+if c['Execution']:
+ c['Execution']['PeerSocket']=far
+json.dump(c,open('/run/zc/config','w'))
+PY
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+zonectl refresh /lab/plan.csv | jq -e '.Snapshot.Peer.Network.HA.Member=="second" and .Snapshot.Peer.Source.Problem==""' >/dev/null
+INNER
+ echo 'PASS zonectl reads the second server over HTTPS, with a login and a certificate of its own authority'
+fi

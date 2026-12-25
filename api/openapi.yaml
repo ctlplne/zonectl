@@ -1484,8 +1484,9 @@ components:
             Mode: {type: string}
             Role: {type: string}
             State: {type: string}
-            LastState: {type: string}
+            LastState: {type: string, description: What this server last heard of its partner. It can be a heartbeat old.}
             InTouch: {type: boolean}
+            Serves: {type: [array, 'null'], items: {type: string}, description: Servers whose devices this one answers now. A standby normally has none.}
         Relays: {$ref: '#/components/schemas/Strings'}
         Shared: {type: string, description: Kea shared network that holds this subnet}
         Nearby: {type: array, items: {$ref: '#/components/schemas/Assignment'}, description: Reservations of the other subnets in that shared network}
@@ -1942,10 +1943,12 @@ components:
         InUse: {type: array, items: {$ref: '#/components/schemas/Answer'}, description: Reverse names of addresses that planned devices use instead of their own}
         Peer:
           type: object
+          description: The second server of a redundant DHCP pair, read through its own socket
           required: [Source, Network]
           properties:
             Source: {$ref: '#/components/schemas/Source'}
             Network: {$ref: '#/components/schemas/Kea'}
+            Updates: {type: boolean, description: True once an operator let zonectl change both servers. Otherwise the pair is only read.}
         Replication:
           type: object
           description: Present when a secondary is configured. Compare both zones, selected answers, and observation expiry.

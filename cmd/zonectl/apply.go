@@ -57,12 +57,16 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 	}
 	note := s.notesAt(s.Execution.Lock)
 	checked := s.Provider.PlanSystem() == "" // the external address plan was read in this run
-	for range 10 {
+	for range 12 {                           // every step is written, read again and passed
 		if !s.Provider.CaughtUp(ctx, transferWait) {
 			return job, 409, behindText
 		}
+		if e := writer.Joined(ctx); e != nil {
+			return job, 409, sentence(e.Error()) + " Nothing more was written."
+		}
 		var snap ddi.Snapshot
 		var dispatch string
+		var turn ddi.Turn
 		var issue, hold string
 		var mark store.Mark
 		e = s.DB.Do(ctx, true, func(t *store.Tx) error {
@@ -124,7 +128,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 				}
 			case "reserving":
 				if n == 0 {
-					dispatch = "config-set"
+					dispatch, turn = "config-set", snap.Turn(ddi.Reserved(job.Plan.Claim))
 				} else if n == 1 {
 					next = "persisting"
 				}
@@ -146,7 +150,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 				}
 			}
 			if next != "" {
-				if err := t.Append(actor, "readback", rand.Text(), map[string]any{"ID": id, "Completed": n, "Sources": snap.Sources, "Network": snap.Network, "Records": snap.Records}); err != nil {
+				if err := t.Append(actor, "readback", rand.Text(), map[string]any{"ID": id, "Completed": n, "Sources": snap.Sources, "Network": snap.Network, "Peer": snap.Peer, "Records": snap.Records}); err != nil {
 					return err
 				}
 				return t.Transition(&job, actor, next)
@@ -154,7 +158,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			if dispatch == "" {
 				return errors.New("unexpected provider state")
 			}
-			if err := t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch}); err != nil {
+			if err := t.Append(actor, "dispatch", rand.Text(), intent(id, revision, dispatch, turn)); err != nil {
 				return err
 			}
 			mark, err = t.Mark()
@@ -178,7 +182,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 		a := job.Plan.Claim
 		switch dispatch {
 		case "config-set":
-			e = writer.Reserve(ctx, a, snap.Network.ConfigDigest)
+			e = writer.At(turn).Reserve(ctx, a, turn.Digest)
 		case "config-write":
 			e = writer.Persist(ctx)
 		case "A", "PTR":
@@ -191,7 +195,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			result = "uncertain"
 		}
 		recordErr := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			if er := t.Append(actor, result, rand.Text(), stepResult(id, dispatch, e)); er != nil {
+			if er := t.Append(actor, result, rand.Text(), stepResult(id, dispatch, turn, e)); er != nil {
 				return er
 			}
 			if result == "accepted" && dispatch == "config-write" {
@@ -206,9 +210,22 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 	return job, 409, "Execution limit reached. Inspect the latest readback."
 }
 
+// intent is the history entry before a step goes to a provider.
+func intent(id, revision, step string, turn ddi.Turn) map[string]string {
+	out := map[string]string{"ID": id, "Revision": revision, "Action": step, "Key": revision + "/" + step}
+	if turn.Server != "" { // one of a pair
+		out["Server"] = turn.Server
+		out["Key"] += "/" + turn.Server
+	}
+	return out
+}
+
 // stepResult is the history entry of one step at a provider.
-func stepResult(id, step string, err error) map[string]string {
+func stepResult(id, step string, turn ddi.Turn, err error) map[string]string {
 	out := map[string]string{"ID": id, "Action": step}
+	if turn.Server != "" {
+		out["Server"] = turn.Server
+	}
 	if err != nil {
 		out["Reason"] = err.Error()
 	}

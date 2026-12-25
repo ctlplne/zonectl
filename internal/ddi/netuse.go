@@ -26,7 +26,7 @@ func (s Snapshot) inUse(claims []Assignment) map[netip.Addr]string {
 			add(a.Address, cmp.Or(a.Name, a.Device))
 		}
 	}
-	for _, l := range s.Network.Leases {
+	for _, l := range s.leases() {
 		add(l.Address, l.Device)
 	}
 	if s.IPAM != nil {

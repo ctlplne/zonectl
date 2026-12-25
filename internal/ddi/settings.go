@@ -272,6 +272,11 @@ type DHCPServer struct {
 	Reserved map[string]string
 	// Fixed says why nothing can change here. It is empty if something can.
 	Fixed string
+	// Pair names the two servers of a redundant pair. A change reaches the last
+	// one last, and the settings shown here are its own.
+	Pair []string
+	// Apart names the settings in which those two differ.
+	Apart []string
 }
 
 // Forwarded lists the zones whose servers a change here has set. The others come

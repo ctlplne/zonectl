@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"zonectl/internal/ddi"
 )
@@ -168,10 +169,11 @@ func TestReadDHCPSettings(t *testing.T) {
 		t.Error(got.DHCP)
 	}
 	for text, x := range map[string][2]string{
-		"redundant pair":      {`{"Dhcp4":{`, `{"Dhcp4":{"hooks-libraries":[{"library":"/usr/lib/kea/hooks/libdhcp_ha.so"}],`},
-		"in a database":       {`{"Dhcp4":{`, `{"Dhcp4":{"config-control":{"config-databases":[{"type":"mysql"}]},`},
-		"hides a password":    {`{"Dhcp4":{`, `{"Dhcp4":{"lease-database":{"password":"*****"},`},
-		"settings of its own": {`{"pool":"192.0.2.128/28","option-data":[]}`, `{"pool":"192.0.2.128/28","client-class":"phones"}`},
+		"as a pair in the mode": {`{"Dhcp4":{`, `{"Dhcp4":{"hooks-libraries":[{"library":"/usr/lib/kea/hooks/libdhcp_ha.so"}],`},
+		"needs PeerSocket":      {`{"Dhcp4":{`, `{"Dhcp4":{"hooks-libraries":[{"library":"/usr/lib/kea/hooks/libdhcp_ha.so","parameters":{"high-availability":[{"mode":"hot-standby","this-server-name":"a","peers":[{"name":"a","role":"primary"},{"name":"b","role":"standby"}]}]}}],`},
+		"in a database":         {`{"Dhcp4":{`, `{"Dhcp4":{"config-control":{"config-databases":[{"type":"mysql"}]},`},
+		"hides a password":      {`{"Dhcp4":{`, `{"Dhcp4":{"lease-database":{"password":"*****"},`},
+		"settings of its own":   {`{"pool":"192.0.2.128/28","option-data":[]}`, `{"pool":"192.0.2.128/28","client-class":"phones"}`},
 	} {
 		socket, live := keaStub(t, strings.Replace(settingsKea, x[0], x[1], 1))
 		c, before := keaSite(socket), ddi.Fingerprint(live())
@@ -181,10 +183,6 @@ func TestReadDHCPSettings(t *testing.T) {
 		if err := c.ChangeSets(t.Context(), []ddi.SetChange{dhcp("pool", pools, nil)}); !found || err == nil || ddi.Fingerprint(live()) != before {
 			t.Error(text, got, err)
 		}
-	}
-	c.PeerSocket = "/x"
-	if got := c.Settings(t.Context()); !strings.Contains(got.DHCP.Fixed, "redundant pair") {
-		t.Error(got.DHCP)
 	}
 	c.Socket += "gone"
 	if got := c.Settings(t.Context()); got.Problems[ddi.DHCPType] == "" || len(got.Records) > 0 {
@@ -246,6 +244,77 @@ func TestChangeDHCPSettings(t *testing.T) {
 		if c.ChangeSets(t.Context(), bad) == nil {
 			t.Error("accepted", bad)
 		}
+	}
+}
+
+// Both servers of a pair get new settings, one after the other. In between they
+// differ, which must neither stop the change nor hide anything else.
+func TestDHCPSettingsOnAPair(t *testing.T) {
+	ctx, p := t.Context(), startPair(t, "hot-standby", 200*time.Millisecond)
+	// The site can name either server first.
+	c := keaSite(p.Second.Socket)
+	c.PeerSocket = p.First.Socket
+	if got := c.Settings(ctx); !strings.Contains(got.DHCP.Fixed, "zonectl changes both servers together") || len(got.Problems) > 0 {
+		t.Fatalf("%+v", got)
+	}
+	c.pairManaged = true
+	got := c.Settings(ctx)
+	if got.DHCP.Fixed != "" || !slices.Equal(got.DHCP.Pair, []string{"kea2", "kea1"}) || len(got.DHCP.Apart) > 0 {
+		t.Fatalf("%+v", got)
+	}
+	list := []ddi.SetChange{dhcp("routers", nil, was(0, "192.0.2.1")), dhcp("lease-time", nil, was(0, "7200"))}
+	p.Refused(p.First, "config-test", "no space")
+	if c.Try(ctx, list) == nil || c.ChangeSets(ctx, list) == nil || strings.Contains(p.Steps(), "config-set") {
+		t.Fatal("one server refused, and the other one was changed")
+	}
+	p.Refused(p.First, "config-test", "")
+	if err := c.Try(ctx, list); err != nil {
+		t.Fatal(err)
+	}
+	p.Steps()
+	change := func(want string) {
+		t.Helper()
+		if err := c.Joined(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ChangeSets(ctx, list); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Steps(); got != want {
+			t.Fatalf("%q, want %q", got, want)
+		}
+	}
+	change("kea2 config-test, kea1 config-test, kea2 config-set")
+	got = c.Settings(ctx)
+	if left, err := ddi.Remaining(list, got.Records); err != nil || len(left) != 2 || !slices.Equal(got.DHCP.Apart, []string{"lease-time", "routers"}) {
+		t.Fatalf("a change that reached one server counts as done: %v %+v", err, got.DHCP)
+	}
+	if err := c.Try(ctx, list); err != nil {
+		t.Fatal("the change cannot go on", err)
+	}
+	p.Steps()
+	change("kea1 config-test, kea2 ha-scopes [kea1], kea1 config-set, kea2 ha-scopes []")
+	got = c.Settings(ctx)
+	if left, err := ddi.Remaining(list, got.Records); err != nil || len(left) != 0 || len(got.DHCP.Apart) > 0 || len(p.Unanswered) > 0 {
+		t.Fatalf("%v %+v %v", err, got.DHCP, p.Unanswered)
+	}
+	// Someone changes one server by hand.
+	other := []ddi.SetChange{dhcp("ntp-servers", nil, was(0, "192.0.2.5"))}
+	alone := c
+	alone.PeerSocket = ""
+	if err := c.Joined(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := alone.ChangeSets(ctx, other); err == nil {
+		t.Fatal("one server of a pair was changed alone")
+	}
+	sub := p.Subnet(p.Second)
+	sub["option-data"] = append(sub["option-data"].([]any), map[string]any{"name": "routers", "data": "192.0.2.9", "space": "dhcp4"})
+	if err := c.ChangeSets(ctx, ddi.Reverse(list)); !errors.Is(err, ErrPrerequisite) {
+		t.Fatal("overwrote what someone else changed", err)
+	}
+	if got := c.Settings(ctx); !slices.Equal(got.DHCP.Apart, []string{"routers"}) {
+		t.Fatalf("%+v", got.DHCP)
 	}
 }
 

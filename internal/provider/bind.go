@@ -219,6 +219,7 @@ func (c *Config) Manage(g Grant) error {
 		x.managed = true
 		c.Cloud = &x
 	}
+	c.pairManaged = c.PeerSocket != ""
 	return nil
 }
 

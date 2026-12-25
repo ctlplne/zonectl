@@ -119,7 +119,9 @@ func (s Snapshot) Complete(now time.Time) bool {
 // Managed reports whether zonectl can write this snapshot's zones and
 // reservations. Other DNS providers are observed only until the site has a
 // validated update grant. Other DHCP servers are always observed only.
-func (s Snapshot) Managed() bool { return s.DHCPServer == "" && (s.DNS == "" || s.ZoneUpdates) }
+func (s Snapshot) Managed() bool {
+	return s.DHCPServer == "" && (s.DNS == "" || s.ZoneUpdates) && (s.Peer == nil || s.Peer.Updates)
+}
 
 func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now time.Time) (Plan, error) {
 	a := p.Claim
@@ -164,7 +166,7 @@ func Retire(p Plan, s Snapshot, verified DHCP, reason string, seconds int64, now
 // address must not stay on hold for ever because of them.
 func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 	r := p.Retirement
-	if r == nil || s.Network.DDNS || s.replicaTarget() != p.Secondary || !s.Complete(now) || p.Scope != s.Scope {
+	if r == nil || s.Network.DDNS || s.replicaTarget() != p.Secondary || !s.without(p.Claim).Complete(now) || p.Scope != s.Scope {
 		return 0, ErrDrift
 	}
 	f, err := r.Forward.Match(s.Records)
@@ -175,16 +177,20 @@ func (p Plan) Removed(s Snapshot, now time.Time) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	d, err := ReservationDigest(s.Network, p.Claim)
-	if err != nil || d != "" && d != r.ReservationDigest {
-		return 0, ErrDrift
+	reserved := false
+	for _, network := range s.networks() {
+		d, err := ReservationDigest(network, p.Claim)
+		if err != nil || d != "" && d != r.ReservationDigest {
+			return 0, ErrDrift
+		}
+		reserved = reserved || d != ""
 	}
 	switch {
 	case !f:
 		return 0, nil
 	case !v:
 		return 1, nil
-	case d != "":
+	case reserved:
 		return 2, nil
 	default:
 		return 3, nil
@@ -230,7 +236,7 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 	if !s.HasDNSPaths(p.Claim, now) {
 		block("Repeat both lookups at the authority and resolver for this view.")
 	}
-	for _, l := range s.Network.Leases {
+	for _, l := range s.leases() {
 		if l.Device == p.Claim.Device && l.State == 0 && l.End > now.Unix() {
 			// A lease shows what Kea granted, not that the device is still on.
 			end := time.Unix(l.End, 0).UTC().Format(time.RFC3339)

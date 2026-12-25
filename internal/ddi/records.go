@@ -557,8 +557,22 @@ func (r RecordRules) Known(changes []SetChange) error {
 		if why := r.Unread[c.Zone]; why != "" {
 			return errors.New("the zone " + c.Zone + " cannot be read now: " + why)
 		}
+		if c.Type == DHCPType && len(r.DHCP.Apart) > 0 {
+			return errors.New(strings.Join(r.DHCP.Pair, " and ") + " have different settings for this subnet (" + strings.Join(r.DHCP.Apart, ", ") + "). Make them equal first")
+		}
 	}
 	return nil
+}
+
+// During returns the rules for a change that is under way. It reaches the servers
+// of a DHCP pair one after the other, so they can differ in what it sets.
+func (r RecordRules) During(c RecordChange) RecordRules {
+	if c.Sent != nil && !slices.ContainsFunc(r.DHCP.Apart, func(name string) bool {
+		return !slices.ContainsFunc(c.Sets, func(s SetChange) bool { return s.Type == DHCPType && s.Name == name+"."+DHCPZone })
+	}) {
+		r.DHCP.Apart = nil
+	}
+	return r
 }
 
 // zones lists the zones that these rules are about.

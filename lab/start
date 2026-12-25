@@ -23,6 +23,8 @@ open('/run/zc/key','w').write(secrets.token_hex(32))
 grant={}
 if os.getenv('MANAGED')=='yes':
  grant=dict(Scope=s,Exclusive=True,API='127.0.0.1:8083',Socket='/run/zc/writer.sock',Lock='/run/zc/write.lock')
+ if os.getenv('TOPOLOGY')=='ha':
+  grant['PeerSocket']='/run/ha-monitor/writer.sock'
 domains=[]
 if os.getenv('SIGNED')=='yes':
  # The parent zone, a second name server and the validating resolver start later.

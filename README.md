@@ -12,7 +12,7 @@ zonectl looks after names and addresses on the DNS and DHCP servers that you alr
 | Learn why a client gets a certain answer, or a device its address and options | [Explain a name or a device](#explain-a-name-or-a-device) |
 | Connect, check and retire a device | [Request and review](#request-and-review), [Several at once](#request-several-devices), [IPv6](#manage-ipv6-devices), [Retire and reuse](#retire-and-reuse) |
 | Change records, resolver rules and signing keys | [DNS records](#change-dns-records), [Blocked names](#block-or-allow-names-of-others), [Forwarding](#choose-which-servers-the-resolver-asks), [DNSSEC](#sign-a-zone-and-replace-its-key), [Registered domains](#track-domains-and-delegation) |
-| Change address pools, lease times and options | [DHCP settings](#change-what-dhcp-gives-to-devices) |
+| Change address pools, lease times and options, also on two servers | [DHCP settings](#change-what-dhcp-gives-to-devices), [A redundant pair](#look-after-a-redundant-pair-of-dhcp-servers) |
 | Plan networks, VLANs and new address ranges | [Networks](#plan-networks-and-vlans), [Capacity](#plan-address-space), [Renumbering](#rehearse-a-new-address-range) |
 | Work with many sites and people | [Several sites](#run-several-sites), [Remote sites](#manage-remote-sites), [Sign-in](#sign-in-with-your-organization), [Freezes and schedules](#freeze-and-schedule-changes) |
 | Connect other systems | [Metrics, notices and tickets](#monitor-zonectl-and-notify-other-systems), [Terraform](terraform/README.md), [Certificates](#validate-certificates-for-trstctl-or-another-acme-tool), [Outside probes](#answers-seen-elsewhere) |
@@ -24,7 +24,7 @@ zonectl looks after names and addresses on the DNS and DHCP servers that you alr
 | Product | Reads | Changes | How it was tested |
 | --- | --- | --- | --- |
 | PowerDNS Authoritative 4.7, Recursor 4.8 | Yes | Yes | Real servers |
-| Kea DHCP 2.2, for IPv4 and IPv6 | Yes | Reservations, pools, lease times and options | Real servers and clients |
+| Kea DHCP 2.2, for IPv4 and IPv6, alone or as a pair | Yes | Reservations, pools, lease times and options | Real servers and clients |
 | BIND 9.18 | Yes | Yes | Real servers |
 | Amazon Route 53, Azure DNS, Google Cloud DNS | Yes | Yes | Imitations, and LocalStack for Route 53 |
 | Cloudflare | Yes | No | Imitation |
@@ -133,7 +133,7 @@ The site can change devices from the start, because these servers belong to zone
 
 ## Connect PowerDNS and Kea
 
-zonectl controls PowerDNS through its API and Kea through its control socket. Both can be used only on the machine where the server runs, so zonectl runs there too, either as a whole or as [a worker](#manage-remote-sites). If PowerDNS and Kea are on two machines, run zonectl beside Kea and bring the API of PowerDNS to 127.0.0.1 there, for example with an SSH tunnel.
+zonectl controls PowerDNS through its API and Kea through its control socket. Both work on the machine where the server runs, so zonectl runs there too, either as a whole or as [a worker](#manage-remote-sites). If PowerDNS and Kea are on two machines, run zonectl beside PowerDNS and [reach Kea over HTTPS](#reach-a-dhcp-server-on-another-machine).
 
 1. **PowerDNS:** turn on its API for the machine itself, for example in `/etc/powerdns/pdns.d/api.conf`, and restart it. Write the same key, and nothing else, into the file that you name in `KeyFile`.
 
@@ -171,7 +171,7 @@ SupplementaryGroups=_kea
 | `Prefix`, `SubnetID` | The subnet and its `id` in Kea |
 | `Zone`, `Reverse` | Both zones, with a dot at the end |
 | `API`, `KeyFile` | `127.0.0.1:8081` and the file with the key |
-| `Socket` | The path of the control socket |
+| `Socket` | The path of the control socket, or the [https address](#reach-a-dhcp-server-on-another-machine) of Kea on another machine |
 | `Authority` | The address and port at which PowerDNS answers |
 | `Resolver` | The address and port of the resolver that your clients use |
 | `Tenant`, `Site`, `Domain`, `View` | Names of your choice for the owner, the place, the routing domain and the DNS view. They identify the history, so keep them |
@@ -1016,9 +1016,79 @@ zonectl record ask dhcp-2027-001 "More room for guests" dhcp.csv
 - **Requests for devices** rest on the settings of their moment. If the settings change before such a request is carried out, someone has to ask for the device again. The check names these requests.
 - **A comma** separates several servers. Kea cuts an option that holds a single text at its first comma, so zonectl writes commas in such texts as Kea expects them.
 
-zonectl changes only the subnet of the site. It shows and keeps options that Kea knows only by number, holds as raw bytes or gives only to some devices, and pools with settings of their own. It only reads a redundant pair of servers, and a server that keeps settings in a database.
+zonectl changes only the subnet of the site. It shows and keeps options that Kea knows only by number, holds as raw bytes or gives only to some devices, and pools with settings of their own. It only reads a server that keeps settings in a database.
 
 Run `./lab/settings` after a fresh `./lab/run managed` to rehearse pools, options and forwarding with real servers and a real client.
+
+## Look after a redundant pair of DHCP servers
+
+Two Kea servers that form a pair, in the mode `hot-standby` or `load-balancing`, get every reservation and every setting together. Name both in the site's `server.json`. Without `PeerSocket` in `Execution`, zonectl only reads and compares them.
+
+```json
+"Provider": {
+  "Socket": "/run/kea/kea4-ctrl-socket",
+  "PeerSocket": "https://192.0.2.12:8000/",
+  "Kea": {"CAFile": "/etc/zonectl/kea-ca.pem", "LoginFile": "/etc/zonectl/kea-login"}
+},
+"Execution": {
+  "Socket": "/run/kea/kea4-ctrl-socket",
+  "PeerSocket": "https://192.0.2.12:8000/"
+}
+```
+
+These are only the fields that a pair adds to [a profile](examples/site-pair.json) and its grant. `zonectl check` then names both servers and their roles.
+
+1. **Before a change**, both servers have to be at work, have the same settings for this subnet and know the same leases. Both test the new configuration. If one of them refuses it, nothing is written.
+2. **The second server** takes the change first, then the primary one. Kea leaves its pair for one heartbeat when it takes new settings. During that time zonectl lets the other server answer all devices, with Kea's own command `ha-scopes`, so nobody waits for an address.
+3. **Both servers** keep the change for their next start before zonectl goes on to DNS.
+
+With the usual heartbeat of 10 seconds, one device or one change of settings takes about 25 seconds. `heartbeat-delay` must not be above 15000.
+
+| What you see | What it means |
+| --- | --- |
+| "outside normal hot standby" or "load balancing" | One server is away, in maintenance or on its way back. zonectl changes neither of them until both are at work. Changes of DNS records go on |
+| "differ between Kea peers" | A change has reached one server so far, or somebody changed only one of them. The finding names what differs |
+| "disagree about the lease of" | One server knows a lease for longer than a minute that the other one does not know. Check the replication between them |
+| "also answers the devices of" | A change was interrupted while one server answered for the other. Two servers that answer the same devices can give one address twice. Repeat the change, which ends this first |
+
+**A change that stops halfway** stays open. Repeat it, and zonectl reads both servers and writes only what is missing. It cannot be cancelled while only one server has it. If one server is broken for a long time, make urgent changes at Kea itself and bring both to the same state before zonectl goes on.
+
+Run the rehearsal with two real servers and a client, in both modes:
+
+```sh
+docker build --pull=false -t zonectl-lab:ha-2.2.0-6 - < lab/Dockerfile.ha
+make lab-bin
+./lab/run ha-managed
+./lab/ha-setup hot-standby 10000 https
+./lab/client discrepancy
+./lab/ha-changes
+make clean-lab
+```
+
+### Reach a DHCP server on another machine
+
+`Socket` and `PeerSocket` can each be the path of a control socket or an https address. Kea 2.2 answers there through its control agent, `kea-ctrl-agent`, and Kea 3 can do it by itself. Give the agent a certificate and a login in `/etc/kea/kea-ctrl-agent.conf`:
+
+```json
+"http-host": "192.0.2.12",
+"http-port": 8000,
+"trust-anchor": "/etc/kea/tls/ca.pem",
+"cert-file": "/etc/kea/tls/kea2.crt",
+"key-file": "/etc/kea/tls/kea2.key",
+"cert-required": false,
+"authentication": {
+  "type": "basic", "realm": "kea",
+  "clients": [{"user": "zonectl", "password": "A-LONG-RANDOM-TEXT"}]
+}
+```
+
+| Field of `Kea` | Value |
+| --- | --- |
+| `LoginFile` | A file with `zonectl:A-LONG-RANDOM-TEXT` that nobody else can read |
+| `CAFile` | The authority that signed the certificate of Kea, if this machine does not trust it anyway |
+| `CertificateFile`, `KeyFile` | A certificate of zonectl, if the agent has `cert-required` |
+
+Whoever has this login can change everything in Kea. Open the port only to zonectl and to the other server of the pair. If the two servers use the same agent to talk to each other, they need the login as well, as `basic-auth-user` and `basic-auth-password` of each peer. Without a login or certificate zonectl accepts only an address on its own machine.
 
 ## Track domains and delegation
 
@@ -1309,9 +1379,7 @@ Use [the OpenAPI document](api/openapi.yaml) for field names and types. Each JSO
 
 ## Check both Kea servers
 
-Use a separate read-only control socket for each peer. Set `Socket` and `PeerSocket` to distinct absolute paths in the site profile. The dedicated Kea instances must serve the same authorized subnet. Permit only config-get, status-get and lease4-get-all for the selected subnet. Keep the control agents and their privileged commands off the client link. The local HA fixture uses the [Kea 2.2 hot-standby and maintenance workflows](https://kea.readthedocs.io/en/kea-2.2.0/arm/hooks.html) in synthetic namespaces.
-
-On a clean site with the base image already built, run the following exercise.
+These exercises only read a pair. [Changes on a pair](#look-after-a-redundant-pair-of-dhcp-servers) have their own rehearsal. A filter lets through config-get, status-get and lease4-get-all for the selected subnet. On a clean site with the base image already built, run:
 
 ```sh
 docker build --pull=false -t zonectl-lab:ha-2.2.0-6 - < lab/Dockerfile.ha
@@ -1326,30 +1394,13 @@ make lab-bin
 make clean-lab
 ```
 
-The client bridge connects only two private Ethernet tunnels. A separate point-to-point link carries peer traffic. A labelled Docker volume holds only the standby's filtered Unix socket. The API guest mounts that volume read-only. This is a single-host exercise. The agents use cleartext HTTP on the private peer link. Do not extend that link beyond these disposable guests.
+The client bridge connects only two private Ethernet tunnels. A separate point-to-point link carries peer traffic. A labelled Docker volume holds only the filtered Unix socket of the second server. The guest with zonectl mounts that volume read-only. This is a single-host exercise. The agents of the two servers use cleartext HTTP on the private peer link. Do not extend that link beyond these disposable guests.
 
-In **DHCP peer coverage**, check both local roles, states, last reported partner states and observed lease counts. The API returns the primary observation in Snapshot.Network and the independent observation in Snapshot.Peer. The comparison checks supported subnet settings, reservations and the observed address, MAC, start, expiry and state on each lease. Review freshness and repeat after a renewal if the reads straddle an update. An active heartbeat alone cannot establish lease coverage. A missing or inconsistent peer stops export and allocation. Matched pairs remain read-only. Exports include the observations and identify the manual recovery work.
+In **DHCP peer coverage**, check both roles, states, the devices that each server answers, and the lease counts. The API returns one server in Snapshot.Network and the other one in Snapshot.Peer. The comparison covers the settings of the subnet, reservations and the address, MAC, times and state of each lease. Servers may differ for a minute about a lease that just changed. What one server last heard of the other can be a heartbeat old, so it does not count. A missing or inconsistent peer stops export and allocation. Exports include both observations and name the manual recovery work.
 
-The observer test hides the standby read socket, verifies renewal and restores observation. The maintenance test verifies both roles before stopping the primary DHCP process. It checks an existing lease and a new client on the standby before restarting the primary and comparing the lease stores.
+The observer test hides the read socket of the second server, verifies renewal and restores observation. The maintenance test verifies both roles before stopping the primary DHCP process. It checks an existing lease and a new client on the standby before restarting the primary and comparing the lease stores.
 
 The outage test stops the primary DHCP process without warning the standby. Two new clients retry on the private bridge. They must acquire distinct addresses and renew on the standby. Export stays blocked while the primary is unavailable. The test restarts the primary and compares the lease stores again. Host loss and network partitions require separate tests.
-
-### Investigate a declined address
-
-Start from the clean lab above. The client image adds Debian iputils-arping. The [dhclient hook](https://manpages.debian.org/bookworm/isc-dhcp-client/dhclient-script.8.en.html) checks only the synthetic address offered to this client, on its isolated interface. The standby temporarily holds that address to reproduce a duplicate. The client must send DHCPDECLINE and leave the address unconfigured.
-
-```sh
-docker build --pull=false -t zonectl-lab:ha-client-2.2.0-6 - < lab/Dockerfile.ha-client
-./lab/run ha-decline
-./lab/ha-setup
-./lab/ha-decline
-./lab/browser decline
-make clean-lab
-```
-
-On another clean lab, `./lab/ha-decline outage` repeats this while the primary DHCP server is down. Only the standby then knows about the decline. zonectl shows it as a **Kea peer** finding, and both servers must hold the address after the primary returns.
-
-Review the address on both peers and in **Review findings**. A client can decline an address outside the imported plan. [Kea's probation period](https://kea.readthedocs.io/en/kea-2.2.0/arm/dhcp4-srv.html) gives you time to investigate the duplicate. Check the actual device and obtain fresh lease data from both servers before considering reuse. A past deadline alone cannot confirm reclamation.
 
 ## Relay and class-specific DHCPv4 options
 

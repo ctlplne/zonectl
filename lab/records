@@ -199,7 +199,20 @@ zonectl history | jq -e '([.[]|select(.Kind=="record-verified")]|length)>=5 and 
 zonectl record list | jq -e '[.Requests[]|select(.State=="replaced")|.ID]|index("rec-back-002")!=null' >/dev/null
 echo 'PASS four changes were taken back in order, each with an approval. The zones hold exactly what they held before, with the record that someone else had added'
 INNER
-docker exec "$client" sh -c 'dig +tries=2 +time=3 @192.0.2.10 intranet.lab.test A | grep -q "status: NXDOMAIN"; test -z "$(dig +short +tries=2 +time=3 @192.0.2.10 www.child.lab.test A)"'
+docker exec "$client" sh -ec '
+ # The resolver can hold the address that stood beside the alias for a moment
+ # until its 60 seconds are over. Nobody approved a shorter time.
+ gone(){
+  for n in $(seq 1 75);do
+   dig +tries=2 +time=3 @192.0.2.10 "$1" A >/run/last-answer || true
+   if grep -q "status: NXDOMAIN" /run/last-answer;then return;fi
+   sleep 1
+  done
+  echo "the resolver still answers for $1:"; cat /run/last-answer; exit 1
+ }
+ gone intranet.lab.test
+ gone www.child.lab.test
+'
 for kind in 'preview record' 'checked record'; do set -- $kind; docker exec "$server" cat "/run/$1" | ruby api/response.rb "$2"; done
 for kind in records 'record list'; do docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl $kind | ruby api/response.rb "$(echo $kind | sed 's/record list/recordchanges/')"; done
 browser=$(docker run -d --pull never --rm --name zonectl-records-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 600)

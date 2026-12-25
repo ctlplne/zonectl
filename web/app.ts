@@ -7,9 +7,9 @@ type Finding = {Address:string,Name:string,Source:string,Problem:string,Action:s
 type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer[],Serials:{Zone:string,Primary:number|null,Secondary:number|null}[]}
 type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
-type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean}
+type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean,Serves?:string[]|null}
 type KeaNetwork={DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[],Restricts?:string[]}
-type InventoryReport = {Snapshot:{Sampled?:number,DNS?:string,DHCPServer?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
+type InventoryReport = {Snapshot:{Sampled?:number,DNS?:string,DHCPServer?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Updates?:boolean,Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -276,12 +276,13 @@ function render(){
   const issue=issues.find(x=>x.Source==='Kea peer')
   const live=pair&&fresh(pair.Source)&&['Kea subnet','Kea leases'].every(name=>(s.Sources??[]).some(x=>x.System===name&&fresh(x)))
   el('pair-status').textContent=!live?'Refresh both peers. Observations are incomplete or expired.':
-   issue?.Problem??'The observed lease sets and supported settings agree.'
+   issue?.Problem??'Both servers have the same settings for this subnet and know the same leases.'
+  el('pair-changes').textContent=pair?.Updates?'A change goes to both servers, one after the other. While one of them takes it, the other one answers all devices.':'zonectl only reads these two servers. An operator can grant changes at both.'
   const row=(n?:KeaNetwork)=>{
    const ha=n?.HA
-   return [ha?.Member??'Unknown',ha?.Role??'Unknown',ha?.State??'Unavailable',ha?.InTouch?ha.LastState:'No current contact',String(n?.Leases?.length??'Unavailable')]
+   return [ha?.Member??'Unknown',ha?.Role??'Unknown',ha?.State??'Unavailable',ha?.InTouch?ha.LastState:'No current contact',ha?.Serves?ha.Serves.join(', ')||'Nobody':'Unknown',String(n?.Leases?.length??'Unavailable')]
   }
-  table('pair-members',['Member','Role','Local state','Last partner state','Lease records'],[row(s.Network),row(pair?.Network)])
+  table('pair-members',['Member','Role','Local state','Last heard of the other','Answers the devices of','Lease records'],[row(s.Network),row(pair?.Network)])
  }
  const {Relays=[],Options={},Classes=[]}=s.Network
  const hasPolicy=Relays.length>0||Classes.length>0
@@ -1580,7 +1581,7 @@ function dress(user:any){
  moveUser=user
  if(restoreRole!==user.Role)resetRestore(user.Role)
  const s=current?.Snapshot,network=s?.Network
- const readOnly=(s?.DNS&&!s.ZoneUpdates)||s?.DHCPServer||network?.DDNS||network?.HA||s?.Peer||network?.Restricts?.length
+ const readOnly=(s?.DNS&&!s.ZoneUpdates)||s?.DHCPServer||network?.DDNS||(network?.HA||s?.Peer)&&!s?.Peer?.Updates||network?.Restricts?.length||s?.Peer?.Network.Restricts?.length
  actionRole=readOnly?undefined:user.Role
  el('observer').hidden=actionRole!=='observer'
  el('request-panel').hidden=actionRole!=='requester'

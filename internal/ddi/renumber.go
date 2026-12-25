@@ -264,7 +264,7 @@ func (r rehearsal) fixed(out *Renumbering) {
 		for ip := range to.inUse(nil) {
 			holder[ip] = cmp.Or(holder[ip], "another device")
 		}
-		for _, l := range to.Network.Leases {
+		for _, l := range to.leases() {
 			if ip, err := netip.ParseAddr(l.Address); err == nil && active(l, now) {
 				holder[ip] = cmp.Or(l.Device, holder[ip], "another device")
 				arrived[l.Device] = true
@@ -272,7 +272,7 @@ func (r rehearsal) fixed(out *Renumbering) {
 		}
 	}
 	here := map[string]bool{}
-	for _, l := range s.Network.Leases {
+	for _, l := range s.leases() {
 		if active(l, now) {
 			here[l.Device] = true
 		}
@@ -375,7 +375,7 @@ func (r rehearsal) count(out *Renumbering) {
 		fixed[d.Device] = true
 	}
 	var last int64
-	for _, l := range r.in.From.Network.Leases {
+	for _, l := range r.in.From.leases() {
 		if !active(l, now) {
 			continue
 		}

@@ -107,7 +107,11 @@ func (s *Server) check(ctx context.Context, out io.Writer) (failed int) {
 	}
 	now := time.Now()
 	if c.PeerSocket != "" {
-		line("Kea peer", snap.PeerProblem(now), "")
+		found := ""
+		if a, b := snap.Network.HA, snap.Peer.Network.HA; a != nil && b != nil {
+			found = fmt.Sprintf(", a %s pair of %s (%s) and %s (%s)", a.Mode, a.Member, a.Role, b.Member, b.Role)
+		}
+		line("Kea peer", snap.PeerProblem(now), found)
 	}
 	if c.PlanSystem() != "" {
 		_, err := c.ReadPlan(ctx, s.Delegated)
@@ -140,6 +144,9 @@ func hint(problem string) string {
 		"PowerDNS HTTP 401":      "The key in KeyFile is not the api-key of PowerDNS.",
 		"PowerDNS HTTP 404":      "PowerDNS does not have this zone. Compare Zone and Reverse with its zones.",
 		"missing API key":        "The KeyFile is missing or empty, or this user may not read it.",
+		"Kea refused this login": "Compare the LoginFile in Kea with the clients under authentication in the configuration of the Kea control agent.",
+		"certificate of Kea is":  "Name the authority that signed it as CAFile in Kea. The certificate also has to name the host of the address.",
+		"needs PeerSocket":       "This server is one of a redundant pair. Name the other one as PeerSocket.",
 		"Recursor unavailable":   "Check that the Recursor has webserver=yes and an api-key, and that API in Access names its webserver-address and webserver-port.",
 		"Recursor HTTP 401":      "The key in Access is not the api-key of the Recursor.",
 	} {

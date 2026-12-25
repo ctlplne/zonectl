@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/netip"
@@ -19,7 +20,9 @@ import (
 type Grant struct {
 	Scope             ddi.Scope
 	API, Socket, Lock string
-	Exclusive         bool
+	// PeerSocket is the write socket of the second server of a DHCP pair.
+	PeerSocket string `json:",omitempty"`
+	Exclusive  bool
 	// UpdateKeyFile is the TSIG key for BIND 9 updates, when API is the update
 	// address, or the write credential of a cloud DNS site, when API is empty.
 	UpdateKeyFile string `json:",omitempty"`
@@ -30,8 +33,8 @@ type Grant struct {
 }
 
 func (c Config) Writer(g Grant) (Config, error) {
-	if c.PeerSocket != "" {
-		return Config{}, errors.New("redundant DHCP is read-only")
+	if (c.PeerSocket != "") != (g.PeerSocket != "") {
+		return Config{}, ErrPairGrant
 	}
 	if c.Windows != nil && (c.Windows.DNS || !g.zonesOnly) {
 		return Config{}, errors.New("zonectl only reads Windows servers, so this site takes no write grant")
@@ -44,7 +47,7 @@ func (c Config) Writer(g Grant) (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		c.BIND, c.Socket = b, g.Socket
+		c.BIND, c.Socket, c.PeerSocket = b, g.Socket, g.PeerSocket
 		return c, c.Validate()
 	}
 	if c.Scope.V6() && c.Cloud != nil && c.Cloud.Provider == "azure" {
@@ -55,13 +58,13 @@ func (c Config) Writer(g Grant) (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		c.Cloud, c.Socket = w, g.Socket
+		c.Cloud, c.Socket, c.PeerSocket = w, g.Socket, g.PeerSocket
 		return c, c.Validate()
 	}
 	if g.UpdateKeyFile != "" {
 		return Config{}, errors.New("an update key applies only to a BIND 9 or cloud DNS site")
 	}
-	c.API, c.Socket = g.API, g.Socket
+	c.API, c.Socket, c.PeerSocket = g.API, g.Socket, g.PeerSocket
 	return c, c.Validate()
 }
 
@@ -191,40 +194,94 @@ func masked(v any) bool {
 
 var errMasked = errors.New("Kea hides a password in its configuration, so writing it back would lose the real one")
 
-// replace tests and sets a changed configuration. Newer Kea versions add a hash
-// of the old one to what they return, and that does not belong in the new one.
-func (c Config) replace(ctx context.Context, raw map[string]any) error {
-	raw = maps.Clone(raw)
-	delete(raw, "hash")
-	if e := c.kea(ctx, "config-test", raw, nil); e != nil {
-		return e
+var (
+	// errThere means that a server is already as a change wants it.
+	errThere = errors.New("nothing is left to change here")
+	errMoved = fmt.Errorf("Kea changed after it was read. %w", ddi.ErrDrift)
+)
+
+// edited reads the configuration of one server and changes it in memory.
+func (c Config) edited(ctx context.Context, edit func(map[string]any) error) (raw map[string]any, digest string, err error) {
+	if err = c.kea(ctx, "config-get", nil, &raw); err != nil {
+		return nil, "", err
 	}
-	return c.kea(ctx, "config-set", raw, nil)
+	digest = ddi.Fingerprint(raw)
+	if masked(raw) {
+		return nil, digest, errMasked
+	}
+	if why := c.half(raw); why != "" {
+		return nil, digest, errors.New(why)
+	}
+	if err = edit(raw); err != nil {
+		return nil, digest, err
+	}
+	// Newer Kea versions add a hash of the old configuration to what they return,
+	// and that does not belong in the new one.
+	delete(raw, "hash")
+	return raw, digest, nil
 }
 
-func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) error {
-	var raw map[string]any
-	if e := c.kea(ctx, "config-get", nil, &raw); e != nil {
-		return e
+// change tests and sets a new configuration at one server. In a pair, the other
+// server has to accept the same change first, unless it has it already.
+func (c Config) change(ctx context.Context, expected string, edit func(map[string]any) error) error {
+	raw, digest, err := c.edited(ctx, edit)
+	if digest != "" && digest != expected || errors.Is(err, errThere) {
+		return errMoved
 	}
-	if ddi.Fingerprint(raw) != expected {
-		return errors.New("Kea changed after readback")
+	if err != nil {
+		return err
 	}
-	if masked(raw) {
-		return errMasked
+	if err = c.kea(ctx, "config-test", raw, nil); err != nil {
+		return err
 	}
-	sub, res, e := configParts(raw, c.Scope)
-	if e != nil {
-		return e
+	if c.PeerSocket != "" {
+		partner := c.partner()
+		theirs, _, err := partner.edited(ctx, edit)
+		if err == nil {
+			err = partner.kea(ctx, "config-test", theirs, nil)
+		}
+		if err != nil && !errors.Is(err, errThere) {
+			return fmt.Errorf("the other server of the pair does not take this change, so nothing was written. %w", err)
+		}
 	}
-	entry := map[string]any{"hw-address": a.Device, "ip-address": a.Address, "hostname": strings.TrimSuffix(a.Name, ".")}
-	if c.Scope.V6() {
-		entry = map[string]any{"duid": a.Device, "ip-addresses": []any{a.Address}, "hostname": strings.TrimSuffix(a.Name, ".")}
-	}
-	sub["reservations"] = append(res, entry)
-	return c.replace(ctx, raw)
+	return c.covered(ctx, func() error { return c.kea(ctx, "config-set", raw, nil) })
 }
+
+// Reserve adds the reservation of one device at one server.
+func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) error {
+	return c.change(ctx, expected, func(raw map[string]any) error {
+		sub, res, err := configParts(raw, c.Scope)
+		if err != nil {
+			return err
+		}
+		name := strings.TrimSuffix(a.Name, ".")
+		entry := map[string]any{"hw-address": a.Device, "ip-address": a.Address, "hostname": name}
+		if c.Scope.V6() {
+			entry = map[string]any{"duid": a.Device, "ip-addresses": []any{a.Address}, "hostname": name}
+		}
+		for _, x := range res {
+			m, _ := x.(map[string]any)
+			there := m["hw-address"] == a.Device && m["ip-address"] == a.Address
+			if c.Scope.V6() {
+				there = m["duid"] == a.Device && slices.Equal(texts(m["ip-addresses"]), []string{a.Address})
+			}
+			if there && m["hostname"] == name {
+				return errThere
+			}
+		}
+		sub["reservations"] = append(res, entry)
+		return nil
+	})
+}
+
+// Persist lets the DHCP server keep its present settings for its next start. In a
+// pair both servers do.
 func (c Config) Persist(ctx context.Context) error {
+	if c.PeerSocket != "" {
+		if err := c.partner().kea(ctx, "config-write", nil, nil); err != nil {
+			return fmt.Errorf("the second server of the pair could not keep it. %w", err)
+		}
+	}
 	return c.kea(ctx, "config-write", nil, nil)
 }
 func (c Config) Publish(ctx context.Context, a ddi.Assignment, reverse bool, ttl uint32) error {
@@ -326,33 +383,23 @@ func (c Config) Withdraw(ctx context.Context, m ddi.Removal) error {
 	return e
 }
 
+// Unreserve removes the reservation of a retired device at one server.
 func (c Config) Unreserve(ctx context.Context, p ddi.Plan, expected string) error {
-	var raw map[string]any
-	if e := c.kea(ctx, "config-get", nil, &raw); e != nil {
-		return e
-	}
-	if ddi.Fingerprint(raw) != expected {
-		return ddi.ErrDrift
-	}
-	if masked(raw) {
-		return errMasked
-	}
-	sub, res, e := configParts(raw, c.Scope)
-	if e != nil {
-		return e
-	}
-	found := false
-	keep := []any{}
-	for _, r := range res {
-		if ddi.Fingerprint(r) == p.Retirement.ReservationDigest {
-			found = true
-			continue
+	return c.change(ctx, expected, func(raw map[string]any) error {
+		sub, res, err := configParts(raw, c.Scope)
+		if err != nil {
+			return err
 		}
-		keep = append(keep, r)
-	}
-	if !found {
-		return ddi.ErrDrift
-	}
-	sub["reservations"] = keep
-	return c.replace(ctx, raw)
+		keep := []any{}
+		for _, r := range res {
+			if ddi.Fingerprint(r) != p.Retirement.ReservationDigest {
+				keep = append(keep, r)
+			}
+		}
+		if len(keep) == len(res) {
+			return errThere
+		}
+		sub["reservations"] = keep
+		return nil
+	})
 }

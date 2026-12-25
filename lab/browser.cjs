@@ -93,7 +93,7 @@ async function main() {
   }
   if(process.argv[2]==='ha'){
    await page.getByText('DHCP peer coverage',{exact:true}).waitFor()
-   assert.match(await page.locator('#pair-status').innerText(),/settings agree/)
+   assert.match(await page.locator('#pair-status').innerText(),/know the same leases/)
    assert.equal(await page.locator('#pair-members tbody tr').count(),2)
    const peers=await page.locator('#pair-members').innerText()
    for(const term of ['primary','standby','first','second','hot-standby'])assert.ok(peers.includes(term))

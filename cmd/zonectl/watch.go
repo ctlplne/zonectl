@@ -140,6 +140,9 @@ func (s *Server) lookAround(ctx context.Context) error {
 			return ctx.Err()
 		case <-time.After(watchRetry):
 		}
+		// A change leaves a pair of DHCP servers incomplete for a heartbeat or two.
+		// The next reading tells whether it is whole again.
+		s.Provider.Settled(ctx)
 		snap = s.Provider.Collect(ctx, sample)
 	}
 	found, judged := snap.Problems(plan, changes, time.Now())

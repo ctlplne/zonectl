@@ -1,0 +1,13 @@
+{
+  "Scope": {
+    "Tenant": "example", "Site": "bench", "Domain": "default", "View": "internal",
+    "Prefix": "192.0.2.0/24", "Zone": "lab.test.", "Reverse": "2.0.192.in-addr.arpa.", "SubnetID": 7
+  },
+  "API": "127.0.0.1:8081",
+  "KeyFile": "/run/zonectl/pdns.key",
+  "Socket": "/run/kea/kea4-ctrl-socket",
+  "PeerSocket": "https://192.0.2.12:8000/",
+  "Kea": {"CAFile": "/etc/zonectl/kea-ca.pem", "LoginFile": "/etc/zonectl/kea-login"},
+  "Authority": "127.0.0.1:5300",
+  "Resolver": "127.0.0.1:5301"
+}

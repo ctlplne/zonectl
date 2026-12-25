@@ -59,11 +59,17 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 		return job, hold, 409, "Writer busy."
 	}
 	note := s.notesAt(s.Execution.Lock)
-	for range 10 {
+	for range 12 {
 		if !s.Provider.CaughtUp(ctx, transferWait) {
 			return job, hold, 409, behindText
 		}
+		if action == "/v1/withdraw" {
+			if e := writer.Joined(ctx); e != nil {
+				return job, hold, 409, sentence(e.Error()) + " Nothing more was written."
+			}
+		}
 		var snap ddi.Snapshot
+		var turn ddi.Turn
 		var dispatch, frozen string
 		var mark store.Mark
 		done := false
@@ -155,7 +161,7 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 				}
 			case "unreserving":
 				if n == 2 {
-					dispatch = "remove-reservation"
+					dispatch, turn = "remove-reservation", snap.Turn(ddi.Unreserved(p.Claim))
 				} else if n == 3 {
 					next = "persisting-retirement"
 				}
@@ -187,7 +193,7 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			if dispatch == "" {
 				return errors.New("unexpected retirement step")
 			}
-			if err := t.Append(actor, "dispatch", rand.Text(), map[string]string{"ID": id, "Revision": revision, "Action": dispatch, "Key": revision + "/" + dispatch}); err != nil {
+			if err := t.Append(actor, "dispatch", rand.Text(), intent(id, revision, dispatch, turn)); err != nil {
 				return err
 			}
 			mark, err = t.Mark()
@@ -211,7 +217,7 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 		case "remove-PTR":
 			e = writer.Withdraw(ctx, job.Plan.Retirement.Reverse)
 		case "remove-reservation":
-			e = writer.Unreserve(ctx, job.Plan, snap.Network.ConfigDigest)
+			e = writer.At(turn).Unreserve(ctx, job.Plan, turn.Digest)
 		case "persist-removal":
 			e = writer.Persist(ctx)
 		default:
@@ -222,7 +228,7 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			event = "uncertain"
 		}
 		recordErr := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			body := stepResult(id, dispatch, e)
+			body := stepResult(id, dispatch, turn, e)
 			body["Retirement"] = "yes"
 			if err := t.Append(actor, event, rand.Text(), body); err != nil {
 				return err

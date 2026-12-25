@@ -14,25 +14,43 @@ import (
 func Progress(p Plan, s Snapshot, delegated Range, other []Assignment, now time.Time) (int, error) {
 	a := p.Claim
 	rev, _ := dns.ReverseAddr(a.Address)
-	var reserved, forward, reverse bool
+	var forward, reverse bool
 	changed := errors.New("provider state or prerequisites changed, reconcile before continuing")
+	// A pair of DHCP servers gets the reservation one after the other. It counts
+	// once both have it.
+	reserved, begun := true, false
 	base := s
 	base.Records = nil
-	base.Network.Reservations = nil
-	base.Network.ReservationDigests = nil
-	if len(s.Network.ReservationDigests) != len(s.Network.Reservations) {
+	strip := func(from DHCP) (DHCP, bool) {
+		out, found := from, false
+		out.Reservations, out.ReservationDigests = nil, nil
+		if len(from.ReservationDigests) != len(from.Reservations) {
+			return out, false
+		}
+		for i, r := range from.Reservations {
+			if r.Address == a.Address || r.Device == a.Device {
+				if found || r.Address != a.Address || r.Device != a.Device || strings.TrimSuffix(r.Name, ".") != strings.TrimSuffix(a.Name, ".") {
+					return out, false
+				}
+				found = true
+				continue
+			}
+			out.Reservations = append(out.Reservations, r)
+			out.ReservationDigests = append(out.ReservationDigests, from.ReservationDigests[i])
+		}
+		reserved, begun = reserved && found, begun || found
+		return out, true
+	}
+	var ok bool
+	if base.Network, ok = strip(s.Network); !ok {
 		return 0, changed
 	}
-	for i, r := range s.Network.Reservations {
-		if r.Address == a.Address || r.Device == a.Device {
-			if reserved || r.Address != a.Address || r.Device != a.Device || strings.TrimSuffix(r.Name, ".") != strings.TrimSuffix(a.Name, ".") {
-				return 0, changed
-			}
-			reserved = true
-			continue
+	if s.Peer != nil {
+		peer := *s.Peer
+		if peer.Network, ok = strip(peer.Network); !ok {
+			return 0, changed
 		}
-		base.Network.Reservations = append(base.Network.Reservations, r)
-		base.Network.ReservationDigests = append(base.Network.ReservationDigests, s.Network.ReservationDigests[i])
+		base.Peer = &peer
 	}
 	for _, r := range s.Records {
 		if r.Name == a.Name && r.Beside(AddressType(a.Address)) {
@@ -58,15 +76,22 @@ func Progress(p Plan, s Snapshot, delegated Range, other []Assignment, now time.
 	if reverse && !forward || forward && !reserved {
 		return 0, changed
 	}
-	base.Network.Leases = []Lease{}
-	for _, l := range s.Network.Leases {
-		if reserved && l.Device == a.Device && l.Address == a.Address && l.State == 0 {
-			continue
-		}
-		base.Network.Leases = append(base.Network.Leases, l)
-	}
 	if s.Network.Leases == nil {
 		return 0, changed
+	}
+	// As soon as one server has the reservation, the device can use its address.
+	own := func(list []Lease) []Lease {
+		out := []Lease{}
+		for _, l := range list {
+			if !begun || l.Device != a.Device || l.Address != a.Address || l.State != 0 {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	base.Network.Leases = own(s.Network.Leases)
+	if base.Peer != nil && s.Peer.Network.Leases != nil {
+		base.Peer.Network.Leases = own(s.Peer.Network.Leases)
 	}
 	if p.Revalidate(base, delegated, other, now) != nil {
 		return 0, changed

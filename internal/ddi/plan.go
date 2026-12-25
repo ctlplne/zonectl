@@ -136,6 +136,9 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if s.DHCPServer != "" {
 		return plan, errors.New("zonectl only reads " + s.DHCPServer + ". Make this change there")
 	}
+	if s.Peer != nil && !s.Peer.Updates {
+		return plan, ErrReadOnlyPair
+	}
 	if !s.Managed() {
 		return plan, ErrReadOnlyZones
 	}
@@ -145,13 +148,12 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if s.Network.DDNS {
 		return plan, errors.New("Kea has dynamic DNS enabled. Reconcile DNS ownership before requesting a static device")
 	}
-	if s.Network.HA != nil || s.Peer != nil {
-		return plan, errors.New("redundant DHCP is read-only")
-	}
 	// A reservation applies the same way behind a relay, and beside a class that
 	// only adds options.
-	if len(s.Network.Restricts) > 0 {
-		return plan, errors.New("a reserved device might not be served here. " + strings.Join(s.Network.Restricts, ". "))
+	for _, d := range s.networks() {
+		if len(d.Restricts) > 0 {
+			return plan, errors.New("a reserved device might not be served here. " + strings.Join(d.Restricts, ". "))
+		}
 	}
 	lo, hi, err := delegated.Addresses(s.Scope, s.Network.Pools)
 	if err != nil {
@@ -185,7 +187,7 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 	if s.IPAM.identifies(name, mac) {
 		return plan, collision
 	}
-	for _, l := range s.Network.Leases {
+	for _, l := range s.leases() {
 		// A device that is online on another address moves to the reserved one when
 		// it renews. Only a declined address needs somebody first.
 		if l.Device == mac && l.State == 1 {
@@ -237,12 +239,20 @@ func buildPlan(s Snapshot, delegated Range, existing []Assignment, req Request, 
 			Prerequisites: s.prerequisites(delegated, name, rev, rules),
 			Steps: []Step{
 				{"IPAM", addr, "unclaimed", req.Owner, "Hold while any observation is uncertain."},
-				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, ".") + s.Network.mayAdd(), "Remove only the matching reservation. Keep any live lease on hold."},
+				{"Kea", mac, "absent", addr + " " + strings.TrimSuffix(name, ".") + s.pairText() + s.Network.mayAdd(), "Remove only the matching reservation. Keep any live lease on hold."},
 				{s.ZoneSource(), name + " " + typ, "absent", fmt.Sprintf("%s TTL %d", addr, Plan{RecordTTL: ttl}.TTL()), "Remove only this " + typ + " value after readback."},
 				{s.ZoneSource(), rev + " PTR", "absent", fmt.Sprintf("%s TTL %d", name, Plan{RecordTTL: ttl}.TTL()), "Remove only this PTR value after readback."},
 			}}, nil
 	}
 	return plan, errors.New("no eligible address in the reservation range")
+}
+
+// pairText tells the approver that a change goes to two servers.
+func (s Snapshot) pairText() string {
+	if s.Peer == nil || s.Network.HA == nil || s.Peer.Network.HA == nil {
+		return ""
+	}
+	return " at " + s.Network.HA.Member + " and " + s.Peer.Network.HA.Member
 }
 
 // mayAdd tells the approver which classes could add options for this device.
@@ -285,7 +295,11 @@ func (s Snapshot) prerequisites(delegated Range, name, reverse string, rules int
 			policy = append(policy, r)
 		}
 	}
-	return Fingerprint([]any{rules, s.Scope, delegated, name, reverse, policy, s.Network.Prefix, s.Network.Pools, s.Network.SettingsDigest})
+	parts := []any{rules, s.Scope, delegated, name, reverse, policy, s.Network.Prefix, s.Network.Pools, s.Network.SettingsDigest}
+	if s.Peer != nil {
+		parts = append(parts, s.Peer.Network.SettingsDigest)
+	}
+	return Fingerprint(parts)
 }
 
 // stableRecords drops the SOA serial. Providers raise it on each update, so an

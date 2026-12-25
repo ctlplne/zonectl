@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"strings"
 	"time"
 
 	"zonectl/internal/ddi"
@@ -50,10 +49,10 @@ func (c Config) Collect6(ctx context.Context, profile Profile6) ddi.IPv6 {
 	s := profile.Scope
 	out := ddi.IPv6{Scope: s, Source: c.source("Kea DHCPv6")}
 	fail := func(msg string) ddi.IPv6 { out.Source.Problem = msg; out.Leases = nil; return out }
-	if s.Validate() != nil || !strings.HasPrefix(profile.Socket, "/") {
+	if s.Validate() != nil || !keaSocket(profile.Socket) {
 		return fail("IPv6 collection not configured")
 	}
-	c.Socket = profile.Socket
+	c.Socket, c.Scope.Prefix = profile.Socket, s.Subnet // which selects the DHCPv6 service
 	var cfg config6
 	if err := c.kea(ctx, "config-get", nil, &cfg); err != nil {
 		return fail(err.Error())

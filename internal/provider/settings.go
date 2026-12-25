@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,19 +72,104 @@ func (c Config) Settings(ctx context.Context) Settings {
 // hasKea tells whether Kea gives out the addresses of this site.
 func (c Config) hasKea() bool { return c.Socket != "" && (c.Windows == nil || !c.Windows.DHCP) }
 
+// dhcpSettings reads the settings of this subnet. In a pair it shows those of
+// the server that a change reaches last, and names what the other one has set
+// differently.
 func (c Config) dhcpSettings(ctx context.Context) ([]ddi.Record, ddi.DHCPServer, error) {
-	var raw map[string]any
-	if err := c.kea(ctx, "config-get", nil, &raw); err != nil {
-		return nil, ddi.DHCPServer{}, err
+	list, server, status, err := c.oneServer(ctx)
+	if err != nil {
+		return list, server, err
 	}
-	list, server, err := subnetSettings(raw, c.Scope)
-	if err == nil && server.Fixed == "" && c.PeerSocket != "" {
+	if status == nil || c.PeerSocket == "" {
+		if status != nil && server.Fixed == "" {
+			server.Fixed = onlyPair
+		}
+		return list, server, nil
+	}
+	theirs, other, partner, err := c.partner().oneServer(ctx)
+	switch {
+	case err != nil:
+		return nil, server, fmt.Errorf("the second server of the pair does not show its settings. %w", err)
+	case partner == nil || partner.Member != status.Partner || partner.Partner != status.Member:
+		return nil, server, errPair
+	}
+	if status.Role != "primary" {
+		list, server, status, theirs, other, partner = theirs, other, partner, list, server, status
+	}
+	server.Fixed = cmp.Or(server.Fixed, other.Fixed)
+	if server.Fixed == "" && !c.pairManaged {
 		server.Fixed = onlyPair
 	}
-	return list, server, err
+	server.Pair = []string{partner.Member, status.Member}
+	server.Apart = apart(list, theirs, server, other)
+	return list, server, nil
 }
 
-const onlyPair = "zonectl only reads a redundant pair of DHCP servers"
+// oneServer reads the settings of the server at the socket, and what its
+// configuration says about a pair.
+func (c Config) oneServer(ctx context.Context) ([]ddi.Record, ddi.DHCPServer, *ddi.KeaStatus, error) {
+	var raw map[string]any
+	if err := c.kea(ctx, "config-get", nil, &raw); err != nil {
+		return nil, ddi.DHCPServer{}, nil, err
+	}
+	list, server, err := subnetSettings(raw, c.Scope)
+	if err != nil {
+		return nil, server, nil, err
+	}
+	conf, err := keaSections(c.Scope).understand(raw)
+	if err != nil {
+		return nil, server, nil, err
+	}
+	status, beat, err := pairOf(conf.Dhcp4.Hooks)
+	if err != nil {
+		// It can be read all the same. Only changes need a pair that zonectl knows.
+		status, server.Fixed = nil, cmp.Or(server.Fixed, otherPair)
+	}
+	server.Fixed = cmp.Or(server.Fixed, slow(beat))
+	return list, server, status, nil
+}
+
+// apart names the settings that two servers of a pair do not have in common.
+func apart(a, b []ddi.Record, x, y ddi.DHCPServer) []string {
+	index := func(list []ddi.Record) map[string]string {
+		out := map[string]string{}
+		for _, r := range list {
+			out[strings.TrimSuffix(r.Name, "."+ddi.DHCPZone)] = ddi.Fingerprint([]any{r.Values, r.Policy})
+		}
+		return out
+	}
+	names := map[string]bool{}
+	for _, pair := range [][2]map[string]string{{index(a), index(b)}, {x.General, y.General}} {
+		for _, side := range [][2]map[string]string{{pair[0], pair[1]}, {pair[1], pair[0]}} {
+			for name, value := range side[0] {
+				if other, ok := side[1][name]; !ok || other != value {
+					names[name] = true
+				}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(names))
+}
+
+// half says why the server at the socket must not be changed by itself.
+func (c Config) half(raw map[string]any) string {
+	conf, err := keaSections(c.Scope).understand(raw)
+	if err != nil {
+		return err.Error()
+	}
+	status, _, err := pairOf(conf.Dhcp4.Hooks)
+	switch {
+	case err != nil:
+		return otherPair
+	case status != nil && c.PeerSocket == "":
+		return onlyPair
+	}
+	return ""
+}
+
+const otherPair = "zonectl changes only servers that work alone or as a pair in the mode hot-standby or load-balancing"
+
+const onlyPair = "this server belongs to a redundant pair. zonectl changes both servers together, and needs PeerSocket for that in Provider and in Execution"
 
 // number returns a whole number of a Kea configuration as text.
 func number(v any) (string, bool) {
@@ -245,14 +329,6 @@ func nothing(v any) bool {
 
 // fixed says why zonectl must not write this configuration.
 func fixed(raw, cfg map[string]any) string {
-	hooks, _ := cfg["hooks-libraries"].([]any)
-	for _, h := range hooks {
-		m, _ := h.(map[string]any)
-		library, _ := m["library"].(string)
-		if filepath.Base(library) == "libdhcp_ha.so" {
-			return onlyPair
-		}
-	}
 	control, _ := cfg["config-control"].(map[string]any)
 	if !nothing(control["config-databases"]) {
 		return "Kea keeps a part of its configuration in a database"
@@ -385,6 +461,9 @@ func (c Config) with(ctx context.Context, list []ddi.SetChange) (map[string]any,
 	if server.Fixed != "" {
 		return nil, Refusal{Reason: server.Fixed}
 	}
+	if why := c.half(raw); why != "" {
+		return nil, Refusal{Reason: why}
+	}
 	if left, err := ddi.Remaining(list, now); err != nil || len(left) != len(list) {
 		return nil, ErrPrerequisite
 	}
@@ -463,26 +542,93 @@ func set(sub map[string]any, name, space string, values []string) error {
 	return nil
 }
 
-// Try lets the DHCP server look at a change without using it.
-func (c Config) Try(ctx context.Context, list []ddi.SetChange) error {
-	raw, err := c.with(ctx, list)
+// has tells whether a server already has every setting as a change wants it. It
+// fails if the server has anything else than before or after the change.
+func (c Config) has(ctx context.Context, list []ddi.SetChange) (bool, error) {
+	now, _, _, err := c.oneServer(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
-	delete(raw, "hash")
-	return c.kea(ctx, "config-test", raw, nil)
+	left, err := ddi.Remaining(list, now)
+	if err != nil || len(left) > 0 && len(left) < len(list) {
+		return false, ErrPrerequisite
+	}
+	return len(left) == 0, nil
 }
 
-func (c Config) changeDHCP(ctx context.Context, list []ddi.SetChange) error {
+// turn picks the server of a pair at which a change of settings goes on. The
+// primary one comes last.
+func (c Config) turn(ctx context.Context, list []ddi.SetChange) (Config, error) {
+	if c.PeerSocket == "" {
+		return c, nil
+	}
+	_, _, status, err := c.oneServer(ctx)
+	if err != nil {
+		return c, err
+	}
+	if status == nil {
+		return c, Refusal{Reason: onlyPair}
+	}
+	second := c
+	if status.Role == "primary" {
+		second = c.partner()
+	}
+	done, err := second.has(ctx, list)
+	if done {
+		return second.partner(), err
+	}
+	return second, err
+}
+
+// Try lets the DHCP servers look at a change without using it.
+func (c Config) Try(ctx context.Context, list []ddi.SetChange) error {
+	sides := []Config{c}
+	if c.PeerSocket != "" {
+		sides = append(sides, c.partner())
+	}
+	for _, side := range sides {
+		if done, err := side.has(ctx, list); done || err != nil {
+			if err != nil {
+				return err
+			}
+			continue // The other server of the pair has it already.
+		}
+		if _, err := side.tested(ctx, list); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c Config) tested(ctx context.Context, list []ddi.SetChange) (map[string]any, error) {
 	raw, err := c.with(ctx, list)
+	if err != nil {
+		return nil, err
+	}
+	delete(raw, "hash")
+	return raw, c.kea(ctx, "config-test", raw, nil)
+}
+
+// changeDHCP writes the settings to one server. For a pair it is called twice.
+func (c Config) changeDHCP(ctx context.Context, list []ddi.SetChange) error {
+	c, err := c.turn(ctx, list)
 	if err != nil {
 		return err
 	}
-	delete(raw, "hash")
-	if err = c.kea(ctx, "config-test", raw, nil); err != nil {
-		return Refusal{Reason: err.Error()}
+	raw, err := c.tested(ctx, list)
+	if err == nil && c.PeerSocket != "" {
+		partner, done := c.partner(), false
+		if done, err = partner.has(ctx, list); err == nil && !done {
+			_, err = partner.tested(ctx, list)
+		}
 	}
-	return c.kea(ctx, "config-set", raw, nil)
+	switch {
+	case raw != nil && err != nil && !errors.Is(err, ErrPrerequisite):
+		return Refusal{Reason: err.Error()}
+	case err != nil:
+		return err
+	}
+	return c.covered(ctx, func() error { return c.kea(ctx, "config-set", raw, nil) })
 }
 
 // compare tells whether a setting is as a change wants it.

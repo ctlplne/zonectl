@@ -71,9 +71,20 @@ func TestInitializeOnceWithPrivateIdentities(t *testing.T) {
 }
 
 func TestExampleProfilesInitialize(t *testing.T) {
-	for _, name := range []string{"site.json", "site-bind9.json", "site-netbox.json"} {
-		dir := filepath.Join(t.TempDir(), "site")
-		if err := setup([]string{"init", filepath.Join("..", "..", "examples", name), dir}); err != nil {
+	names, err := filepath.Glob("../../examples/site*.json")
+	if err != nil || len(names) < 5 {
+		t.Fatal(names, err)
+	}
+	for _, name := range names {
+		err := setup([]string{"init", name, filepath.Join(t.TempDir(), "site")})
+		if strings.HasSuffix(name, "site-windows.json") {
+			// The host key in it is a placeholder, which nobody must run with.
+			if err == nil || !strings.Contains(err.Error(), "host key") {
+				t.Fatal(name, err)
+			}
+			continue
+		}
+		if err != nil {
 			t.Fatal(name, err)
 		}
 	}

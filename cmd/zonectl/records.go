@@ -261,6 +261,9 @@ func (s *Server) recordReport(st recordState, q string) recordReport {
 		}
 		out.Problems = append(out.Problems, what+" could not be read. "+sentence(st.rules.Unread[part]))
 	}
+	if d := st.rules.DHCP; len(d.Apart) > 0 {
+		out.Problems = append(out.Problems, strings.Join(d.Pair, " and ")+" have different settings for this subnet: "+strings.Join(d.Apart, ", ")+". A change is still under way, or someone changed only one of them.")
+	}
 	dynamic := st.rules.Dynamic()
 	term := strings.ToLower(q)
 	add := func(x ddi.Record, keeper string, general bool) {
@@ -600,6 +603,9 @@ func (s *Server) decideRecords(ctx context.Context, u User, action, id, revision
 	}
 	// A request that wrote nothing can be cancelled without looking at any server.
 	if e := st.rules.Known(c.Sets); e != nil && (action == "approve" || c.Sent != nil) {
+		if action == "cancel" && st.rules.During(c).Known(c.Sets) == nil {
+			return out, "One server of the DHCP pair has this change already. Publish it again, so that the other one gets it as well. Or set it back there by hand first.", nil
+		}
 		return out, sentence(e.Error()), nil
 	}
 	left, changed := ddi.Remaining(c.Sets, st.rules.Records)
@@ -673,7 +679,7 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 	}
 	note := s.notesAt(s.Execution.Lock)
 	saved := false // the DHCP server keeps its new settings for its next start
-	for range 10 { // up to five places, each written and read again
+	for range 12 { // up to five places and a second DHCP server, each written and read again
 		if !s.Provider.CaughtUp(ctx, transferWait) {
 			return behindText, nil
 		}
@@ -683,8 +689,13 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 		}
 		// Keys can change after the approval, so ask again before the write.
 		if c, ok := st.change(id); ok && !c.Live() {
-			if e := st.rules.Known(c.Sets); e != nil {
+			if e := st.rules.During(c).Known(c.Sets); e != nil {
 				return sentence(e.Error()), nil
+			}
+			if slices.ContainsFunc(c.Sets, func(x ddi.SetChange) bool { return x.Type == ddi.DHCPType }) {
+				if e := writer.Joined(ctx); e != nil {
+					return sentence(e.Error()) + " Nothing more was written.", nil
+				}
 			}
 			if left, e := ddi.Remaining(c.Sets, st.rules.Records); e == nil && len(left) > 0 {
 				if e = s.fits(ctx, st.rules, left); e != nil {
@@ -775,10 +786,14 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 				return nil
 			}
 			sets := []string{}
+			where := ""
+			if d := st.rules.DHCP; left[0].Type == ddi.DHCPType && len(d.Pair) == 2 {
+				where = " at " + d.Pair[min(len(d.Apart), 1)]
+			}
 			for _, x := range left {
 				if x.Zone == left[0].Zone {
 					next = append(next, x)
-					sets = append(sets, x.Label())
+					sets = append(sets, x.Label()+where)
 				}
 			}
 			if e = t.Append(actor, "record-dispatch", rand.Text(), map[string]any{"ID": id, "Revision": revision, "Records": sets, "Already": already}); e != nil {

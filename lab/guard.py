@@ -59,14 +59,6 @@ class Kea(socketserver.StreamRequestHandler):
 class Kea6(Kea):
     version,subnet=6,17
 
-if os.getenv('HA_OBSERVER_UID'):
-    path='/run/ha-monitor/observer.sock'
-    observer=socketserver.UnixStreamServer(path,Kea)
-    os.chmod(path,0o600)
-    os.chown(path,int(os.environ['HA_OBSERVER_UID']),-1)
-    observer.serve_forever()
-    raise SystemExit
-
 if SIX:
     sock6='/run/zc/readonly6.sock'
     server6=socketserver.UnixStreamServer(sock6,Kea6)
@@ -145,9 +137,15 @@ class KeaWriter(socketserver.StreamRequestHandler):
     target='/run/kea/dhcp4.sock'
     def handle(self):
         cmd=json.loads(self.rfile.readline(8<<20))
-        if cmd.get('command') not in ['config-get','config-set','config-write','config-test']:
+        if cmd.get('command') not in ['config-get','config-set','config-write','config-test','status-get','ha-scopes']:
             return
-        trace(cmd['command'])
+        fault=Path('/run/interrupt-before-set')
+        if cmd['command']=='config-set' and fault.exists():
+            # The second server of the pair has the change and answers for this one.
+            fault.unlink()
+            kill_management()
+            return
+        trace(cmd['command']+' '+','.join(cmd['arguments']['scopes']) if cmd['command']=='ha-scopes' else cmd['command'])
         with socket.socket(socket.AF_UNIX) as upstream:
             upstream.settimeout(4)
             upstream.connect(self.target)
@@ -166,6 +164,22 @@ class KeaWriter(socketserver.StreamRequestHandler):
 
 class KeaWriter6(KeaWriter):
     target='/run/kea/dhcp6.sock'
+
+if os.getenv('HA_OBSERVER_UID'):
+    # The second server of a pair. A site that changes it has a socket for that.
+    paths=[('/run/ha-monitor/observer.sock',Kea)]
+    if os.getenv('MANAGED')=='yes':
+        paths.append(('/run/ha-monitor/writer.sock',KeaWriter))
+    servers=[]
+    for path,handler in paths:
+        observer=socketserver.ThreadingUnixStreamServer(path,handler)
+        os.chmod(path,0o600)
+        os.chown(path,int(os.environ['HA_OBSERVER_UID']),-1)
+        servers.append(threading.Thread(target=observer.serve_forever))
+        servers[-1].start()
+    for each in servers:
+        each.join()
+    raise SystemExit
 
 if os.getenv('MANAGED')=='yes':
     writers=[('/run/zc/writer.sock',KeaWriter)]
