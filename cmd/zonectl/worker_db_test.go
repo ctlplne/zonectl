@@ -222,6 +222,85 @@ func TestSiteWorkers(t *testing.T) {
 	}
 }
 
+// A history grows with every saved observation. The export of a remote site must
+// stay complete then, and an answer that a worker cannot send must be no success.
+func TestExportOfARemoteSiteWithALongHistory(t *testing.T) {
+	b := newBench(t)
+	sql, err := store.WorkerLogin(b.Provider.Scope, "worker_bench")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin(t, b.DB.Pool, sql)
+	b.approved("printer-07-001", "07")
+	for range 100 {
+		if err := b.DB.Do(t.Context(), true, func(tx *store.Tx) error {
+			return tx.Append("netops", "readback", rand.Text(), obj{"ID": "older", "Sources": strings.Repeat("<0>", 5000)})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func(n int) { maxAnswer = n }(maxAnswer)
+	maxAnswer = 1 << 20
+	site := *b.Server
+	site.DB = store.DB{Scope: b.Provider.Scope, Pool: login(t, b.DB.Pool, "worker_bench")}
+	b.Remote, b.DB.Remote = true, true
+	b.Provider.Socket, b.Provider.Cloud = "/nonexistent", nil
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { site.keep(ctx, "worker-a", 20*time.Millisecond); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitFor(t, "worker", func() (ok bool) {
+		b.DB.Do(t.Context(), false, func(tx *store.Tx) (e error) { ok, e = tx.Worker(); return e })
+		return ok
+	})
+	// Work goes on meanwhile. The history still has to end with this export, or no
+	// verifier accepts it.
+	busy, rest := context.WithCancel(t.Context())
+	defer rest()
+	go func() {
+		for busy.Err() == nil {
+			b.DB.Do(busy, true, func(tx *store.Tx) error { return tx.Append("netops", "readback", rand.Text(), obj{"ID": "later"}) })
+		}
+	}()
+	var out Bundle
+	raw := b.do("netops", "export", nil, 200, &out)
+	rest()
+	if len(raw) < 2*maxAnswer || len(out.History) < 103 || out.Last != 0 || len(out.Ownership) != 1 || len(out.Inventory.Records) == 0 || len(out.Settings) == 0 {
+		t.Fatal("the export is not complete", len(raw), len(out.History), out.Last, len(out.Ownership), len(out.Inventory.Records))
+	}
+	if end := out.History[len(out.History)-1]; end.Kind != "export" || !strings.Contains(string(end.Body), ddi.Fingerprint(out.Inventory)) {
+		t.Fatal("the history does not end with this export", end.Kind, string(end.Body))
+	}
+	b.do("developer", "export", nil, 403, nil)
+	out = Bundle{}
+	if b.do("netops", "export?history=no", nil, 200, &out); len(out.History) != 0 || out.Last == 0 || len(out.Ownership) != 1 {
+		t.Fatal(len(out.History), out.Last, len(out.Ownership))
+	}
+
+	// The worker says so if an answer does not fit. One of an earlier release sent
+	// nothing and called that a success.
+	maxAnswer = 1000
+	contains(t, b.do("netops", "export", nil, 503, nil), "its answer is larger than a worker can send")
+	cancel()
+	<-done
+	earlier := site.DB
+	if earlier.Lease, err = earlier.Acquire(t.Context(), "earlier"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for ok := false; !ok && t.Context().Err() == nil; time.Sleep(20 * time.Millisecond) {
+			earlier.Do(t.Context(), true, func(tx *store.Tx) (e error) {
+				var job store.Job
+				if job, ok, e = tx.Take(earlier.Lease.Fence); e == nil && ok {
+					e = tx.Finish(job.ID, earlier.Lease.Fence, 200, nil)
+				}
+				return e
+			})
+		}
+	}()
+	contains(t, b.do("netops", "export", nil, 503, nil), "The worker is older than management. Update it.")
+}
+
 func TestWorkerLoginReachesOneSite(t *testing.T) {
 	b := newBench(t)
 	pool := b.DB.Pool

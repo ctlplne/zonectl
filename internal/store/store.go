@@ -252,12 +252,25 @@ func (t *Tx) Latest(kind string, v any) error {
 	}
 	return json.Unmarshal(b, v)
 }
-func (t *Tx) History() ([]Event, error) {
-	rows, err := t.Query(t.ctx, "SELECT seq,actor,kind,request,body,occurred FROM zonectl.events ORDER BY seq")
+
+// Each passes the events of a site on, one after the other, up to the one with the
+// number last. The history of some years does not fit into memory.
+func (t *Tx) Each(last int64, use func(Event) error) error {
+	rows, err := t.Query(t.ctx, "SELECT seq,actor,kind,request,body,occurred FROM zonectl.events WHERE seq<=$1 ORDER BY seq", last)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
+	defer rows.Close()
+	for rows.Next() {
+		e, err := pgx.RowToStructByPos[Event](rows)
+		if err == nil {
+			err = use(e)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // Evidence handles mixed event schemas. Inventory plans are arrays, while

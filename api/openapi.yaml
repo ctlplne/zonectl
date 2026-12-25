@@ -1368,6 +1368,8 @@ paths:
     get:
       operationId: export
       summary: Operator downloads the site bundle with fresh provider data
+      parameters:
+        - {name: history, in: query, required: false, description: 'With the value no, History is an empty list. GET /v1/history has the events.', schema: {type: string, enum: ['no']}}
       responses:
         '200':
           description: Archived ownership and events plus current configuration
@@ -1385,6 +1387,7 @@ paths:
                   Exceptions: {type: array, items: {type: string}}
                   Zones: {type: array, items: {$ref: '#/components/schemas/RRSet'}, description: Records of further zones}
                   Policy: {type: string, description: The one among Zones whose records are rules about names of others}
+                  Last: {type: integer, minimum: 1, description: 'Only with history=no. The number of the event with which the history of this export ends'}
                   Settings: {type: array, items: {$ref: '#/components/schemas/RRSet'}, description: 'Who may ask the resolver, which servers it asks, and what the DHCP server gives to the devices of this subnet'}
                   Domains: {type: array, items: {$ref: '#/components/schemas/Registration'}, description: The register of domains at registrars}
                   NetworkPlan:

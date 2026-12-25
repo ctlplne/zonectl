@@ -32,6 +32,7 @@ DNS and DHCP servers answer clients by themselves. zonectl is not between them, 
 | Management and its database after a stop | 30 seconds |
 | A quiet day in short, one hour | No errors, at most 512 MiB of memory, and at most a quarter and 32 MiB more at the end than after 10 minutes |
 | Storage | At most 64 KiB in the database for each published device |
+| The complete history of one such site, with a saved observation for every day of a year | Within 30 seconds, with at most 64 MiB of additional memory |
 
 When a part is lost, names and leases go on without a failed answer, and this is how long management takes:
 

@@ -13,6 +13,29 @@ import (
 	"zonectl/internal/ddi"
 )
 
+// The history can stand anywhere in an export, and a file that is cut off or goes
+// on after its end is none.
+func TestReadExportPassesOverTheHistory(t *testing.T) {
+	const event = `{"Seq":1,"Body":{"History":[1,2],"Text":"]}"}}`
+	for text, ok := range map[string]bool{
+		`{"History":[` + event + `,` + event + `],"Format":"zonectl.local/v1","Exceptions":["a"]}` + "\n": true,
+		`{"Format":"zonectl.local/v1","Exceptions":["a"],"History":[]}`:                                   true,
+		`{"Format":"zonectl.local/v1","History":null,"Exceptions":["a"],"Later":{"x":1}}`:                 true,
+		`{"Format":"zonectl.local/v1","Exceptions":["a"],"History":[` + event:                             false,
+		`{"Format":"zonectl.local/v1","Exceptions":["a"],"History":[` + event + `]`:                       false,
+		`{"Format":"zonectl.local/v1","Exceptions":["a"],"History":{}}`:                                   false,
+		`{"Format":"zonectl.local/v1","Exceptions":["a"]}{}`:                                              false,
+		`{"Format":"zonectl.local/v1","Exceptions":[}`:                                                    false,
+		`[` + event + `]`: false,
+		``:                false,
+	} {
+		b, err := readExport(strings.NewReader(text))
+		if (err == nil) != ok || ok && (b.Format != "zonectl.local/v1" || len(b.Exceptions) != 1) {
+			t.Errorf("%s: %+v %v", text, b, err)
+		}
+	}
+}
+
 func TestUnpackWritesPrivateFilesOnce(t *testing.T) {
 	soa := "ns.lab.test. hostmaster.lab.test. 1 3600 600 86400 20"
 	scope := ddi.Scope{Tenant: "t", Site: "bench", Domain: "office", View: "internal", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 7}

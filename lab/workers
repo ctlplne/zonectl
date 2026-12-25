@@ -136,6 +136,21 @@ zonectl overview >/run/overview
 zonectl history | jq -e 'all(.[]|select(.Kind=="dispatch"); .Actor=="netops")' >/dev/null
 echo 'PASS the worker reconnected by itself, and the client was verified through it'
 INNER
+# Months of saved observations are more than a worker can send. The office has them.
+docker exec -i "$office" runuser -u postgres -- psql -qXAt -v ON_ERROR_STOP=1 -d zonectl <<'SQL'
+INSERT INTO zonectl.events (tenant,scope,subnet_id,actor,kind,request,body)
+ SELECT tenant,scope,subnet_id,'netops','readback','older-'||n,jsonb_build_object('ID','older','Sources',repeat(md5(n::text),32768))
+ FROM (SELECT DISTINCT tenant,scope,subnet_id FROM zonectl.events) site, generate_series(1,40) n;
+SQL
+at_office <<'INNER'
+umask 077
+zonectl export >/run/export.json
+test "$(stat -c %s /run/export.json)" -gt 41943040
+jq -e '([.History[]|select(.Body.ID=="older")]|length)==40 and .History[-1].Kind=="export" and .Inventory.Scope.Site=="bench" and (.Inventory.Records|length)>5 and any(.Settings[]; .Name=="pool.dhcp.") and any(.Ownership[]; .State=="verified")' /run/export.json >/dev/null || { jq 'del(.History)' /run/export.json | head -40; exit 1; }
+zonectl unpack /run/export.json /run/leaving >/dev/null
+grep -q 'printer-07.lab.test' /run/leaving/zones/lab.test.zone
+echo 'PASS an export of the branch with 40 MiB of older history was complete'
+INNER
 docker exec "$office" cat /run/overview | ruby api/response.rb overview
 # What a stolen branch login can see.
 docker exec -i "$branch" sh -es <<'INNER'

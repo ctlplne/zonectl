@@ -3,11 +3,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"maps"
+	"math"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -24,6 +30,9 @@ type Bundle struct {
 	Ownership  []store.Work
 	History    []store.Event
 	Exceptions []string
+	// Last is the number of the event with which the history ends. It is there only
+	// as long as the history itself is not.
+	Last int64 `json:",omitempty"`
 	// Zones holds the records of further zones. Policy names the one among them whose
 	// records are rules about names of others.
 	Zones  []ddi.Record `json:",omitempty"`
@@ -37,12 +46,24 @@ type Bundle struct {
 	NetworkPlan *networkExport `json:",omitempty"`
 }
 
+// parts returns the fields of a bundle as ready text.
+func (b Bundle) parts() (out map[string]json.RawMessage, err error) {
+	raw, err := json.Marshal(b)
+	if err == nil {
+		err = json.Unmarshal(raw, &out)
+	}
+	return out, err
+}
+
 type networkExport struct {
 	Name     string
 	Entries  []ddi.Block
 	Requests []ddi.NetChange
 }
 
+// export reads the site now and notes that in its history. That note is the last
+// event of the bundle, and a verifier compares it with the inventory. The bundle
+// does not hold the events yet.
 func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 	var bundle Bundle
 	err := s.DB.Do(ctx, true, func(t *store.Tx) error {
@@ -63,11 +84,11 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if e = t.Append(u.ID, "export", rand.Text(), map[string]string{"InventorySHA256": ddi.Fingerprint(snap)}); e != nil {
 			return e
 		}
-		events, e := t.History()
+		end, e := t.LatestSeq("export")
 		if e != nil {
 			return e
 		}
-		bundle = Bundle{Format: "zonectl.local/v1", Created: time.Now().UTC(), Inventory: snap, Ownership: jobs, History: events,
+		bundle = Bundle{Format: "zonectl.local/v1", Created: time.Now().UTC(), Inventory: snap, Ownership: jobs, History: []store.Event{}, Last: end,
 			Exceptions: []string{
 				"Lease observations are historical. Do not reactivate them or assume absence permits reuse.",
 				"Ownership, approvals and events are archived. Reconcile with live providers before resuming management.",
@@ -190,4 +211,127 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		}
 	}
 	return bundle, nil
+}
+
+// sendExport sends the parts of a bundle with its events. A part that this version
+// does not know comes from a newer worker and stays.
+func (s *Server) sendExport(ctx context.Context, w http.ResponseWriter, parts map[string]json.RawMessage) {
+	var last int64
+	err := json.Unmarshal(parts["Last"], &last)
+	if parts["Last"] == nil {
+		err = nil // An older worker sends the events itself.
+	}
+	delete(parts, "Last")
+	if err == nil {
+		err = s.long(w, func(out io.Writer) error {
+			between := "{"
+			for _, name := range slices.Sorted(maps.Keys(parts)) {
+				key, err := json.Marshal(name)
+				if err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(out, "%s%s:", between, key); err != nil {
+					return err
+				}
+				between = ","
+				if name == "History" && last > 0 {
+					if err := s.events(ctx, out, last); err != nil {
+						return err
+					}
+				} else if _, err := out.Write(parts[name]); err != nil {
+					return err
+				}
+			}
+			_, err := io.WriteString(out, "}\n")
+			return err
+		})
+	}
+	if err != nil {
+		send(w, 503, "The history could not be added to the export. Check the database and try again.")
+	}
+}
+
+func (s *Server) sendHistory(ctx context.Context, w http.ResponseWriter) {
+	if err := s.long(w, func(out io.Writer) error {
+		if err := s.events(ctx, out, math.MaxInt64); err != nil {
+			return err
+		}
+		_, err := io.WriteString(out, "\n")
+		return err
+	}); err != nil {
+		send(w, 503, "Unable to complete this operation. Check the database and scope.")
+	}
+}
+
+// events writes the history of a site as a list, up to one event.
+func (s *Server) events(ctx context.Context, w io.Writer, last int64) error {
+	ctx, cancel := context.WithTimeout(ctx, longTime)
+	defer cancel()
+	between := "["
+	err := s.DB.Do(ctx, false, func(t *store.Tx) error {
+		return t.Each(last, func(e store.Event) error {
+			raw, err := json.Marshal(e)
+			if err == nil {
+				_, err = fmt.Fprintf(w, "%s%s", between, raw)
+			}
+			between = ","
+			return err
+		})
+	})
+	if err != nil {
+		return err
+	}
+	if between == "[" {
+		between = "[]"
+	} else {
+		between = "]"
+	}
+	_, err = io.WriteString(w, between)
+	return err
+}
+
+// A long answer may take its time as long as it moves on. Each part of it has to
+// arrive within partTime, and the whole within longTime.
+const (
+	partTime = time.Minute
+	longTime = 15 * time.Minute
+)
+
+// long sends an answer while it grows. If that fails before anything has left,
+// the caller can still say why. After that the connection breaks off, so that
+// nobody takes a part for the whole.
+func (s *Server) long(w http.ResponseWriter, write func(io.Writer) error) error {
+	sent := &begun{to: w}
+	out := bufio.NewWriterSize(sent, 64<<10)
+	err := write(out)
+	if err == nil {
+		err = out.Flush()
+	}
+	if err == nil || !sent.yes {
+		return err
+	}
+	slog.Warn("a long answer broke off", "site", s.Provider.Scope.Site, "problem", err.Error())
+	if a, here := w.(*answer); here {
+		a.code = 0
+		a.body.Reset()
+		return err
+	}
+	panic(http.ErrAbortHandler)
+}
+
+// begun notes whether something of an answer has left.
+type begun struct {
+	to  http.ResponseWriter
+	yes bool
+}
+
+func (b *begun) Write(p []byte) (int, error) {
+	if !b.yes {
+		b.yes = true
+		b.to.Header().Set("Content-Type", "application/json")
+		b.to.WriteHeader(200)
+	}
+	// An answer that is kept in memory has no such limit.
+	http.NewResponseController(b.to).SetWriteDeadline(time.Now().Add(partTime))
+	return b.to.Write(p)
 }

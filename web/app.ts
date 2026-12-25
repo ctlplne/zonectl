@@ -45,13 +45,15 @@ function fail(e:unknown,place='message'){
 }
 // The server gives up after 45 seconds, and before that it queues for 20.
 const patience=75000
+// The history of some years takes longer, and it arrives bit by bit.
+const longPatience=960000
 let known=false // The server has accepted this token before.
 const api=async(path:string,body?:BodyInit)=>(await ask(path,body)).data
-async function ask(path:string,body?:BodyInit):Promise<{data:any,raw:string}>{
+async function ask(path:string,body?:BodyInit,wait=patience):Promise<{data:any,raw:string}>{
  const started=session
  let res:Response,raw='',skew=NaN
  try{
-  res=await fetch('/v1/'+path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+token,...(site?{'Zonectl-Site':site}:{})},body,signal:AbortSignal.timeout(patience)})
+  res=await fetch('/v1/'+path,{method:body===undefined?'GET':'POST',headers:{Authorization:'Bearer '+token,...(site?{'Zonectl-Site':site}:{})},body,signal:AbortSignal.timeout(wait)})
   skew=Date.parse(res.headers.get('Date')??'')+1000-Date.now()
   raw=await res.text()
  }catch{
@@ -653,7 +655,7 @@ el('netbox-save').onclick=()=>once(el('netbox-save'),async()=>{
 el('reload').onclick=()=>once(el('reload'),()=>loadInventoryReport())
 input('search').oninput=drawPlan
 // The file holds exactly what the server sent, so every number and checksum stays right.
-const download=(path:string)=>once(el(path),async()=>save('zonectl-'+path+'.json','application/json',(await ask(path)).raw))
+const download=(path:string)=>once(el(path),async()=>save('zonectl-'+path+'.json','application/json',(await ask(path,undefined,longPatience)).raw))
 el('history').onclick=()=>download('history')
 el('export').onclick=()=>download('export')
 el('observer').onsubmit=e=>{

@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"runtime"
@@ -18,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
 	"zonectl/internal/store"
@@ -27,50 +30,58 @@ const (
 	scaleSites   = 64
 	scaleDevices = 200
 	scaleChanges = 500
+	scaleToken   = "synthetic-operator-token-for-all-sites-00"
 )
+
+// scaleSite stores one site of the declared size.
+func scaleSite(t *testing.T, pool *pgxpool.Pool, n int, now time.Time) *Server {
+	t.Helper()
+	ctx := context.Background()
+	scope := ddi.Scope{Tenant: "demo", Site: fmt.Sprintf("site-%02d", n), Domain: fmt.Sprintf("d%02d", n), View: "internal", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 7}
+	s := &Server{Users: []User{{"ops", "operator", digest(scaleToken)}}, Provider: provider.Config{Scope: scope}, DB: store.DB{Scope: scope, Pool: pool}}
+	snap := ddi.Snapshot{Scope: scope, Network: ddi.DHCP{Prefix: scope.Prefix, Pools: []string{"192.0.2.210 - 192.0.2.250"}, Leases: []ddi.Lease{}}}
+	for _, name := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
+		snap.Sources = append(snap.Sources, ddi.Source{System: name, Location: scope.Site + "/internal", Observed: now, Expires: now.Add(30 * time.Second)})
+	}
+	for i := 1; i <= scaleDevices; i++ {
+		a := ddi.Assignment{Address: fmt.Sprintf("192.0.2.%d", i), Name: fmt.Sprintf("host-%03d.lab.test.", i), Device: fmt.Sprintf("02:00:00:00:%02x:%02x", n, i), Owner: "Facilities"}
+		snap.Plan = append(snap.Plan, a)
+		snap.Network.Reservations = append(snap.Network.Reservations, a)
+		snap.Network.Leases = append(snap.Network.Leases, ddi.Lease{Address: a.Address, Device: a.Device, Start: now.Unix(), End: now.Unix() + 3600})
+		snap.Records = append(snap.Records, ddi.Record{Zone: scope.Zone, Name: a.Name, Type: "A", TTL: 20, Values: []string{a.Address}, ManagedType: true}, ddi.Record{Zone: scope.Reverse, Name: fmt.Sprintf("%d.%s", i, scope.Reverse), Type: "PTR", TTL: 20, Values: []string{a.Name}, ManagedType: true})
+	}
+	plan := ddi.Plan{Rules: 2, ID: "ID", Requester: "developer", Reason: "scale", RetireOn: "2099-01-01", Scope: scope, Claim: ddi.Assignment{Address: "192.0.2.1", Name: "host.lab.test.", Device: "02:00:00:00:00:01", Owner: "Facilities"},
+		Steps: []ddi.Step{{Provider: "IPAM"}, {Provider: "Kea"}, {Provider: "PowerDNS"}, {Provider: "PowerDNS"}}, Prerequisites: strings.Repeat("0", 64)}
+	raw, _ := json.Marshal(plan)
+	if err := s.DB.Do(ctx, true, func(tx *store.Tx) error {
+		// Finished changes hold no claim, so their number is not limited by the /24.
+		if _, err := tx.Exec(ctx, `INSERT INTO zonectl.work(tenant,scope,id,revision,state,plan)
+ SELECT $1,$2,'change-'||lpad(i::text,5,'0'),md5(i::text)||md5(i::text),'retired',jsonb_set($3::jsonb,'{ID}',to_jsonb('change-'||lpad(i::text,5,'0'))) FROM generate_series(1,$4::int) i`, tx.Tenant, tx.Key, string(raw), scaleChanges); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body)
+ SELECT $1,$2,'ops',k,k||'/'||i,jsonb_build_object('ID','change-'||lpad(i::text,5,'0'),'State',k,'Plan',$3::jsonb)
+ FROM generate_series(1,$4::int) i, unnest(ARRAY['proposed','approved','dispatch','accepted','readback','publishing-A','publishing-PTR','awaiting-observation','observation','verified','on-hold','retired']) k`, tx.Tenant, tx.Key, string(raw), scaleChanges); err != nil {
+			return err
+		}
+		return tx.Append("ops", "refresh", "refresh", snap)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
 
 // Run with make scale-test. Targets are in the qualification records and were
 // declared before the first run. The test reports every figure and fails on a miss.
 func TestScaleControlPlane(t *testing.T) {
 	ctx := context.Background()
 	pool := postgres(t)
-	const who = "synthetic-operator-token-for-all-sites-00"
+	const who = scaleToken
 	now := time.Now().UTC()
 	var servers []*Server
 	begin := time.Now()
 	for n := range scaleSites {
-		scope := ddi.Scope{Tenant: "demo", Site: fmt.Sprintf("site-%02d", n), Domain: fmt.Sprintf("d%02d", n), View: "internal", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 7}
-		s := &Server{Users: []User{{"ops", "operator", digest(who)}}, Provider: provider.Config{Scope: scope}, DB: store.DB{Scope: scope, Pool: pool}}
-		servers = append(servers, s)
-		snap := ddi.Snapshot{Scope: scope, Network: ddi.DHCP{Prefix: scope.Prefix, Pools: []string{"192.0.2.210 - 192.0.2.250"}, Leases: []ddi.Lease{}}}
-		for _, name := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
-			snap.Sources = append(snap.Sources, ddi.Source{System: name, Location: scope.Site + "/internal", Observed: now, Expires: now.Add(30 * time.Second)})
-		}
-		for i := 1; i <= scaleDevices; i++ {
-			a := ddi.Assignment{Address: fmt.Sprintf("192.0.2.%d", i), Name: fmt.Sprintf("host-%03d.lab.test.", i), Device: fmt.Sprintf("02:00:00:00:%02x:%02x", n, i), Owner: "Facilities"}
-			snap.Plan = append(snap.Plan, a)
-			snap.Network.Reservations = append(snap.Network.Reservations, a)
-			snap.Network.Leases = append(snap.Network.Leases, ddi.Lease{Address: a.Address, Device: a.Device, Start: now.Unix(), End: now.Unix() + 3600})
-			snap.Records = append(snap.Records, ddi.Record{Zone: scope.Zone, Name: a.Name, Type: "A", TTL: 20, Values: []string{a.Address}, ManagedType: true}, ddi.Record{Zone: scope.Reverse, Name: fmt.Sprintf("%d.%s", i, scope.Reverse), Type: "PTR", TTL: 20, Values: []string{a.Name}, ManagedType: true})
-		}
-		plan := ddi.Plan{Rules: 2, ID: "ID", Requester: "developer", Reason: "scale", RetireOn: "2099-01-01", Scope: scope, Claim: ddi.Assignment{Address: "192.0.2.1", Name: "host.lab.test.", Device: "02:00:00:00:00:01", Owner: "Facilities"},
-			Steps: []ddi.Step{{Provider: "IPAM"}, {Provider: "Kea"}, {Provider: "PowerDNS"}, {Provider: "PowerDNS"}}, Prerequisites: strings.Repeat("0", 64)}
-		raw, _ := json.Marshal(plan)
-		if err := s.DB.Do(ctx, true, func(tx *store.Tx) error {
-			// Finished changes hold no claim, so their number is not limited by the /24.
-			if _, err := tx.Exec(ctx, `INSERT INTO zonectl.work(tenant,scope,id,revision,state,plan)
- SELECT $1,$2,'change-'||lpad(i::text,5,'0'),md5(i::text)||md5(i::text),'retired',jsonb_set($3::jsonb,'{ID}',to_jsonb('change-'||lpad(i::text,5,'0'))) FROM generate_series(1,$4::int) i`, tx.Tenant, tx.Key, string(raw), scaleChanges); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body)
- SELECT $1,$2,'ops',k,k||'/'||i,jsonb_build_object('ID','change-'||lpad(i::text,5,'0'),'State',k,'Plan',$3::jsonb)
- FROM generate_series(1,$4::int) i, unnest(ARRAY['proposed','approved','dispatch','accepted','readback','publishing-A','publishing-PTR','awaiting-observation','observation','verified','on-hold','retired']) k`, tx.Tenant, tx.Key, string(raw), scaleChanges); err != nil {
-				return err
-			}
-			return tx.Append("ops", "refresh", "refresh", snap)
-		}); err != nil {
-			t.Fatal(err)
-		}
+		servers = append(servers, scaleSite(t, pool, n, now))
 	}
 	if _, err := pool.Exec(ctx, "ANALYZE"); err != nil {
 		t.Log("analyze:", err)
@@ -228,6 +239,65 @@ func TestScaleControlPlane(t *testing.T) {
 		missed = true
 	}
 	if missed {
+		t.Fatal("a declared target was missed")
+	}
+}
+
+// The history of a site grows with every saved observation. The target was declared
+// before the first run.
+func TestScaleControlPlaneHistory(t *testing.T) {
+	pool := postgres(t)
+	s := scaleSite(t, pool, 0, time.Now().UTC())
+	const saved = 365
+	if err := s.DB.Do(t.Context(), true, func(tx *store.Tx) error {
+		_, err := tx.Exec(t.Context(), `INSERT INTO zonectl.events(tenant,scope,actor,kind,request,body)
+ SELECT tenant,scope,actor,kind,'refresh/'||i,body FROM zonectl.events, generate_series(2,$1::int) i WHERE kind='refresh'`, saved)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := newEstate([]*Server{s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Host = endpoint
+		e.ServeHTTP(w, r)
+	}))
+	defer web.Close()
+	r, _ := http.NewRequest("GET", web.URL+"/v1/history", nil)
+	r.Header.Set("Authorization", "Bearer "+scaleToken)
+	memory := func() uint64 { var m runtime.MemStats; runtime.ReadMemStats(&m); return m.HeapInuse + m.StackInuse }
+	runtime.GC()
+	before, peak := memory(), uint64(0)
+	done, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(20 * time.Millisecond):
+				peak = max(peak, memory())
+			}
+		}
+	}()
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	size, err := io.Copy(io.Discard, resp.Body)
+	took := time.Since(start)
+	close(done)
+	<-watched
+	more := int64(max(peak, before)-before) >> 20
+	t.Logf("history of one site: %d saved observations, %d changes, %d MiB in %s with %d MiB more memory", saved, scaleChanges, size>>20, took.Round(time.Millisecond), more)
+	if err != nil || resp.StatusCode != 200 || size < 10<<20 {
+		t.Fatal("the history is not complete", resp.StatusCode, size, err)
+	}
+	if took > 30*time.Second || more > 64 {
 		t.Fatal("a declared target was missed")
 	}
 }

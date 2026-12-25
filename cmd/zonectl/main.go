@@ -168,6 +168,10 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	if s.Remote && r.Method+" "+r.URL.Path == "GET /v1/export" {
+		s.forwardExport(ctx, w, r, u)
+		return
+	}
 	if s.Remote && slices.Contains(needsSite, r.Method+" "+r.URL.Path) {
 		s.forward(ctx, w, r, u)
 		return
@@ -320,13 +324,23 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 			send(w, 403, "Network operator required.")
 			return
 		}
-		result, err = s.export(ctx, u)
-		if err != nil {
+		bundle, e := s.export(ctx, u)
+		if e != nil {
 			send(w, 409, "Export requires a recorded plan and current provider data.")
 			return
 		}
+		if r.URL.Query().Get("history") == "no" {
+			result = bundle
+			break
+		}
+		var parts map[string]json.RawMessage
+		if parts, err = bundle.parts(); err == nil {
+			s.sendExport(r.Context(), w, parts)
+			return
+		}
 	case "GET /v1/history":
-		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = t.History(); return e })
+		s.sendHistory(r.Context(), w)
+		return
 	case "GET /v1/search":
 		values, e := url.ParseQuery(r.URL.RawQuery)
 		q := strings.TrimSpace(values.Get("q"))
@@ -602,7 +616,11 @@ func run(args []string) error {
 	} else {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := http.Client{Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	wait := 55 * time.Second
+	if args[0] == "export" || args[0] == "history" {
+		wait = longTime + time.Minute
+	}
+	client := http.Client{Timeout: wait, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -617,8 +635,14 @@ func run(args []string) error {
 		return err
 	}
 	if resp.StatusCode == 200 {
-		_, err = io.Copy(os.Stdout, resp.Body)
-		return err
+		n, err := io.Copy(os.Stdout, resp.Body)
+		switch {
+		case err != nil:
+			return fmt.Errorf("the answer broke off, so what you have is not complete: %w", err)
+		case n == 0:
+			return errors.New("the answer is empty")
+		}
+		return nil
 	}
 	text, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err == nil {

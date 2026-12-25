@@ -15,7 +15,64 @@ import (
 	"zonectl/internal/unpack"
 )
 
+// maxExport limits an export without its history.
 const maxExport = 512 << 20
+
+var errNoExport = errors.New("this is not a configuration export from zonectl")
+
+// readExport reads an export. It passes over the history, which no file here
+// needs and which can be larger than the memory of this machine.
+func readExport(r io.Reader) (b unpack.Bundle, err error) {
+	d := json.NewDecoder(r)
+	if open, err := d.Token(); err != nil || open != json.Delim('{') {
+		return b, errNoExport
+	}
+	parts, size := map[string]json.RawMessage{}, 0
+	for d.More() {
+		name, err := d.Token()
+		if err != nil {
+			return b, errNoExport
+		}
+		if name == "History" {
+			open, err := d.Token()
+			if err == nil && open == nil { // null
+				continue
+			}
+			if err != nil || open != json.Delim('[') {
+				return b, errNoExport
+			}
+			for d.More() {
+				var event json.RawMessage
+				if d.Decode(&event) != nil {
+					return b, errNoExport
+				}
+			}
+			if _, err := d.Token(); err != nil {
+				return b, errNoExport
+			}
+			continue
+		}
+		var part json.RawMessage
+		if d.Decode(&part) != nil {
+			return b, errNoExport
+		}
+		if size += len(part); size > maxExport {
+			return b, errors.New("this export is too large")
+		}
+		parts[name.(string)] = part
+	}
+	if _, err := d.Token(); err != nil {
+		return b, errNoExport
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return b, errNoExport
+	}
+	raw, err := json.Marshal(parts)
+	if err != nil || json.Unmarshal(raw, &b) != nil {
+		return b, errNoExport
+	}
+	return b, nil
+}
 
 // unpackTo writes the files of an export into a new private directory. It
 // works without a server, so it still works after zonectl is gone.
@@ -25,13 +82,9 @@ func unpackTo(from, dir string, w io.Writer) error {
 		return err
 	}
 	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, maxExport+1))
+	b, err := readExport(file)
 	if err != nil {
 		return err
-	}
-	var b unpack.Bundle
-	if len(raw) > maxExport || json.Unmarshal(raw, &b) != nil {
-		return errors.New("this is not a configuration export from zonectl")
 	}
 	files, err := unpack.Files(b)
 	if err != nil {

@@ -284,6 +284,9 @@ type recorder struct {
 
 func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.WriteHeader(code) }
 
+// Unwrap lets a long answer extend the time limit of its connection.
+func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 // ServeHTTP logs one line for each API request. It never logs the query, body,
 // token or any inventory value.
 func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {

@@ -728,6 +728,7 @@ People use the console and commands at the head office as before. Saved data, hi
 
 - **One worker acts at a time.** It holds the site for 30 seconds and renews every 8. Start a second one on another machine as a standby. It takes over when the first one stops or loses its connection. Every write checks a number that rises with each takeover, so a worker that was only stalled cannot continue beside its replacement. Point both at the same Kea and DNS servers.
 - **An interrupted change continues.** Repeat it, and the new worker reads the live state first and sends only what is missing.
+- **Large answers have a limit.** A worker sends up to 32 MiB at once, and says so if an answer is larger. The history of an [export](#turn-an-export-into-files-for-other-software) does not count, because the head office adds it from the database.
 - **A stolen branch login reaches one site.** PostgreSQL itself ties the login to the site, whatever the program asks for. At that site it can do what the worker does: read and add history, approve, and give orders that the worker carries out. Guard it like the DNS and DHCP keys beside it. It can also find out whether another site in the same routing domain has a certain device. To remove access, delete its row from `zonectl.worker_logins`, which works at once, and then use `DROP ROLE`.
 - **The head office is trusted.** A worker accepts the user and role that management recorded, and checks the role again before it acts. Whoever can write to the central database can give orders to every site.
 
@@ -1207,7 +1208,7 @@ A restored database does not know the changes made after the backup. Writing fro
 
 1. Restore the database and start zonectl.
 2. Open **Restored database** and choose **Compare after a restore**, or run `zonectl restore`. The list shows each open change, the state that fits the live services, and reservations that this history does not know.
-3. If an item says **Repair first**, correct the named record or reservation at its service and compare again.
+3. If an item says **Repair first**, correct the named record or reservation at its service and compare again. If a change had reached only one server of a [DHCP pair](#look-after-a-redundant-pair-of-dhcp-servers), no list appears. The answer names the reservation. Add it at the other server or take it away, and compare again.
 4. An approver accepts the comparison with a reason. In a terminal, `zonectl restore accept.json` takes the `Revision` and a `Reason`.
 
 Accepting corrects the states only. A change that no longer exists at the services becomes **superseded** and gives up its claim. Unknown reservations stay as they are, and zonectl never gives their addresses to another device. Certificate validation values and provider moves are not compared. Check those yourself.
@@ -1356,6 +1357,8 @@ zonectl unpack export.json leaving
 | `netbox/NN-NAME.csv` | Files for the import pages of NetBox 4. Import them in the order of their numbers. IPv4 only. |
 
 In the CSV files, a text that a spreadsheet would run as a formula starts with an apostrophe. zonectl removes it when it reads such a file. NetBox does not, so `REVIEW.txt` names each one in the files for NetBox.
+
+The export contains the whole history with every saved observation, so after some years it can have hundreds of megabytes and take some minutes. If it breaks off, the command ends with an error. Do not use a file from such a command. `zonectl unpack` refuses it as well.
 
 Keys, signatures and records that a provider decides, such as aliases, are left out of the zone files. A signed zone must be signed again. NetBox needs a site, role and type for each device. The export has none, so the files use "Imported from zonectl" for them. Held single addresses become reserved addresses.
 
@@ -1534,7 +1537,9 @@ Use Go 1.26, Node with npm and Docker with support for isolated internal bridges
 
 The API listens on 127.0.0.1 port 8771 in the service namespace. Use a protected local token file with `ZONECTL_TOKEN_FILE`. Commands are `zonectl inventory`, `zonectl preview plan.csv`, `zonectl refresh plan.csv` and `zonectl history`. Preview compares a CSV with live providers. Refresh records a snapshot in PostgreSQL. The fixture in lab/plan.csv is synthetic.
 
-Each site covers one IPv4 subnet from /16 to /30 and a reverse zone that contains it. See [Run several sites](#run-several-sites) for shared Kea servers. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
+Each site covers one subnet, its zone, a reverse zone that contains it and any [further zones](#look-after-further-zones). The subnet is IPv4 from /16 to /30, or IPv6 from /48 to /124. See [Run several sites](#run-several-sites) for shared Kea servers. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands.
+
+zonectl has only been tested in isolated labs so far, and never in the network of a customer. Begin with reading. Try every kind of change on a small network before you rely on it.
 
 For an offline Linux evaluation see the [package and rollback guide](packaging/README.md). Run `make bundle` for the tarball or `make deb` for the Debian package after building the lab image. Test installation and removal with `./lab/package`. The package only contains the management tools and operator materials.
 

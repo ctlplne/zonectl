@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,12 +36,14 @@ var needsSite = []string{
 const (
 	forwardWait = 40 * time.Second // how long a person waits for the site
 	jobTime     = 45 * time.Second // how long a worker may take
-	maxAnswer   = 16 << 20
 	renewEvery  = 8 * time.Second
 	// A worker stops this long before its lease ends, so a slow provider call
 	// is cancelled before another worker can start.
 	leaseMargin = 6 * time.Second
 )
+
+// maxAnswer limits what goes through the database. It is smaller in tests.
+var maxAnswer = 32 << 20
 
 // notAtSite is what a worker answers to an operation that it does not know.
 // Workers of every release use these words, so management can recognize an older
@@ -87,6 +90,11 @@ func (s *Server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 				send(w, 409, "The worker of this site is older than management and does not know this operation. Nothing was changed. Update the worker.")
 				return
 			}
+			if code == 200 && len(reply) == 0 {
+				// That is how older workers send an answer that is too large for them.
+				send(w, 503, "The site carried this out, but its answer is larger than its worker can send. The worker is older than management. Update it.")
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(code)
 			w.Write(reply)
@@ -112,11 +120,38 @@ func (s *Server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 	send(w, 504, "The worker of this site did not finish in time. Check the state of the change before you repeat it.")
 }
 
+// forwardExport joins what the worker reads at its site with the history, which
+// management has in its own database. A history grows with every saved observation,
+// and at some time it is larger than any answer of a worker.
+func (s *Server) forwardExport(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
+	if r.URL.Query().Get("history") == "no" {
+		s.forward(ctx, w, r, u)
+		return
+	}
+	ask := r.Clone(ctx)
+	ask.URL.RawQuery = "history=no"
+	a := &answer{header: http.Header{}}
+	s.forward(ctx, a, ask, u)
+	if a.code != 200 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(a.code)
+		w.Write(a.body.Bytes())
+		return
+	}
+	var parts map[string]json.RawMessage
+	if json.Unmarshal(a.body.Bytes(), &parts) != nil {
+		send(w, 503, "The worker of this site sent no usable export. Look at its log.")
+		return
+	}
+	s.sendExport(r.Context(), w, parts)
+}
+
 // answer keeps a handler's reply so that it can be stored.
 type answer struct {
 	header http.Header
 	code   int
 	body   bytes.Buffer
+	large  bool // it does not fit
 }
 
 func (a *answer) Header() http.Header { return a.header }
@@ -128,6 +163,7 @@ func (a *answer) WriteHeader(code int) {
 func (a *answer) Write(b []byte) (int, error) {
 	a.WriteHeader(200)
 	if a.body.Len()+len(b) > maxAnswer {
+		a.large = true
 		return 0, errors.New("answer too large")
 	}
 	return a.body.Write(b)
@@ -148,6 +184,9 @@ func (s *Server) perform(ctx context.Context, j store.Job) (int, []byte) {
 	}
 	a := &answer{header: http.Header{}}
 	s.dispatch(a, r, User{ID: j.Actor, Role: j.Role})
+	if a.large {
+		return 503, []byte(`"The site carried this out, but its answer is larger than a worker can send."` + "\n")
+	}
 	if a.code == 0 {
 		a.code = 503
 	}
@@ -206,7 +245,8 @@ func (s *Server) hold(ctx context.Context, holder string, tick time.Duration) er
 					start := time.Now()
 					code, reply := site.perform(work, job)
 					// A fenced worker cannot store an answer. The next one repeats the job.
-					done, cancel := context.WithTimeout(context.WithoutCancel(work), 5*time.Second)
+					// A large answer needs time on a slow line.
+					done, cancel := context.WithTimeout(context.WithoutCancel(work), 5*time.Second+time.Duration(len(reply)>>20)*time.Second)
 					defer cancel()
 					err := site.DB.Do(done, true, func(t *store.Tx) error { return t.Finish(job.ID, lease.Fence, code, reply) })
 					target, _ := url.ParseRequestURI(job.Target)
