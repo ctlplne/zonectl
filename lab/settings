@@ -43,7 +43,7 @@ ask(){ as developer record ask "$@" >/run/asked || { cat /run/asked; exit 1; }; 
 approve(){ as reviewer record approve "$1" "$(revision "$1")" >/run/approved || { cat /run/approved; exit 1; }; }
 publish(){ ask "$@"; approve "$1"; finish "$1"; }
 finish(){ zonectl record publish "$1" "$(revision "$1")" >/run/checked || { cat /run/checked; exit 1; }; jq -e '.State=="verified"' /run/checked >/dev/null || { jq . /run/checked; exit 1; }; }
-refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -q "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
+refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -qi "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
 setting(){ zonectl records DHCP | jq -r --arg n "$1" '.Sets[]|select(.Shown==$n)|(.Values|join(" + "))+(if .General then " (general)" else "" end)'; }
 kea(){ printf '%s' "$1" | socat -t 10 - UNIX-CONNECT:/run/kea/dhcp4.sock; }
 LIB
@@ -117,10 +117,10 @@ given '^BOUND 192\.0\.2\.1(2[0-9]|3[0-9]|40) life=60 routers=192\.0\.2\.1 time=1
 echo 'PASS a real client left the old pool at its next renewal and got the approved options, also a text with a comma. Kea did not restart'
 phase "$server" why <<'INNER'
 . /run/settings-lib.sh
-as client explain 02:00:00:00:00:99 >/run/device
+as client explain 02:00:00:00:00:99 >/run/why
 jq -e '(.Result|test("^02:00:00:00:00:99 has 192.0.2.1[234][0-9] until .* No address is reserved for it, so it got a free one of the pool 192.0.2.120"))
  and any(.Steps[]; .Text|test("^routers: 192.0.2.1, from the subnet. developer asked for it and reviewer approved it: More room for devices."))
- and any(.Steps[]; .Text|test("It renews after 8 seconds. This comes from the general settings."))' /run/device >/dev/null || { jq . /run/device; exit 1; }
+ and any(.Steps[]; .Text|test("It renews after 8 seconds. This comes from the general settings."))' /run/why >/dev/null || { jq . /run/why; exit 1; }
 as client explain 02:00:00:00:00:07 | jq -e '.Result|test("has no address in this subnet, and none is reserved for it")' >/dev/null
 echo 'PASS an explanation named the pool, the options with the person who asked for them, and the general times'
 INNER
@@ -177,7 +177,7 @@ phase "$server" forwarding <<'INNER'
 printf 'name,type,value\nx.lab.test,FORWARD,authority 192.0.2.30\n' >/run/own.csv
 refused 'belongs to this site.s own zone lab.test' as developer record check /run/own.csv
 printf 'name,type,value\n.,FORWARD,resolver 192.0.2.30\n' >/run/root.csv
-refused 'the resolver.s own configuration decides about \.' as developer record check /run/root.csv
+refused 'resolver.s own configuration decides about all other names' as developer record check /run/root.csv
 # This Recursor cannot load the zone yet. Nothing may stay that keeps it from its next start.
 printf 'name,type,value\ncorp.example,FORWARD,resolver 192.0.2.30\n' >/run/forward.csv
 ask fwd-00001 'Merger' /run/forward.csv; approve fwd-00001
@@ -212,7 +212,7 @@ echo 'PASS taking both back gave the names to the resolver again'
 docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl records | ruby api/response.rb records
 docker exec "$server" cat /run/checked | ruby api/response.rb record
 docker exec "$server" cat /run/explained | ruby api/response.rb explain
-docker exec "$server" cat /run/device | ruby api/response.rb explain
+docker exec "$server" cat /run/why | ruby api/response.rb explain
 browser=$(docker run -d --pull never --rm --name zonectl-settings-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 600)
 trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
 docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"

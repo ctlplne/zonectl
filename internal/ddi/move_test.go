@@ -4,6 +4,7 @@ package ddi
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -84,5 +85,21 @@ func TestMoveHistory(t *testing.T) {
 	}
 	if _, err := Moves([]WindowEvent{event("move-approved", "boss", map[string]string{"Revision": "r1"})}); err == nil {
 		t.Fatal("accepted an approval without a proposal")
+	}
+}
+
+// A zone can leave the list while a move is under way. What the move created there
+// must not be forgotten.
+func TestMoveInAZoneThatLeftTheList(t *testing.T) {
+	step := func(zone, name string) MoveSet {
+		return MoveSet{Zone: zone, Name: name, Type: "A", TTL: 60, Values: []string{"192.0.2.1"}}
+	}
+	m := ZoneMove{Steps: []MoveSet{step("lab.test.", "a.lab.test."), step("extra.test.", "b.extra.test."), step("later.test.", "c.later.test.")}}
+	m.Sent = []string{m.Steps[0].Key(), m.Steps[1].Key()}
+	if lost := m.Beyond([]string{"lab.test.", "extra.test."}); len(lost) > 0 {
+		t.Error(lost)
+	}
+	if lost := m.Beyond([]string{"lab.test."}); !slices.Equal(lost, []string{"extra.test."}) {
+		t.Error(lost)
 	}
 }

@@ -685,6 +685,15 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 		scope := x.Provider.Scope
 		here := scope.Domain == s.Provider.Scope.Domain
 		_, mine := x.user(r)
+		if zones := x.Provider.MoreNames(); len(zones) > 0 && mine && x.Remote {
+			in.Unsearched = append(in.Unsearched, zones...)
+		} else if len(zones) > 0 && mine {
+			further, unread := x.Provider.MoreRecords(ctx)
+			in.Further = append(in.Further, ddi.Snapshot{Scope: scope, Records: further})
+			for _, zone := range slices.Sorted(maps.Keys(unread)) {
+				problems = append(problems, "The zone "+zone+" of site "+scope.Site+" could not be searched for the old network. "+sentence(unread[zone]))
+			}
+		}
 		switch {
 		case here && scope.Prefix == in.Target && in.To == nil:
 			if !mine {
@@ -722,7 +731,7 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 		}
 	}
 	if zones := s.Provider.MoreNames(); len(zones) > 0 && s.Remote {
-		notes = append(notes, "These further zones of a remote site were not searched for the old network: "+firstOf(zones)+".")
+		in.Unsearched = append(in.Unsearched, zones...)
 	} else if len(zones) > 0 {
 		further, unread := s.Provider.MoreRecords(ctx)
 		in.From.Records = slices.Concat(in.From.Records, further)
@@ -730,11 +739,11 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 			problems = append(problems, "The zone "+zone+" could not be searched for the old network. "+sentence(unread[zone]))
 		}
 	}
+	if len(in.Unsearched) > 0 {
+		notes = append(notes, "These further zones of remote sites were not searched for the old network: "+firstOf(in.Unsearched)+".")
+	}
 	planned := false
 	for _, x := range s.tenantSites() {
-		if zones := x.Provider.MoreNames(); len(zones) > 0 && x.Server != s {
-			notes = append(notes, "These further zones of site "+x.Provider.Scope.Site+" were not searched for the old network: "+firstOf(zones)+".")
-		}
 		if x.Networks == "" {
 			continue
 		}

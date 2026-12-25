@@ -258,6 +258,21 @@ func (s Snapshot) without(a Assignment) Snapshot {
 	return s
 }
 
+// Aside leaves out the reservations that other changes have brought to only one
+// server of a pair so far. Each of those changes finds its own way on, so they are
+// no reason to stop this one.
+func (s Snapshot) Aside(others []Assignment) Snapshot {
+	if s.Peer == nil {
+		return s
+	}
+	for _, a := range others {
+		if has := Reserved(a); has(s.Network) != has(s.Peer.Network) {
+			s = s.without(a)
+		}
+	}
+	return s
+}
+
 // Turn says at which DHCP server a change goes on.
 type Turn struct {
 	Server string // its name in the pair, or nothing if it works alone
@@ -284,6 +299,10 @@ func (s Snapshot) Turn(done func(DHCP) bool) Turn {
 	}
 	return first
 }
+
+// Anywhere tells whether a DHCP server of the site is already as wanted. A change
+// that has begun must go on, also in a freeze, because a pair cannot stay unequal.
+func (s Snapshot) Anywhere(done func(DHCP) bool) bool { return slices.ContainsFunc(s.networks(), done) }
 
 // Reserved tells whether a server has the reservation of this device.
 func Reserved(a Assignment) func(DHCP) bool {

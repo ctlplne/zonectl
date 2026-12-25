@@ -17,6 +17,10 @@ func moreRules() RecordRules {
 	soa := "ns.lab.test. admin.lab.test. 7 7200 900 1209600 300"
 	r := recordRules(set("dev.lab.test.", "NS", 3600, "ns.dev.lab.test."), set("ns.dev.lab.test.", "A", 3600, "192.0.2.54"))
 	r.More = []string{"example.com.", "dev.lab.test.", "_msdcs.corp.example."}
+	r.Homes = map[string][]string{}
+	for _, zone := range r.zones() {
+		r.Homes[zone] = []string{"192.0.2.10:5300"}
+	}
 	for zone, list := range map[string][]Record{
 		"example.com.":         {set("example.com.", "SOA", 3600, soa), set("example.com.", "NS", 3600, "ns1.dns.example."), set("example.com.", "A", 300, "198.51.100.10"), set("www.example.com.", "CNAME", 300, "web.lab.test."), set("*.example.com.", "A", 300, "198.51.100.11")},
 		"dev.lab.test.":        {set("dev.lab.test.", "SOA", 3600, soa), set("dev.lab.test.", "NS", 60, "ns.dev.lab.test.", "ns2.dev.lab.test."), set("ns.dev.lab.test.", "A", 60, "192.0.2.54"), set("app.dev.lab.test.", "A", 60, "192.0.2.90")},
@@ -153,5 +157,77 @@ func TestExplainInFurtherZones(t *testing.T) {
 		return strings.Contains(s.Text, "example.com. could not be read. No answer.")
 	}) {
 		t.Errorf("%+v", out.Steps)
+	}
+}
+
+// A name can lead to another zone of the same site. What is wrong there is as wrong
+// as in its own zone.
+func TestNamesThatLeadToAnotherZone(t *testing.T) {
+	for name, x := range map[string]struct {
+		sheet, want, note string
+		homes             []string
+	}{
+		"mail to an alias":           {sheet: "name,type,value\n@,MX,10 www.example.com", want: "points to www.example.com., which is an alias"},
+		"mail to nothing":            {sheet: "name,type,value\n@,MX,10 none.dev.lab.test", note: "points to none.dev.lab.test., which has no address"},
+		"alias to nothing":           {sheet: "name,type,value\nx,CNAME,none.dev.lab.test", note: "points to none.dev.lab.test., which does not exist"},
+		"alias to a lower zone":      {sheet: "name,type,value\nx,CNAME,app.dev.lab.test"},
+		"circle over two zones":      {sheet: "name,type,value\nweb.lab.test,CNAME,www.example.com", want: "circle of aliases"},
+		"server in the lower zone":   {sheet: "name,type,value\ndev,NS,ns3.dev.lab.test\nns3.dev,A,192.0.2.55"},
+		"server without an address":  {sheet: "name,type,value\ndev,NS,ns3.dev.lab.test", want: "the name server ns3.dev.lab.test. has no address in dev.lab.test."},
+		"lower zone at other people": {sheet: "name,type,value\ndev,NS,ns3.dev.lab.test\nns3.dev,A,192.0.2.55", homes: []string{"198.51.100.9:53"}, want: "zonectl writes this name only into dev.lab.test"},
+		"copy in the zone above":     {sheet: "name,type,value\nns.dev,A,192.0.2.56", note: "lab.test. keeps its own copy of the address of ns.dev.lab.test., 192.0.2.54. zonectl does not change it there."},
+		"copy that stays right":      {sheet: "name,type,ttl,value\nns.dev,A,90,192.0.2.54"},
+	} {
+		r := moreRules()
+		if x.homes != nil {
+			r.Homes["dev.lab.test."] = x.homes
+		}
+		if name == "circle over two zones" {
+			// The name has addresses now, which the alias would replace.
+			r.Records = slices.DeleteFunc(r.Records, func(x Record) bool { return x.Name == "web.lab.test." })
+		}
+		_, notes, err := change(t, r, x.sheet)
+		text := strings.Join(notes, "\n")
+		if x.want == "" && err != nil || x.want != "" && (err == nil || !strings.Contains(err.Error(), x.want)) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err == nil && (x.note == "" && (strings.Contains(text, "does not exist") || strings.Contains(text, "no address") || strings.Contains(text, "own copy")) || !strings.Contains(text, x.note)) {
+			t.Errorf("%s: %q, want %q", name, notes, x.note)
+		}
+	}
+	r := moreRules()
+	gone, _, err := change(t, r, "action,name,type\ndelete,web,A")
+	if err != nil || r.Blind(gone) != "" {
+		t.Fatal(err, r.Blind(gone))
+	}
+	r.Unread = map[string]string{"example.com.": "silent"}
+	if text := r.Blind(gone); text != "Records that lead to these names could stand in example.com., which cannot be read now." {
+		t.Error(text)
+	}
+	if text := r.Blind([]SetChange{{Zone: "lab.test.", Name: "new.lab.test.", Type: "A", After: &SetState{}}}); text != "" {
+		t.Error("a new name takes nothing away", text)
+	}
+}
+
+// What nobody reads looks as if it were gone. A change must not count as done
+// because its zone has left the configuration.
+func TestZoneThatLeftTheConfiguration(t *testing.T) {
+	r := moreRules()
+	list, _, err := change(t, r, "action,name,type\ndelete,www.example.com,CNAME")
+	if err != nil || r.Known(list) != nil {
+		t.Fatal(err, r.Known(list))
+	}
+	r.More = r.More[1:]
+	if err := r.Known(list); err == nil || !strings.Contains(err.Error(), "does not name the zone example.com. any more") {
+		t.Error(err)
+	}
+	r.Policy = "rpz.lab.test."
+	blocked := []SetChange{{Zone: "old.rpz.", Name: "x.old.rpz.", Type: PolicyType, Before: &SetState{Values: []string{"block"}}}}
+	if err := r.Known(blocked); err == nil {
+		t.Error("the policy zone is another one now")
+	}
+	r.Writes = func(typ string) bool { return typ != ForwardType }
+	if err := r.Known([]SetChange{{Zone: AccessName, Name: "x.example.", Type: ForwardType}}); err == nil || !strings.Contains(err.Error(), "does not let zonectl change settings of the type FORWARD any more") {
+		t.Error(err)
 	}
 }

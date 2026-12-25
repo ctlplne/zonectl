@@ -37,7 +37,10 @@ type KeaServer struct {
 	State              string
 	Serves             []string
 	Refuse             map[string]string // by command
+	Drop               map[string]bool   // commands that it obeys without an answer
+	Times              map[string]int    // commands that it obeys only so often
 	Kept               int               // how often it wrote its file
+	file               []byte            // what it would start with
 	until              time.Time
 }
 
@@ -46,7 +49,7 @@ type KeaServer struct {
 func NewKeaPair(dir, mode, second, config string, away time.Duration) (*KeaPair, error) {
 	p := &KeaPair{Mode: mode, Away: away, Leases: []any{}}
 	for i, role := range []string{"primary", second} {
-		x := &KeaServer{Name: fmt.Sprint("kea", i+1), Role: role, State: mode, Socket: filepath.Join(dir, fmt.Sprint("p", i+1)), Refuse: map[string]string{}}
+		x := &KeaServer{Name: fmt.Sprint("kea", i+1), Role: role, State: mode, Socket: filepath.Join(dir, fmt.Sprint("p", i+1)), Refuse: map[string]string{}, Drop: map[string]bool{}}
 		x.Serves = x.duty()
 		if err := json.Unmarshal([]byte(config), &x.Config); err != nil {
 			return nil, err
@@ -56,6 +59,7 @@ func NewKeaPair(dir, mode, second, config string, away time.Duration) (*KeaPair,
 			part.(map[string]any)["hooks-libraries"] = []any{map[string]any{"library": "/usr/lib/kea/hooks/libdhcp_ha.so", "parameters": map[string]any{
 				"high-availability": []any{map[string]any{"mode": mode, "this-server-name": x.Name, "heartbeat-delay": 1000, "peers": peers}}}}}
 		}
+		x.file, _ = json.Marshal(x.Config)
 		l, err := net.Listen("unix", x.Socket)
 		if err != nil {
 			p.Close()
@@ -89,7 +93,7 @@ func (x *KeaServer) duty() []string {
 	return []string{x.Name}
 }
 
-// Settings returns the only subnet as this server has it now.
+// Subnet returns the only subnet as this server has it now.
 func (p *KeaPair) Subnet(x *KeaServer) map[string]any {
 	p.Lock()
 	defer p.Unlock()
@@ -105,6 +109,37 @@ func (p *KeaPair) Refused(x *KeaServer, command, reason string) {
 	p.Lock()
 	defer p.Unlock()
 	x.Refuse[command] = reason
+}
+
+// Dropped lets a server obey a command from now on without an answer.
+func (p *KeaPair) Dropped(x *KeaServer, command string, on bool) {
+	p.Lock()
+	defer p.Unlock()
+	x.Drop[command] = on
+}
+
+// Only lets a server obey a command from now on as often as this, and refuse it then.
+func (p *KeaPair) Only(x *KeaServer, command string, times int) {
+	p.Lock()
+	defer p.Unlock()
+	x.Times = map[string]int{command: times}
+}
+
+// Restart lets a server start again from its file. What it had not kept is gone.
+func (p *KeaPair) Restart(x *KeaServer) {
+	p.Lock()
+	defer p.Unlock()
+	x.Config = nil
+	json.Unmarshal(x.file, &x.Config)
+	x.State, x.until, x.Serves = "waiting", time.Now().Add(p.Away), []string{}
+}
+
+// Now tells the state of a server and for whom it answers.
+func (p *KeaPair) Now(x *KeaServer) (string, []string) {
+	p.Lock()
+	defer p.Unlock()
+	p.settle()
+	return x.State, slices.Clone(x.Serves)
 }
 
 // Steps lists what was written and tested since the last call.
@@ -145,7 +180,9 @@ func (p *KeaPair) serve(l net.Listener, x *KeaServer) {
 		line, _ := bufio.NewReader(c).ReadBytes('\n')
 		json.Unmarshal(line, &in)
 		p.Lock()
-		json.NewEncoder(c).Encode(p.answer(x, in.Command, in.Arguments))
+		if out := p.answer(x, in.Command, in.Arguments); !x.Drop[in.Command] {
+			json.NewEncoder(c).Encode(out)
+		}
 		p.Unlock()
 		c.Close()
 	}
@@ -163,6 +200,11 @@ func (p *KeaPair) answer(x *KeaServer, command string, args map[string]any) map[
 	if why := x.Refuse[command]; why != "" {
 		return map[string]any{"result": 1, "text": why}
 	}
+	if n, few := x.Times[command]; few && n == 0 {
+		return map[string]any{"result": 1, "text": "not again"}
+	} else if few {
+		x.Times[command]--
+	}
 	out := map[string]any{"result": 0}
 	switch command {
 	case "config-get":
@@ -175,6 +217,7 @@ func (p *KeaPair) answer(x *KeaServer, command string, args map[string]any) map[
 		p.settle()
 	case "config-write":
 		x.Kept++
+		x.file, _ = json.Marshal(x.Config)
 	case "ha-scopes":
 		x.Serves = []string{}
 		list, _ := args["scopes"].([]any)

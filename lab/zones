@@ -34,7 +34,7 @@ as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
 revision(){ zonectl record list | jq -r --arg id "$1" '.Requests[]|select(.ID==$id).Revision'; }
 ask(){ as developer record ask "$@" >/run/asked || { cat /run/asked; exit 1; }; as reviewer record approve "$1" "$(revision "$1")" >/run/approved || { cat /run/approved; exit 1; }; }
 finish(){ zonectl record publish "$1" "$(revision "$1")" >/run/checked || { cat /run/checked; exit 1; }; for i in $(seq 1 60); do if jq -e '.State=="verified"' /run/checked >/dev/null; then return 0; fi; sleep 1; zonectl record verify "$1" "$(revision "$1")" >/run/checked; done; cat /run/checked; exit 1; }
-refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -q "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
+refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -qi "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
 restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; cat /run/api.log; return 1; }
 LIB
 . /run/zones-lib.sh
@@ -88,9 +88,20 @@ finish zone-0001
 test "$(grep -c '^accepted' /run/read-trace)" = 3
 echo 'PASS a crash after the first of three zones repeated no write, and the change went on in the other two'
 INNER
-else phase "$server" published <<'INNER'
+else
+phase "$server" partly <<'INNER'
+. /run/zones-lib.sh
+# The key may write everything in the further zones, but only addresses and text in this one.
+refused 'refused this step in the zone lab.test. and stored nothing of it. BIND 9 answered REFUSED' zonectl record publish zone-0001 "$(revision zone-0001)"
+zonectl record list | jq -e '.Requests[0].State=="refused"' >/dev/null
+INNER
+ docker exec "$bind" sh -ec 'sed -i -e "s/grant internal-update zonesub A TXT;/grant internal-update zonesub ANY;/" -e "s/grant internal-update zonesub PTR;/grant internal-update zonesub ANY;/" /etc/bind/named.conf; named-checkconf /etc/bind/named.conf; pkill -x named; for i in $(seq 1 20); do if ! pgrep -x named >/dev/null; then exit; fi; sleep 1; done; exit 1'
+ docker exec -d "$bind" named -u bind -g -c /etc/bind/named.conf
+ docker exec "$server" sh -c 'for i in $(seq 1 30); do if dig +short +tries=1 +time=1 -p 5300 @192.0.2.10 lab.test SOA | grep -q hostmaster; then exit; fi; sleep 1; done; exit 1'
+phase "$server" published <<'INNER'
 . /run/zones-lib.sh
 finish zone-0001
+echo 'PASS the second zone refused its part after the first one had taken its own. With the rights of the key corrected, the change went on there'
 INNER
 fi
 is 198.51.100.20 www.example.com A

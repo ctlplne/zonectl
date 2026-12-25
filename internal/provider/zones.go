@@ -102,10 +102,11 @@ func (c Config) Holds(zone string) bool { return c.holds(zone) && zone != c.Poli
 
 // ZoneOf returns the closest zone of this site that holds a name.
 func (c Config) ZoneOf(name string) string {
-	if zone := c.named(name); zone != "" || !dns.IsSubDomain(c.Scope.Reverse, name) {
-		return zone
+	zone := c.named(name)
+	if dns.IsSubDomain(c.Scope.Reverse, name) && dns.CountLabel(c.Scope.Reverse) > dns.CountLabel(zone) {
+		return c.Scope.Reverse
 	}
-	return c.Scope.Reverse
+	return zone
 }
 
 // named returns the closest zone of names that a name belongs to. It is empty for

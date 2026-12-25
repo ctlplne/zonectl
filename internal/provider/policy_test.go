@@ -31,7 +31,9 @@ type recursor struct {
 	fixed         []resolverZone // from its own configuration
 	files, loaded map[string]resolverZone
 	flushed       []string
-	lose          bool // the next answer
+	lose          bool   // the next answer
+	down          string // requests with this method fail
+	config        map[string]string
 }
 
 func (r *recursor) load() {
@@ -76,6 +78,14 @@ func (r *recursor) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	switch {
 	case q.Header.Get("X-API-Key") != `"synthetic"`:
 		w.WriteHeader(401)
+	case q.Method == r.down, path == "/config" && r.config == nil:
+		w.WriteHeader(500)
+	case path == "/config":
+		all := []map[string]any{{"name": "allow-from", "type": "ConfigSetting", "value": r.allow}}
+		for name, value := range r.config {
+			all = append(all, map[string]any{"name": name, "type": "ConfigSetting", "value": value})
+		}
+		json.NewEncoder(w).Encode(all)
 	case path == "/zones" && q.Method == "GET":
 		list := []resolverZone{}
 		for _, name := range slices.Sorted(maps.Keys(r.loaded)) {

@@ -65,7 +65,7 @@ PY
 chown zonectl_runtime /run/zc/config
 kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
 for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
-zonectl records old.example | jq -e '[.Sets[]|select(.Type=="POLICY")]==[{Zone:"policy.test.",Name:"old.example.policy.test.",Type:"POLICY",Shown:"old.example",TTL:5,Values:["block"],Keeper:""}]' >/dev/null
+zonectl records old.example | jq -e '[.Sets[]|select(.Type=="POLICY")|del(.General)]==[{Zone:"policy.test.",Name:"old.example.policy.test.",Type:"POLICY",Shown:"old.example",TTL:5,Values:["block"],Keeper:""}]' >/dev/null
 zonectl records ACCESS | jq -e '.Sets[0].Values==["192.0.2.0/24"]' >/dev/null
 explained 'It is not in a zone of this site' ads.example
 explained 'Clients of this site get: 198.51.100.7' ads.example

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -91,7 +92,8 @@ func (s *Server) explainDevice(ctx context.Context, w http.ResponseWriter, asked
 	wait.Go(func() { l.Given, given = s.Provider.Given(ctx) })
 	wait.Go(func() { l.Records, zones = s.Provider.RecordZones(ctx) })
 	var further []ddi.Record
-	wait.Go(func() { further, _ = s.Provider.MoreRecords(ctx) })
+	var silent map[string]string
+	wait.Go(func() { further, silent = s.Provider.MoreRecords(ctx) })
 	wait.Wait()
 	l.Records = append(l.Records, further...)
 	if given != nil {
@@ -100,6 +102,8 @@ func (s *Server) explainDevice(ctx context.Context, w http.ResponseWriter, asked
 	}
 	if zones != nil {
 		l.Unread = sentence(zones.Error())
+	} else if len(silent) > 0 {
+		l.Partly = strings.Join(slices.Sorted(maps.Keys(silent)), ", ")
 	}
 	device, _, err := l.Find(asked)
 	if err != nil {

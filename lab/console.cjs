@@ -309,11 +309,14 @@ async function run(){
    await page.getByText('Plan address space',{exact:true}).click()
    await page.getByLabel('Address block',{exact:true}).fill('192.0.2.0/25')
    // The new list comes while this person is typing.
-   s.answers.changes=()=>sleep(1500,s.work)
+   let release
+   const arrives=new Promise(done=>{release=done})
+   s.answers.changes=()=>arrives.then(()=>s.work)
    await page.locator('#change-dev-1').getByRole('button',{name:'Approve this revision'}).click()
    await reason.evaluate(x=>{x.dataset.first='yes'})
    await reason.pressSequentially('Wrong floor')
    assert.equal(await reason.getAttribute('data-first'),'yes')
+   release()
    await page.locator('#change-dev-1 > summary').filter({hasText:'approved'}).waitFor()
    assert.equal(await reason.getAttribute('data-first'),null)
    assert.equal(await reason.inputValue(),'Wrong floor')
@@ -419,6 +422,23 @@ async function run(){
    assert.equal(s.calls.filter(c=>c.name==='records').at(-1).body.Rows,'action,name,type,ttl,value\n"set","pool","DHCP","","192.0.2.100 - 192.0.2.149"')
    assert.match(await page.locator('#records-hint').innerText(),/looks after example\.com\., example\.net\.\. Write names there in full, such as www\.example\.com\.[\s\S]*the type ACCESS[\s\S]*the type FORWARD[\s\S]*the DHCP settings/)
   })
+
+  for(const updates of [false,true]){
+   const pair=server('requester'),alone=pair.answers.inventory
+   pair.answers.inventory=()=>{
+    const out=alone(),ha=(Member,Partner,Role,Serves)=>({Member,Partner,Mode:'hot-standby',Role,State:'hot-standby',LastState:'ready',InTouch:true,Serves})
+    const network={...out.Snapshot.Network,HA:ha('kea1','kea2','primary',['kea1'])}
+    out.Snapshot.Network=network
+    out.Snapshot.Peer={...(updates?{Updates:true}:{}),Source:pair.source('Kea peer'),Network:{...network,HA:ha('kea2','kea1','standby',[])}}
+    return out
+   }
+   await test(updates?'two DHCP servers that change together take requests':'two DHCP servers that are only read take no requests',pair,async page=>{
+    assert.match(await page.locator('#pair-status').innerText(),/Both servers have the same settings/)
+    assert.match(await page.locator('#pair-members').innerText(),/kea1\s+primary\s+hot-standby\s+ready\s+kea1\s+\d+\s+kea2\s+standby\s+hot-standby\s+ready\s+Nobody/)
+    assert.match(await page.locator('#pair-changes').innerText(),updates?/While one of them takes it, the other one answers all devices/:/zonectl only reads these two servers/)
+    assert.equal(await page.locator('#request-panel').isVisible(),updates)
+   })
+  }
 
   const wide=server('approver')
   Object.assign(wide.user,{Networks:true,IPv6:true,Signing:true,Views:true,Validation:true,Templates:[{Name:'Printer',Owner:'Facilities',Reason:'New',Days:30}]})

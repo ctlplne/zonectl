@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"zonectl/internal/ddi"
+	"zonectl/internal/provider"
 	"zonectl/internal/store"
 )
 
@@ -86,7 +87,9 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			if frozen, err = note.older(t); err != nil || frozen != "" {
 				return err
 			}
-			snap = s.Provider.Collect(ctx, []ddi.Assignment{p.Claim})
+			if snap, err = s.aside(t, s.Provider.Collect(ctx, []ddi.Assignment{p.Claim}), id); err != nil {
+				return err
+			}
 			now := time.Now()
 			switch action {
 			case "/v1/retire":
@@ -168,6 +171,9 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			case "persisting-retirement":
 				if n == 3 {
 					dispatch = "persist-removal"
+				} else if n == 2 {
+					// Kea started again before it had kept the removal.
+					dispatch, turn = "remove-reservation", snap.Turn(ddi.Unreserved(p.Claim))
 				}
 			case "removed":
 				if n != 3 {
@@ -217,7 +223,10 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 		case "remove-PTR":
 			e = writer.Withdraw(ctx, job.Plan.Retirement.Reverse)
 		case "remove-reservation":
-			e = writer.At(turn).Unreserve(ctx, job.Plan, turn.Digest)
+			var side provider.Config
+			if side, e = writer.At(ctx, turn); e == nil {
+				e = side.Unreserve(ctx, job.Plan, turn.Digest)
+			}
 		case "persist-removal":
 			e = writer.Persist(ctx)
 		default:

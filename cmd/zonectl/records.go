@@ -98,6 +98,14 @@ func (s *Server) readRecords(ctx context.Context) (recordState, error) {
 			st.rules.Servers = append(st.rules.Servers, at.Addr().String())
 		}
 	}
+	st.rules.Homes = map[string][]string{}
+	for _, zone := range append([]string{p.Scope.Zone, p.Scope.Reverse}, p.MoreNames()...) {
+		for _, server := range p.Servers(zone) {
+			if server.Role != "resolver" {
+				st.rules.Homes[zone] = append(st.rules.Homes[zone], server.Address)
+			}
+		}
+	}
 	err := s.DB.Do(ctx, false, func(t *store.Tx) error {
 		work, e := s.work(t)
 		if e != nil {
@@ -150,7 +158,7 @@ func (s *Server) readRecords(ctx context.Context) (recordState, error) {
 	wait.Wait()
 	st.rules.Records = slices.Concat(st.rules.Records, further, settings.Records)
 	maps.Copy(st.rules.Unread, settings.Problems)
-	st.rules.DHCP, st.rules.Own = settings.DHCP, ddi.Forwarded(st.changes)
+	st.rules.DHCP, st.rules.Own, st.rules.Self = settings.DHCP, ddi.Forwarded(st.changes), settings.Listens
 	st.rules.DHCP.Delegated = s.Delegated
 	return st, err
 }
@@ -479,7 +487,12 @@ func (s *Server) askRecords(ctx context.Context, u User, a recordAsk) (out recor
 	if bad != nil {
 		return out, sentence(bad.Error()), nil
 	}
-	c.Views = slices.Concat(s.besides(c, st.changes), s.disturbed(ctx, st, c.Sets), st.rules.Completed(a.steps))
+	// Both are lists in every answer, also if there is nothing to say.
+	c.Notes = append([]string{}, c.Notes...)
+	c.Views = append([]string{}, slices.Concat(s.besides(c, st.changes), s.disturbed(ctx, st, c.Sets), st.rules.Completed(a.steps))...)
+	if text := st.rules.Blind(c.Sets); text != "" {
+		c.Views = append(c.Views, text)
+	}
 	if action == "preview" {
 		c.Proposed = time.Now().UTC()
 		c.Views = append(c.Views, s.otherViews(ctx, namesOf(c))...)
@@ -601,11 +614,11 @@ func (s *Server) decideRecords(ctx context.Context, u User, action, id, revision
 	if problem != "" {
 		return out, problem, nil
 	}
+	if half := st.rules.Partly(c); half != "" && action == "cancel" {
+		return out, half + ". Publish this change again, which finishes it. Or set it back there by hand, and cancel then.", nil
+	}
 	// A request that wrote nothing can be cancelled without looking at any server.
 	if e := st.rules.Known(c.Sets); e != nil && (action == "approve" || c.Sent != nil) {
-		if action == "cancel" && st.rules.During(c).Known(c.Sets) == nil {
-			return out, "One server of the DHCP pair has this change already. Publish it again, so that the other one gets it as well. Or set it back there by hand first.", nil
-		}
 		return out, sentence(e.Error()), nil
 	}
 	left, changed := ddi.Remaining(c.Sets, st.rules.Records)
@@ -688,8 +701,10 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 			return "", err
 		}
 		// Keys can change after the approval, so ask again before the write.
+		live := st.rules // st.rules shows below what counts while this change is under way
 		if c, ok := st.change(id); ok && !c.Live() {
-			if e := st.rules.During(c).Known(c.Sets); e != nil {
+			st.rules = live.During(c)
+			if e := st.rules.Known(c.Sets); e != nil {
 				return sentence(e.Error()), nil
 			}
 			if slices.ContainsFunc(c.Sets, func(x ddi.SetChange) bool { return x.Type == ddi.DHCPType }) {
@@ -697,7 +712,7 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 					return sentence(e.Error()) + " Nothing more was written.", nil
 				}
 			}
-			if left, e := ddi.Remaining(c.Sets, st.rules.Records); e == nil && len(left) > 0 {
+			if left, e := live.Left(c); e == nil && len(left) > 0 {
 				if e = s.fits(ctx, st.rules, left); e != nil {
 					return sentence(e.Error()), nil
 				}
@@ -741,7 +756,7 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 				problem = endPassed
 				return nil
 			}
-			left, changed := ddi.Remaining(c.Sets, st.rules.Records)
+			left, changed := live.Left(c)
 			if c.Prolongs != "" && (changed != nil || len(left) > 0 || !prolongs(list, c)) {
 				problem = tooLate
 				return nil
@@ -766,7 +781,7 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 				done = true
 				return t.Append(actor, "record-published", "record-published/"+id, ddi.RecordChange{ID: id, Revision: revision, CacheUntil: &until})
 			}
-			if len(left) == len(c.Sets) {
+			if len(left) == len(c.Sets) && live.Partly(c) == "" {
 				// Nothing was written yet, so a freeze or a new conflict still stops it.
 				if problem, e = blocked(t, time.Now()); e != nil || problem != "" {
 					return e
@@ -787,8 +802,11 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 			}
 			sets := []string{}
 			where := ""
-			if d := st.rules.DHCP; left[0].Type == ddi.DHCPType && len(d.Pair) == 2 {
-				where = " at " + d.Pair[min(len(d.Apart), 1)]
+			if d := live.DHCP; left[0].Type == ddi.DHCPType && len(d.Pair) == 2 {
+				// The second server comes first, unless it is the one that has them.
+				first, e := ddi.Remaining(c.Sets, st.rules.Records)
+				lacks := e == nil && slices.ContainsFunc(first, dhcp)
+				where = " at " + d.Pair[map[bool]int{true: 1}[len(d.Apart) > 0 && lacks]]
 			}
 			for _, x := range left {
 				if x.Zone == left[0].Zone {
@@ -832,7 +850,12 @@ func (s *Server) publishRecords(ctx context.Context, id, revision, actor string)
 			if next[0].Type == ddi.ForwardType {
 				return ddi.Sentence(who+" refused this step") + " " + sentence(no.Reason), nil
 			}
-			return ddi.Sentence(who+" refused this step and stored nothing of it") + " " + sentence(no.Reason), nil
+			if !ddi.Setting(next[0].Type) {
+				who += " refused this step in the zone " + next[0].Zone
+			} else {
+				who += " refused this step"
+			}
+			return ddi.Sentence(who+" and stored nothing of it") + " " + sentence(no.Reason), nil
 		case errors.Is(err, provider.ErrPrerequisite):
 			return "Someone else made a change at this moment. Nothing was overwritten. Repeat the step, which compares again first.", nil
 		case err != nil:

@@ -70,6 +70,15 @@ func startPair(t *testing.T, mode string, away time.Duration) *standin.KeaPair {
 	return p
 }
 
+func sideOf(t *testing.T, c Config, turn ddi.Turn) Config {
+	t.Helper()
+	side, err := c.At(t.Context(), turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return side
+}
+
 func reserved(p *standin.KeaPair, x *standin.KeaServer, address string) bool {
 	return slices.ContainsFunc(p.Subnet(x)["reservations"].([]any), func(r any) bool { return r.(map[string]any)["ip-address"] == address })
 }
@@ -99,7 +108,7 @@ func TestReservationOnAPair(t *testing.T) {
 					t.Fatal(err)
 				}
 				turn := read().Turn(ddi.Reserved(a))
-				if err := site.At(turn).Reserve(ctx, a, turn.Digest); err != nil {
+				if err := sideOf(t, site, turn).Reserve(ctx, a, turn.Digest); err != nil {
 					t.Fatal(turn, err)
 				}
 				return p.Steps()
@@ -137,7 +146,7 @@ func TestReservationOnAPair(t *testing.T) {
 					t.Fatal(err)
 				}
 				turn := read().Turn(ddi.Unreserved(a))
-				if err := site.At(turn).Unreserve(ctx, plan, turn.Digest); err != nil {
+				if err := sideOf(t, site, turn).Unreserve(ctx, plan, turn.Digest); err != nil {
 					t.Fatal(turn, err)
 				}
 			}
@@ -166,7 +175,7 @@ func TestPairThatIsNotReady(t *testing.T) {
 	t.Run("the other server refuses", func(t *testing.T) {
 		p, site, turn := begin(t)
 		p.Refused(p.First, "config-test", "no space")
-		if err := site.At(turn).Reserve(t.Context(), a, turn.Digest); err == nil || !strings.Contains(err.Error(), "nothing was written") || strings.Contains(p.Steps(), "config-set") {
+		if err := sideOf(t, site, turn).Reserve(t.Context(), a, turn.Digest); err == nil || !strings.Contains(err.Error(), "nothing was written") || strings.Contains(p.Steps(), "config-set") {
 			t.Fatal(err)
 		}
 	})
@@ -177,7 +186,7 @@ func TestPairThatIsNotReady(t *testing.T) {
 		if err := site.Joined(t.Context()); err == nil || !strings.Contains(err.Error(), "kea1 is in the state partner-down") || time.Since(start) > pairSilence {
 			t.Fatal("waited for something that no heartbeat brings", err)
 		}
-		if err := site.At(turn).Reserve(t.Context(), a, turn.Digest); err == nil || strings.Contains(p.Steps(), "config-set") {
+		if err := sideOf(t, site, turn).Reserve(t.Context(), a, turn.Digest); err == nil || strings.Contains(p.Steps(), "config-set") {
 			t.Fatal("changed a pair outside normal operation", err)
 		}
 	})
@@ -210,6 +219,18 @@ func TestPairThatIsNotReady(t *testing.T) {
 			t.Fatal(got)
 		}
 	})
+	t.Run("a server of another pair", func(t *testing.T) {
+		p, site, _ := begin(t)
+		other := startPair(t, "load-balancing", 0)
+		site.PeerSocket = other.Second.Socket
+		network, _ := site.Network(t.Context())
+		if err := site.Joined(t.Context()); err == nil || !strings.Contains(err.Error(), "not the two servers of one pair") {
+			t.Fatal(err)
+		}
+		if err := site.Reserve(t.Context(), a, network.ConfigDigest); err == nil || strings.Contains(p.Steps(), "config-set") {
+			t.Fatal("changed a server without its partner", err)
+		}
+	})
 	t.Run("a silent server", func(t *testing.T) {
 		_, site, _ := begin(t)
 		site.PeerSocket += "x"
@@ -225,4 +246,114 @@ func TestPairThatIsNotReady(t *testing.T) {
 			t.Fatal(server.Fixed, err)
 		}
 	})
+}
+
+// A server can need longer than one step waits, or its answer can get lost. Its
+// devices then keep their substitute until it is back.
+func TestTakeoverLastsUntilTheServerIsBack(t *testing.T) {
+	a := ddi.Assignment{Address: "192.0.2.50", Device: "02:00:00:00:00:07", Name: "printer.lab.test."}
+	begin := func(t *testing.T, away time.Duration) (*standin.KeaPair, Config, string) {
+		p := startPair(t, "hot-standby", away)
+		site := keaSite(p.First.Socket)
+		site.PeerSocket, site.pairManaged = p.Second.Socket, true
+		network, err := site.Network(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, site, network.ConfigDigest
+	}
+	ended := func(t *testing.T, p *standin.KeaPair) {
+		t.Helper()
+		for range 100 {
+			if state, _ := p.Now(p.First); state == p.Mode {
+				if _, serves := p.Now(p.Second); len(serves) == 0 {
+					break
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if _, serves := p.Now(p.Second); len(serves) > 0 || len(p.Unanswered) > 0 {
+			t.Fatal("both servers answer the same devices, or nobody did for a while", serves, p.Unanswered)
+		}
+	}
+	t.Run("it is slow", func(t *testing.T) {
+		before := pairWait
+		pairWait = 300 * time.Millisecond
+		defer func() { pairWait = before }()
+		p, site, digest := begin(t, 1500*time.Millisecond)
+		err := site.Reserve(t.Context(), a, digest)
+		if err == nil || !strings.Contains(err.Error(), "kea1 has not joined its pair again") || !strings.Contains(err.Error(), "Until then, kea2 answers its devices") {
+			t.Fatal(err)
+		}
+		if _, serves := p.Now(p.Second); !slices.Equal(serves, []string{"kea1"}) {
+			t.Fatal("nobody answers the devices of kea1", serves)
+		}
+		ended(t, p)
+	})
+	t.Run("its answer is lost", func(t *testing.T) {
+		p, site, digest := begin(t, 300*time.Millisecond)
+		p.Dropped(p.First, "config-set", true)
+		if err := site.Reserve(t.Context(), a, digest); err == nil || !strings.Contains(err.Error(), "at kea1: incomplete Kea reply") || !reserved(p, p.First, a.Address) {
+			t.Fatal(err)
+		}
+		ended(t, p)
+	})
+	t.Run("the substitute does not go", func(t *testing.T) {
+		p, site, digest := begin(t, 100*time.Millisecond)
+		p.Refused(p.First, "config-set", "no space")
+		p.Only(p.Second, "ha-scopes", 1)
+		// Both problems count: the change failed, and the takeover goes on.
+		if err := site.Reserve(t.Context(), a, digest); err == nil || !strings.Contains(err.Error(), "no space") || !strings.Contains(err.Error(), "kea2 still answers the devices of kea1") {
+			t.Fatal(err)
+		}
+	})
+	t.Run("an older takeover does not end a newer one", func(t *testing.T) {
+		c := &counter{n: map[string]int{}}
+		old := c.begin("s")
+		now := c.begin("s")
+		if !c.end("s", old, func() bool { t.Error("ended the newer one"); return true }) || c.end("s", now, func() bool { return false }) || !c.end("s", now, func() bool { return true }) {
+			t.Error("the count is wrong")
+		}
+	})
+	t.Run("the sockets for writing stand in another order", func(t *testing.T) {
+		p, site, _ := begin(t, 100*time.Millisecond)
+		peer, err := site.partner().Network(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer := site.partner()
+		if err := sideOf(t, writer, ddi.Turn{Server: "kea2", Peer: true, Digest: peer.ConfigDigest}).Reserve(t.Context(), a, peer.ConfigDigest); err != nil || !reserved(p, p.Second, a.Address) || reserved(p, p.First, a.Address) {
+			t.Fatal(err)
+		}
+		if _, err := writer.At(t.Context(), ddi.Turn{Server: "kea9"}); err == nil || !strings.Contains(err.Error(), "no write socket in Execution leads to the DHCP server kea9") {
+			t.Fatal(err)
+		}
+	})
+	t.Run("somebody was quicker", func(t *testing.T) {
+		p, site, _ := begin(t, 100*time.Millisecond)
+		raw, digest, err := site.edited(t.Context(), func(map[string]any) error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Subnet(p.First)["user-context"] = map[string]any{"by": "hand"}
+		if err := site.setConfig(t.Context(), raw, digest); !errors.Is(err, ddi.ErrDrift) || strings.Contains(p.Steps(), "config-set") {
+			t.Fatal("overwrote an edit that was made after the reading", err)
+		}
+	})
+}
+
+// From version 2.4 on, Kea adds a hash of its whole configuration. An approval must
+// survive that zonectl itself or the owner of another subnet changes it.
+func TestHashOfTheConfiguration(t *testing.T) {
+	digest := func(hash string) ddi.DHCP {
+		socket, _ := keaStub(t, strings.Replace(sharedKea, `{"Dhcp4":{`, `{"hash":"`+hash+`","Dhcp4":{`, 1))
+		d, err := keaSite(socket).Network(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	if a, b := digest("A1"), digest("B2"); a.SettingsDigest != b.SettingsDigest || a.ConfigDigest == b.ConfigDigest {
+		t.Error("the hash decides about the settings of the subnet, or a write does not notice another configuration")
+	}
 }

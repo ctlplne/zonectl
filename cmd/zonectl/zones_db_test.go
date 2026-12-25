@@ -82,12 +82,26 @@ func TestFurtherZoneLifecycle(t *testing.T) {
 	if !strings.Contains(bundle, `"Zones":[{`) || !strings.Contains(bundle, `"Zone":"example.com."`) {
 		t.Fatal("the export lacks the further zone")
 	}
+	// A zone that leaves the configuration looks as if its records were gone.
+	gone := b.askRecords("developer", "rec-more-04", "action,name,type\ndelete,www.example.com,A")
+	b.records("reviewer", step("approve", gone))
+	zones := b.Provider.Zones
+	b.Provider.Zones = nil
+	contains(t, b.do("netops", "records", step("apply", gone), 409, nil), "The site configuration does not name the zone example.com. any more. Add it again before you go on with this change.")
+	if x := b.recordList("netops").Requests[0]; x.State != "approved" || b.at("example.com.", "www.example.com.", "A") == "" {
+		t.Fatalf("a removal counts as done without any write: %+v", x)
+	}
+	b.records("reviewer", step("cancel", gone))
+	b.Provider.Zones = zones
 	// While the further zone is away, the zone of the site goes on.
 	b.cloud.Set(func(s *standin.Server) { delete(s.Zones, "ZMORE") })
 	if r := b.zone("client", ""); len(r.Problems) != 1 || !strings.HasPrefix(r.Problems[0], "The zone example.com. could not be read.") {
 		t.Fatalf("%+v", r.Problems)
 	}
 	contains(t, b.do("developer", "records", preview("name,type,value\nshop.example.com,A,198.51.100.21"), 409, nil), "he zone example.com. cannot be read now")
+	if x := b.records("developer", preview("action,name,type\ndelete,intranet,CNAME")); !slices.Contains(x.Views, "Records that lead to these names could stand in example.com., which cannot be read now.") {
+		t.Fatalf("nobody is told that a zone could not be searched: %q", x.Views)
+	}
 	d := b.askRecords("developer", "rec-more-02", "name,type,value\nshop,A,192.0.2.80")
 	b.records("reviewer", step("approve", d))
 	if d = b.records("netops", step("apply", d)); d.State != "verified" {
@@ -118,6 +132,12 @@ func TestRecordsLeaveDevicesOfOtherSitesAlone(t *testing.T) {
 	if _, err := newEstate([]*Server{b.Server, annex}); err == nil || !strings.Contains(err.Error(), "both name the zone example.com. Leave it out of Zones at one of them") {
 		t.Error(err)
 	}
+	// Another routing domain has other addresses, but the same names.
+	annex.Provider.Scope.Domain = "guests"
+	if _, err := newEstate([]*Server{b.Server, annex}); err == nil {
+		t.Error("two sites look after one zone, because their routing domains differ")
+	}
+	annex.Provider.Scope.Domain = b.Provider.Scope.Domain
 	annex.Provider.Zones = []provider.MoreZone{{Name: b.Provider.Scope.Reverse, ID: "ZREVERSE"}}
 	if _, err := newEstate([]*Server{b.Server, annex}); err == nil || !strings.Contains(err.Error(), "both name the zone") {
 		t.Error(err)

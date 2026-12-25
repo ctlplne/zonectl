@@ -123,11 +123,17 @@ cp -p /var/lib/kea/kea-leases4.csv /root/leases; test "$(wc -l </root/leases)" =
 echo '192.0.2.7,02:00:00:00:00:11,,900,1798204539,1,0,0,,0,' >>/var/lib/kea/kea-leases4.csv
 refused 'Kea has given out addresses already' /root/office/server setup
 cp -p /root/leases /var/lib/kea/kea-leases4.csv
+echo 'forward-zones=corp.example=10.0.0.1' >/etc/powerdns/recursor.d/corp.conf
+refused 'recursor.d/corp.conf holds settings of somebody' /root/office/server setup
+rm /etc/powerdns/recursor.d/corp.conf
+cp -p /etc/powerdns/pdns.conf /root/kept; echo 'launch=gmysql' >>/etc/powerdns/pdns.conf
+refused 'Someone has changed /etc/powerdns/pdns.conf' /root/office/server setup
+cp -p /root/kept /etc/powerdns/pdns.conf
 sed -i 's/"valid-lifetime": 900/"valid-lifetime": "long"/' /root/office/files/etc/kea/kea-dhcp4.conf
 refused 'Kea refuses this configuration' /root/office/server setup
 sed -i 's/"valid-lifetime": "long"/"valid-lifetime": 900/' /root/office/files/etc/kea/kea-dhcp4.conf
 test "$before" = "$(find /etc /var/lib/kea /var/lib/powerdns -type f -exec md5sum {} + 2>/dev/null | sort | md5sum)"
-echo 'PASS the setup refused a wrong address, a configuration and leases of somebody else, and a wrong setting, and changed nothing'
+echo 'PASS the setup refused a wrong address, a resolver, a name server, a configuration and leases of somebody else, and a wrong setting, and changed nothing'
 begin=$(date +%s)
 /root/office/server setup >/root/out 2>&1 || { cat /root/out; exit 1; }
 cat /root/out
@@ -209,6 +215,12 @@ docker exec -i "$server" sh -es <<'INNER'
 pdns(){ runuser -u pdns -- pdnsutil "$@" >/dev/null 2>&1; }
 pdns create-zone corp.example ns.corp.example; pdns add-record corp.example files A 60 198.51.100.7
 systemctl restart pdns
+# The resolver itself tells at which addresses it answers.
+for own in 127.0.0.1 192.0.2.10 2001:db8:7::10; do
+ printf 'name,type,value\nx.example,FORWARD,resolver %s\n' "$own" >/root/loop.csv
+ if as requester record check /root/loop.csv >/root/out 2>&1; then echo "accepted a resolver that asks itself at $own"; exit 1; fi
+ grep -q 'the resolver would ask itself at\|The resolver would ask itself at' /root/out || { cat /root/out; exit 1; }
+done
 printf 'action,name,type,value\nset,corp.example,FORWARD,authority 127.0.0.1:5300\nadd,resolver,ACCESS,198.51.100.0/24\nset,ntp-servers,DHCP,192.0.2.5\n' >/root/more.csv
 revision(){ zonectl record list | sed 's/.*"ID":"rec-more-01","Revision":"\([0-9a-f]*\)".*/\1/'; }
 as requester record ask rec-more-01 'Second office' /root/more.csv >/root/out || { cat /root/out; exit 1; }

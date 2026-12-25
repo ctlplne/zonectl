@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"zonectl/internal/ddi"
@@ -45,14 +46,16 @@ type haReport struct {
 // Kea leaves its pair when it takes new settings, and joins it again with its
 // next heartbeat. A change of both servers waits for that twice.
 const (
-	pairWait     = 25 * time.Second
 	pairSilence  = 5 * time.Second // a server that takes new settings answers again sooner
 	pairLook     = 100 * time.Millisecond
-	maxHeartbeat = 15000 // milliseconds
-	heartbeat    = 10000 // what Kea uses if nothing is set
+	pairReturn   = 15 * time.Minute // for one that has very many leases to copy
+	maxHeartbeat = 15000            // milliseconds
+	heartbeat    = 10000            // what Kea uses if nothing is set
 )
 
 var (
+	pairWait = 25 * time.Second // shorter in tests
+
 	errPair = errors.New("expected one configured pair in the mode hot-standby or load-balancing, with matching status")
 	// ErrPairGrant tells an administrator what a change of a pair needs.
 	ErrPairGrant = errors.New("a redundant pair of DHCP servers needs the write sockets of both. Name PeerSocket in Provider and in Execution")
@@ -128,12 +131,22 @@ func (c Config) partner() Config {
 	return c
 }
 
-// At turns to the server at which a change goes on.
-func (c Config) At(t ddi.Turn) Config {
-	if t.Peer {
-		return c.partner()
+// At turns to the server at which a change goes on. The sockets for writing can be
+// named in another order than those for reading, so the name of the server counts.
+func (c Config) At(ctx context.Context, t ddi.Turn) (Config, error) {
+	if t.Server == "" {
+		return c, nil
 	}
-	return c
+	for _, side := range []Config{c, c.partner()} {
+		s, err := side.member(ctx)
+		if err != nil {
+			return c, err
+		}
+		if s.Member == t.Server {
+			return side, nil
+		}
+	}
+	return c, fmt.Errorf("no write socket in Execution leads to the DHCP server %s, which Provider names", t.Server)
 }
 
 func (c Config) peer(ctx context.Context) *ddi.KeaPeer {
@@ -191,7 +204,7 @@ func (c Config) Joined(ctx context.Context) error {
 				side = c.partner()
 			}
 			if err := side.serve(ctx, duty); err != nil {
-				return fmt.Errorf("%s does not answer the right devices, and zonectl could not correct that. %w", s.Member, err)
+				return fmt.Errorf("the DHCP server %s does not answer the right devices, and zonectl could not correct that. %w", s.Member, err)
 			}
 		}
 	}
@@ -242,6 +255,9 @@ func (c Config) Settled(ctx context.Context) ([]*ddi.KeaStatus, error) {
 // together says why two servers are no working pair now, and whether waiting for
 // the next heartbeat can help.
 func together(a, b *ddi.KeaStatus) (why error, wait bool) {
+	if a.Member != b.Partner || b.Member != a.Partner || a.Mode != b.Mode || a.Role == b.Role {
+		return fmt.Errorf("the DHCP servers %s and %s are not the two servers of one pair", a.Member, b.Member), false
+	}
 	if a.AtWork() && b.AtWork() {
 		return nil, false
 	}
@@ -256,10 +272,33 @@ func together(a, b *ddi.KeaStatus) (why error, wait bool) {
 	return errors.New(text), wait
 }
 
+// takeovers counts how often a server began to answer for its partner, so that the
+// late end of one takeover never ends the next one.
+var takeovers = &counter{n: map[string]int{}}
+
+type counter struct {
+	sync.Mutex
+	n map[string]int
+}
+
+func (c *counter) begin(socket string) int {
+	c.Lock()
+	defer c.Unlock()
+	c.n[socket]++
+	return c.n[socket]
+}
+
+// end tells whether a takeover is over, by itself or because a newer one began.
+func (c *counter) end(socket string, mine int, try func() bool) bool {
+	c.Lock()
+	defer c.Unlock()
+	return c.n[socket] != mine || try()
+}
+
 // covered lets the partner answer the devices of this server while it takes new
 // settings. Kea then leaves its pair until the next heartbeat, and until then
 // nobody else would answer them.
-func (c Config) covered(ctx context.Context, write func() error) (err error) {
+func (c Config) covered(ctx context.Context, write func() error) error {
 	if c.PeerSocket == "" {
 		return write()
 	}
@@ -279,20 +318,50 @@ func (c Config) covered(ctx context.Context, write func() error) (err error) {
 		// Nobody waits for the standby. The next step looks for it.
 		return at(own.Member, write())
 	}
+	mine := takeovers.begin(partner.Socket)
 	if err = partner.serve(ctx, append(own.Duty(), other.Duty()...)); err != nil {
-		return fmt.Errorf("%s cannot answer in the place of %s, so nothing was changed there. %w", other.Member, own.Member, err)
+		return fmt.Errorf("the DHCP server %s cannot answer in the place of %s, so nothing was changed there. %w", other.Member, own.Member, err)
 	}
-	defer func() {
-		end, cancel := context.WithTimeout(context.WithoutCancel(ctx), pairSilence)
-		defer cancel()
-		if e := partner.serve(end, other.Duty()); e != nil && err == nil {
-			err = fmt.Errorf("%s still answers the devices of %s as well. Repeat the step, which ends this. %w", other.Member, own.Member, e)
+	err = at(own.Member, write())
+	// Whatever it answered, its devices need somebody until it is seen at work.
+	if away := c.back(ctx, *own); away != nil {
+		go c.uncover(mine, *own, *other)
+		text := fmt.Sprintf("Until then, %s answers its devices", other.Member)
+		if err != nil {
+			return fmt.Errorf("%w. %s. %s", err, ddi.Sentence(away.Error()), text)
 		}
-	}()
-	if err = write(); err != nil {
-		return at(own.Member, err)
+		return fmt.Errorf("%w. %s", away, text)
 	}
-	return c.back(ctx, *own)
+	end, cancel := context.WithTimeout(context.WithoutCancel(ctx), pairSilence)
+	defer cancel()
+	if e := partner.serve(end, other.Duty()); e != nil {
+		text := fmt.Sprintf("the DHCP server %s still answers the devices of %s as well. Repeat the step, which ends this", other.Member, own.Member)
+		if err != nil {
+			return fmt.Errorf("%w. %s", err, ddi.Sentence(text+". "+e.Error()))
+		}
+		return fmt.Errorf("%s. %w", text, e)
+	}
+	return err
+}
+
+// uncover ends the takeover once a server is back that took too long. If zonectl
+// ends before, the next change does it, and until then a finding tells of it.
+func (c Config) uncover(mine int, own, other ddi.KeaStatus) {
+	ctx, cancel := context.WithTimeout(context.Background(), pairReturn)
+	defer cancel()
+	partner := c.partner()
+	for {
+		if takeovers.end(partner.Socket, mine, func() bool {
+			return c.ask(ctx, &own) == nil && own.State == own.Mode && partner.serve(ctx, other.Duty()) == nil
+		}) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // back waits until this server has joined its pair again. From then on it
@@ -303,14 +372,14 @@ func (c Config) back(ctx context.Context, s ddi.KeaStatus) error {
 	begin := time.Now()
 	for {
 		err := c.ask(ctx, &s)
-		switch {
-		case err == nil && s.State == s.Mode:
+		if err == nil && s.State == s.Mode {
 			return nil
-		case err == nil:
-			err = fmt.Errorf("%s took the change, but has not joined its pair again after %s. It is in the state %s. Repeat the step, which waits again", s.Member, time.Since(begin).Round(time.Second), s.State)
-		case time.Since(begin) > pairSilence:
-			return at(s.Member, err)
 		}
+		state := "It is in the state " + s.State
+		if err != nil {
+			state = "It gives no answer now"
+		}
+		err = fmt.Errorf("the DHCP server %s has not joined its pair again after %s. %s. Repeat the step, which waits again", s.Member, time.Since(begin).Round(time.Second), state)
 		select {
 		case <-ctx.Done():
 			return err

@@ -89,7 +89,7 @@ if docker inspect --type container "$bind" >/dev/null 2>&1; then
  phase "$server" narrow <<'INNER'
 . /run/records-lib.sh
 # The update key may only write addresses and text so far.
-refused 'refused this step and stored nothing of it. BIND 9 answered REFUSED' zonectl record publish rec-office-01 "$(revision rec-office-01)"
+refused 'refused this step in the zone .* and stored nothing of it. BIND 9 answered REFUSED' zonectl record publish rec-office-01 "$(revision rec-office-01)"
 zonectl record list | jq -e '.Requests[0]|.State=="refused" and (.May|index("apply")!=null)' >/dev/null
 sets | cmp /run/before -
 INNER

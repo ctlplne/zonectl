@@ -353,8 +353,14 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	if len(s.Network.Classes) > 0 {
 		add(Assignment{}, s.DHCPSource()+" subnet", "Client classes can add options for some devices.", "Confirm the actual options on a client.")
 	}
-	for _, r := range s.Network.Restricts {
-		add(Assignment{}, s.DHCPSource()+" subnet", r+". Device changes are blocked.", "A reserved device might not get its address. Change this at "+s.DHCPSource()+", or keep managing the subnet there.")
+	blocked := map[string]bool{}
+	for i, d := range s.networks() {
+		for _, r := range d.Restricts {
+			if source := []string{s.DHCPSource() + " subnet", "Kea peer"}[i]; !blocked[r] {
+				blocked[r] = true
+				add(Assignment{}, source, r+". Device changes are blocked.", "A reserved device might not get its address. Change this at "+s.DHCPSource()+", or keep managing the subnet there.")
+			}
+		}
 	}
 	if len(s.Network.Relays) > 0 {
 		add(Assignment{}, s.DHCPSource()+" subnet", "Clients reach this subnet through a relay.", s.DHCPSource()+" cannot show whether the relay works. Verify each change with a client on the far side of the relay.")

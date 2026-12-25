@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -45,7 +46,7 @@ func (a *KeaAccess) validate(sockets ...string) error {
 		return errors.New("Kea needs CertificateFile and KeyFile together")
 	}
 	for _, s := range sockets {
-		if strings.HasPrefix(s, "https:") && a.LoginFile == "" && a.KeyFile == "" {
+		if u, err := url.Parse(s); err == nil && u.Scheme == "https" && a.LoginFile == "" && a.KeyFile == "" {
 			return errors.New("a DHCP server at " + s + " needs a login or a client certificate. Name LoginFile, or CertificateFile and KeyFile, in Kea")
 		}
 	}
@@ -63,21 +64,29 @@ const maxServerReply = 64 << 20
 var (
 	keaPause     = 4 * time.Second
 	maxReplyTime = 15 * time.Second
+	// With a new configuration, Kea reads all its leases again before it answers.
+	newConfigTime = 35 * time.Second
 )
+
+// keaRefusal is the answer of a Kea that understood a command and rejected it.
+type keaRefusal struct{ command, reason string }
+
+func (r keaRefusal) Error() string { return "Kea refused " + r.command + ": " + r.reason }
 
 // patient reads until the server pauses too long, sends too much or takes too
 // long altogether.
 type patient struct {
-	conn net.Conn
-	end  time.Time
-	size int
+	conn  net.Conn
+	pause time.Duration
+	end   time.Time
+	size  int
 }
 
 func (p *patient) Read(b []byte) (int, error) {
 	if p.size > maxServerReply {
 		return 0, io.ErrUnexpectedEOF
 	}
-	next := time.Now().Add(keaPause)
+	next := time.Now().Add(p.pause)
 	if next.After(p.end) {
 		next = p.end
 	}
@@ -107,7 +116,7 @@ func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 		return err
 	}
 	if *result.Result != 0 && !((cmd == "lease4-get-all" || cmd == "lease6-get-all") && *result.Result == 3) {
-		return fmt.Errorf("Kea refused %s: %s", cmd, shorten(cmp.Or(place.ReplaceAllString(result.Text, ""), fmt.Sprintf("result %d", *result.Result))))
+		return keaRefusal{cmd, shorten(cmp.Or(place.ReplaceAllString(result.Text, ""), fmt.Sprintf("result %d", *result.Result)))}
 	}
 	if out != nil && json.Unmarshal(result.Arguments, out) != nil {
 		return errors.New("missing Kea arguments")
@@ -117,6 +126,14 @@ func (c Config) kea(ctx context.Context, cmd string, args any, out any) error {
 
 // place is where Kea found a mistake in a command that no person has seen.
 var place = regexp.MustCompile(` ?\(?<wire>:\d+:\d+\)?`)
+
+// patience tells how long Kea may be silent, and how long an answer may take.
+func patience(msg map[string]any) (pause, whole time.Duration) {
+	if msg["command"] == "config-set" {
+		return newConfigTime, newConfigTime
+	}
+	return keaPause, maxReplyTime
+}
 
 // keaNear asks through the control socket on this machine.
 func (c Config) keaNear(ctx context.Context, msg map[string]any) (result keaResult, err error) {
@@ -129,7 +146,8 @@ func (c Config) keaNear(ctx context.Context, msg map[string]any) (result keaResu
 	if err = json.NewEncoder(conn).Encode(msg); err != nil {
 		return result, errors.New("Kea send failed")
 	}
-	reply := &patient{conn: conn, end: time.Now().Add(maxReplyTime)}
+	pause, whole := patience(msg)
+	reply := &patient{conn: conn, pause: pause, end: time.Now().Add(whole)}
 	if err = json.NewDecoder(reply).Decode(&result); reply.size > maxServerReply {
 		return result, errors.New("the Kea reply is larger than zonectl accepts")
 	}
@@ -150,7 +168,7 @@ func (c Config) keaFar(ctx context.Context, msg map[string]any) (result keaResul
 	if err != nil {
 		return result, errors.New("missing Kea certificate authority")
 	}
-	client.Timeout = maxReplyTime
+	_, client.Timeout = patience(msg)
 	if access.KeyFile != "" {
 		key, err := secret.Read(access.KeyFile)
 		if err != nil {

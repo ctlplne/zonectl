@@ -221,8 +221,8 @@ func newEstate(servers []*Server) (*Estate, error) {
 				return nil, fmt.Errorf("sites %s and %s both change the same addresses", b.Site, a.Site)
 			}
 			// One site looks after a further zone. It could not know what another one
-			// keeps there.
-			if a.Tenant == b.Tenant && a.View == b.View && a.Domain == b.Domain {
+			// keeps there. Routing domains do not matter, because names are not addresses.
+			if a.Tenant == b.Tenant && a.View == b.View {
 				for _, pair := range [][2]*Server{{s, other.Server}, {other.Server, s}} {
 					for _, zone := range pair[0].Provider.MoreNames() {
 						if pair[1].Provider.Holds(zone) {

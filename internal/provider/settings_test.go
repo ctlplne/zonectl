@@ -98,6 +98,57 @@ func must(list []ddi.Record, err error) []ddi.Record {
 
 // A Recursor that cannot load what the interface wrote would not start again, so
 // nothing of a refused change may stay there.
+// The first servers that look further arrive in two steps. If the second one fails,
+// the resolver asks them as if they held the zone. Repeating the step finishes it.
+func TestForwardingThatStopsHalfway(t *testing.T) {
+	for name, stop := range map[string]func(*recursor){"the second step fails": func(r *recursor) { r.down = "PUT" }, "the answer to the first is lost": func(r *recursor) { r.lose = true }} {
+		api := &recursor{}
+		c := resolverSite(t, api)
+		step := []ddi.SetChange{forward(".", nil, was(0, "resolver 198.51.100.7:53"))}
+		forwards(t, c)
+		stop(api)
+		var no Refusal
+		if err := c.ChangeSets(t.Context(), step); err == nil || errors.As(err, &no) {
+			t.Fatal(name, err)
+		}
+		if got := forwards(t, c)["."]; got != "authority 198.51.100.7:53" {
+			t.Fatal(name, "leaves another state than expected:", got)
+		}
+		api.mu.Lock()
+		api.down = ""
+		api.mu.Unlock()
+		if err := c.ChangeSets(t.Context(), step); err != nil || forwards(t, c)["."] != "resolver 198.51.100.7:53" {
+			t.Fatal(name, err, forwards(t, c))
+		}
+	}
+}
+
+func TestWhereAResolverAnswers(t *testing.T) {
+	api := &recursor{}
+	c := resolverSite(t, api)
+	c.Resolver, c.Authority = "192.0.2.10:53", "192.0.2.10:5300"
+	for name, x := range map[string]struct {
+		config map[string]string
+		want   []string
+	}{
+		"unknown":    {nil, []string{"192.0.2.10:53", "127.0.0.1:53", "[::1]:53"}},
+		"some":       {map[string]string{"local-address": "192.0.2.10, 127.0.0.1,2001:db8:7::10 [2001:db8::9]:5353", "local-port": "53"}, []string{"192.0.2.10:53", "127.0.0.1:53", "[2001:db8:7::10]:53", "[2001:db8::9]:5353"}},
+		"everywhere": {map[string]string{"local-address": "0.0.0.0", "local-port": "5353"}, []string{"192.0.2.10:53", "127.0.0.1:5353", "[::1]:5353", "192.0.2.10:5353"}},
+	} {
+		api.mu.Lock()
+		api.config = x.config
+		api.mu.Unlock()
+		if got := c.Settings(t.Context()).Listens; !slices.Equal(got, x.want) {
+			t.Errorf("%s: %q, want %q", name, got, x.want)
+		}
+	}
+	// The zones can have their server on another machine, with the same port.
+	c.Authority = "192.0.2.11:53"
+	if got := c.Settings(t.Context()).Listens; slices.Contains(got, "192.0.2.11:53") || slices.Contains(got, "192.0.2.11:5353") {
+		t.Error("the server of another machine counts as the resolver", got)
+	}
+}
+
 func TestForwardingThatDoesNotLoad(t *testing.T) {
 	a, b := was(0, "resolver 198.51.100.7:53"), was(0, "authority 198.51.100.8:53")
 	api := &recursor{lines: map[bool]bool{false: true}}
@@ -268,6 +319,13 @@ func TestDHCPSettingsOnAPair(t *testing.T) {
 		t.Fatal("one server refused, and the other one was changed")
 	}
 	p.Refused(p.First, "config-test", "")
+	// Silence is no refusal. Nobody knows then what the server has.
+	var no Refusal
+	p.Dropped(p.First, "config-test", true)
+	if err := c.ChangeSets(ctx, list); err == nil || errors.As(err, &no) {
+		t.Fatal("a server that gave no answer counts as one that refused", err)
+	}
+	p.Dropped(p.First, "config-test", false)
 	if err := c.Try(ctx, list); err != nil {
 		t.Fatal(err)
 	}

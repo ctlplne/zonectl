@@ -30,6 +30,9 @@ type RenumberInput struct {
 	From      RenumberSide
 	To        *RenumberSide
 	Elsewhere []Snapshot // the last saved data of other sites
+	Further   []Snapshot // records of the further zones of other sites, read now
+	// Unsearched names zones in which nobody looked for the old network.
+	Unsearched []string
 	// Allowed lists who may ask the resolver of the old site, if that is known.
 	Allowed []string
 	Hold    int64 // seconds that the old site keeps a released address
@@ -171,6 +174,7 @@ func (r rehearsal) sites() (all []Snapshot, live int) {
 	if r.in.To != nil {
 		all = append(all, r.in.To.Snapshot)
 	}
+	all = append(all, r.in.Further...)
 	return append(all, r.in.Elsewhere...), len(all)
 }
 
@@ -568,6 +572,10 @@ func (r rehearsal) timing(out *Renumbering) {
 		}
 	}
 	if len(out.Records) == 0 && out.Leases == 0 && out.elsewhere == 0 && waiting == 0 {
+		if zones := r.in.Unsearched; len(zones) > 0 {
+			add("Now", "Every device has moved, and nothing that zonectl could search names "+out.From+" any more. Look through these zones yourself, because it could not search them: "+some5(zones)+". Then remove the old network from the router, the DHCP server and the plan.")
+			return
+		}
 		add("Now", "Every device has moved, and no active lease, record or setting of another site names "+out.From+" any more. Remove the old network from the router, the DHCP server and the plan.")
 		return
 	}

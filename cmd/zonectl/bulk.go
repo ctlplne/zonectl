@@ -4,10 +4,15 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"net/http"
+	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -252,6 +257,7 @@ func (s *Server) applyAll(ctx context.Context, id, revision string, u User) (bul
 	}
 	problems := map[string]string{}
 	end := time.Now().Add(bulkTime)
+	s.reserveAll(ctx, list, u.ID)
 	failed := 0
 	for _, w := range list {
 		switch w.State {
@@ -274,4 +280,116 @@ func (s *Server) applyAll(ctx context.Context, id, revision string, u User) (bul
 		return bulkReport{}, "", err
 	}
 	return bulkOf(id, list, problems), "", nil
+}
+
+// reserveAll gives the DHCP server the reservations of a batch in one write. Each
+// new configuration takes a server the same time, for one device or a hundred,
+// and a redundant pair needs half a minute. Whatever this leaves undone is up to
+// the step of each device, which reads everything again and tells its problem.
+func (s *Server) reserveAll(ctx context.Context, list []store.Work, actor string) {
+	writer, e := s.Provider.Writer(s.Execution)
+	if e != nil {
+		return
+	}
+	lock, e := os.OpenFile(s.Execution.Lock, os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return
+	}
+	defer lock.Close()
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return
+	}
+	note := s.notesAt(s.Execution.Lock)
+	for try := range 4 { // each server of a pair once
+		if !s.Provider.CaughtUp(ctx, transferWait) || writer.Joined(ctx) != nil {
+			return
+		}
+		var ready []store.Work
+		var claims []ddi.Assignment
+		var turn ddi.Turn
+		var mark store.Mark
+		e = s.DB.Do(ctx, true, func(t *store.Tx) error {
+			if hold, err := note.older(t); err != nil || hold != "" {
+				return errStop
+			}
+			// The external address plan counts until the first write.
+			snap, held, err := s.planInputs(ctx, t, "", try == 0)
+			if err != nil {
+				return errStop
+			}
+			half, err := s.halfway(t)
+			if err != nil {
+				return err
+			}
+			now := time.Now()
+			for _, w := range list {
+				job, err := t.Work(w.Plan.ID)
+				if err != nil {
+					return err
+				}
+				p := job.Plan
+				if job.Revision != w.Revision || job.Revision != ddi.Fingerprint(p) || job.State != "approved" && job.State != "reserving" || t.RequireClaim(p) != nil {
+					continue
+				}
+				other := slices.DeleteFunc(slices.Clone(held), func(c ddi.Assignment) bool { return c.Address == p.Claim.Address && c.Device == p.Claim.Device })
+				if n, err := ddi.Progress(p, snap.Aside(others(half, p.ID)), s.Delegated, other, now); err != nil || n != 0 {
+					continue
+				}
+				if job.State == "approved" || !snap.Anywhere(ddi.Reserved(p.Claim)) {
+					if hold, err := startable(t, p.ID, now); err != nil {
+						return err
+					} else if hold != "" {
+						continue
+					}
+				}
+				ready, claims = append(ready, job), append(claims, p.Claim)
+			}
+			if len(ready) < 2 {
+				return errStop
+			}
+			turn = snap.Turn(func(d ddi.DHCP) bool {
+				return !slices.ContainsFunc(claims, func(a ddi.Assignment) bool { return !ddi.Reserved(a)(d) })
+			})
+			for i := range ready {
+				id := ready[i].Plan.ID
+				if ready[i].State == "approved" {
+					if err := t.Append(actor, "readback", rand.Text(), map[string]any{"ID": id, "Completed": 0, "Sources": snap.Sources}); err != nil {
+						return err
+					}
+					if err := t.Transition(&ready[i], actor, "reserving"); err != nil {
+						return err
+					}
+				}
+				body := intent(id, ready[i].Revision, "config-set", turn)
+				body["Together"] = strconv.Itoa(len(ready))
+				if err := t.Append(actor, "dispatch", rand.Text(), body); err != nil {
+					return err
+				}
+			}
+			mark, err = t.Mark()
+			return err
+		})
+		if e != nil || note.write(mark) != nil {
+			return
+		}
+		side, e := writer.At(ctx, turn)
+		if e == nil {
+			e = side.ReserveAll(ctx, claims, turn.Digest)
+		}
+		stored := s.DB.Do(ctx, true, func(t *store.Tx) error {
+			for _, w := range ready {
+				result := "accepted"
+				if e != nil {
+					result = "uncertain"
+				}
+				if err := t.Append(actor, result, rand.Text(), stepResult(w.Plan.ID, "config-set", turn, e)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if e != nil || stored != nil || turn.Server == "" {
+			return
+		}
+	}
 }

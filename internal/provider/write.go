@@ -170,6 +170,8 @@ func siteView(raw map[string]any, scope ddi.Scope) map[string]any {
 	}
 	view := maps.Clone(raw)
 	view[names.root] = cfg
+	// Newer Kea versions add a hash of everything, also of what others own.
+	delete(view, "hash")
 	return view
 }
 
@@ -197,8 +199,17 @@ var errMasked = errors.New("Kea hides a password in its configuration, so writin
 var (
 	// errThere means that a server is already as a change wants it.
 	errThere = errors.New("nothing is left to change here")
-	errMoved = fmt.Errorf("Kea changed after it was read. %w", ddi.ErrDrift)
+	errMoved = moved{}
 )
+
+// moved means that Kea was not as it had been read before.
+type moved struct{}
+
+func (moved) Error() string {
+	return "someone else changed Kea at this moment, so nothing was written. Repeat the step, which reads it again"
+}
+
+func (moved) Is(target error) bool { return target == ddi.ErrDrift }
 
 // edited reads the configuration of one server and changes it in memory.
 func (c Config) edited(ctx context.Context, edit func(map[string]any) error) (raw map[string]any, digest string, err error) {
@@ -244,32 +255,63 @@ func (c Config) change(ctx context.Context, expected string, edit func(map[strin
 			return fmt.Errorf("the other server of the pair does not take this change, so nothing was written. %w", err)
 		}
 	}
-	return c.covered(ctx, func() error { return c.kea(ctx, "config-set", raw, nil) })
+	return c.covered(ctx, func() error { return c.setConfig(ctx, raw, digest) })
+}
+
+// setConfig gives Kea a new configuration if it still has the one from which the
+// new one was made. The interface has no condition for that, so the exclusive grant
+// has to cover the moment in between.
+func (c Config) setConfig(ctx context.Context, raw map[string]any, digest string) error {
+	var now map[string]any
+	if err := c.kea(ctx, "config-get", nil, &now); err != nil {
+		return err
+	}
+	if ddi.Fingerprint(now) != digest {
+		return errMoved
+	}
+	return c.kea(ctx, "config-set", raw, nil)
 }
 
 // Reserve adds the reservation of one device at one server.
 func (c Config) Reserve(ctx context.Context, a ddi.Assignment, expected string) error {
+	return c.ReserveAll(ctx, []ddi.Assignment{a}, expected)
+}
+
+// ReserveAll adds the reservations that a server does not have yet, in one write.
+func (c Config) ReserveAll(ctx context.Context, list []ddi.Assignment, expected string) error {
 	return c.change(ctx, expected, func(raw map[string]any) error {
 		sub, res, err := configParts(raw, c.Scope)
 		if err != nil {
 			return err
 		}
-		name := strings.TrimSuffix(a.Name, ".")
-		entry := map[string]any{"hw-address": a.Device, "ip-address": a.Address, "hostname": name}
-		if c.Scope.V6() {
-			entry = map[string]any{"duid": a.Device, "ip-addresses": []any{a.Address}, "hostname": name}
-		}
+		known := map[[3]string]bool{}
 		for _, x := range res {
 			m, _ := x.(map[string]any)
-			there := m["hw-address"] == a.Device && m["ip-address"] == a.Address
+			device, _ := m["hw-address"].(string)
+			address, _ := m["ip-address"].(string)
 			if c.Scope.V6() {
-				there = m["duid"] == a.Device && slices.Equal(texts(m["ip-addresses"]), []string{a.Address})
+				device, _ = m["duid"].(string)
+				address = strings.Join(texts(m["ip-addresses"]), " ")
 			}
-			if there && m["hostname"] == name {
-				return errThere
-			}
+			name, _ := m["hostname"].(string)
+			known[[3]string{device, address, name}] = true
 		}
-		sub["reservations"] = append(res, entry)
+		there := len(res)
+		for _, a := range list {
+			name := strings.TrimSuffix(a.Name, ".")
+			if known[[3]string{a.Device, a.Address, name}] {
+				continue
+			}
+			entry := map[string]any{"hw-address": a.Device, "ip-address": a.Address, "hostname": name}
+			if c.Scope.V6() {
+				entry = map[string]any{"duid": a.Device, "ip-addresses": []any{a.Address}, "hostname": name}
+			}
+			res = append(res, entry)
+		}
+		if len(res) == there {
+			return errThere
+		}
+		sub["reservations"] = res
 		return nil
 	})
 }

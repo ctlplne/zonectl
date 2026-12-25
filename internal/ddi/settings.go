@@ -287,13 +287,45 @@ func Forwarded(changes []RecordChange) map[string]bool {
 	out := map[string]bool{}
 	for _, c := range sent {
 		for _, s := range c.Sets {
-			if s.Type == ForwardType {
-				out[s.Name] = s.After != nil
+			switch {
+			case s.Type != ForwardType:
+			case s.After != nil:
+				out[s.Name] = true
+			case c.Published != nil:
+				// Before that, a removal was only tried, and the servers can still be ours.
+				delete(out, s.Name)
 			}
 		}
 	}
 	return out
 }
+
+// half finds a zone for which the resolver asks the right servers, but as if they
+// held the zone themselves. That is the first of two steps to a change that lets
+// them look further. It returns -1 if there is none.
+func (c SetChange) half(records []Record) int {
+	if c.Type != ForwardType || c.After == nil {
+		return -1
+	}
+	var first []string
+	for _, v := range c.After.Values {
+		server, further := strings.CutPrefix(v, "resolver ")
+		if !further {
+			return -1
+		}
+		first = append(first, "authority "+server)
+	}
+	slices.Sort(first)
+	if c.Before != nil && slices.Equal(c.Before.Values, first) {
+		return -1
+	}
+	return slices.IndexFunc(records, func(r Record) bool {
+		return r.Type == ForwardType && r.Name == c.Name && slices.Equal(r.Values, first)
+	})
+}
+
+// Half tells the same to the writer.
+func (c SetChange) Half(records []Record) bool { return c.half(records) >= 0 }
 
 // forwarder returns the closest forwarded zone at or above a name.
 func (z zoneSets) forwarder(name string) string {
@@ -306,19 +338,30 @@ func (z zoneSets) forwarder(name string) string {
 	return best
 }
 
-func (r RecordRules) checkForward(c SetChange, z zoneSets, note func(string, ...any)) error {
-	own := []string{r.Scope.Zone, r.Scope.Reverse}
+// zoneText names a forwarded zone. The root stands for every name without a
+// closer rule.
+func zoneText(name string) string {
+	if name == "." {
+		return "all other names"
+	}
+	return name
+}
+
+func (r RecordRules) checkForward(c SetChange, z zoneSets, own []string, note func(string, ...any)) error {
+	// The resolver may ask the servers of a further zone for it. For the two zones of
+	// the site, its own configuration does that.
+	further := !slices.Contains([]string{r.Scope.Zone, r.Scope.Reverse, r.Policy}, c.Name) && slices.Contains(own, c.Name)
 	for _, zone := range append(slices.Clone(own), r.Policy) {
-		if zone != "" && dns.IsSubDomain(zone, c.Name) {
+		if zone != "" && zone != c.Name && dns.IsSubDomain(zone, c.Name) || zone == c.Name && !further {
 			return errors.New(c.Name + " belongs to this site's own zone " + zone + ". Delegate a part of it with NS records instead")
 		}
 	}
 	if c.Before != nil && !r.Own[c.Name] {
-		return errors.New("the resolver's own configuration decides about " + c.Name + ". Change it there")
+		return errors.New("the resolver's own configuration decides about " + zoneText(c.Name) + ". Change it there")
 	}
 	if c.After == nil {
 		if wider := z.forwarder(c.Name); wider != "" {
-			note("The rule for %s will decide about %s then.", wider, c.Name)
+			note("The rule for %s will decide about %s then.", zoneText(wider), c.Name)
 		} else {
 			note("The resolver will look for the servers of %s itself again.", c.Name)
 		}
@@ -329,8 +372,15 @@ func (r RecordRules) checkForward(c SetChange, z zoneSets, note func(string, ...
 	for _, v := range c.After.Values {
 		kind, to, _ := strings.Cut(v, " ")
 		kinds[kind] = true
-		if to == r.Resolver {
+		if to == r.Resolver || slices.Contains(r.Self, to) {
 			return errors.New("the resolver would ask itself at " + to)
+		}
+		if further && (kind != "authority" || !slices.Contains(r.Homes[c.Name], to)) {
+			only := "none is known"
+			if homes := r.Homes[c.Name]; len(homes) > 0 {
+				only = "authority " + strings.Join(homes, " or ")
+			}
+			return errors.New(c.Name + " is a zone of this site, so the resolver may ask only its own servers for it: " + only)
 		}
 		servers = append(servers, to)
 	}
@@ -347,10 +397,16 @@ func (r RecordRules) checkForward(c SetChange, z zoneSets, note func(string, ...
 	if kinds["authority"] {
 		note("These servers must hold %s themselves. The resolver does not ask them to look further.", c.Name)
 	}
+	var led []string
 	for _, zone := range own {
-		if z.forwarder(zone) == c.Name {
-			note("The resolver will ask them for your own zone %s as well, because it has no closer rule for it.", zone)
+		if zone != c.Name && z.forwarder(zone) == c.Name {
+			led = append(led, zone)
 		}
+	}
+	if len(led) == 1 {
+		note("The resolver will ask them for your own zone %s as well, because it has no closer rule for it.", led[0])
+	} else if len(led) > 1 {
+		note("The resolver will ask them for your own zones as well, because it has no closer rule for these: %s.", some5(led))
 	}
 	return nil
 }

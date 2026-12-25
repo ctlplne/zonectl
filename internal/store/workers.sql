@@ -57,10 +57,6 @@ GRANT SELECT ON zonectl.worker_logins TO zonectl_runtime;
 -- Several sites can share a zone. This function names the devices of the others
 -- there, because a change of records must leave them alone. A caller sees no other
 -- tenant, view or zone, and a worker login only what belongs to its own site.
-DROP POLICY IF EXISTS owner_reads ON zonectl.claims;
-CREATE POLICY owner_reads ON zonectl.claims FOR SELECT TO CURRENT_USER USING (true);
-DROP POLICY IF EXISTS owner_reads ON zonectl.worker_logins;
-CREATE POLICY owner_reads ON zonectl.worker_logins FOR SELECT TO CURRENT_USER USING (true);
 CREATE OR REPLACE FUNCTION zonectl.other_devices() RETURNS TABLE(name text, address text, site text)
  LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
  WITH here AS (SELECT current_setting('zonectl.tenant',true) AS tenant, current_setting('zonectl.scope',true) AS scope,
@@ -73,4 +69,13 @@ CREATE OR REPLACE FUNCTION zonectl.other_devices() RETURNS TABLE(name text, addr
 $$;
 REVOKE ALL ON FUNCTION zonectl.other_devices() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION zonectl.other_devices() TO zonectl_runtime;
+-- The function reads as its owner. That is whoever created it, and not whoever runs
+-- a later update.
+DO $$ DECLARE owner text; BEGIN
+ SELECT quote_ident(pg_get_userbyid(proowner)) INTO STRICT owner FROM pg_proc WHERE oid='zonectl.other_devices()'::regprocedure;
+ DROP POLICY IF EXISTS owner_reads ON zonectl.claims;
+ EXECUTE 'CREATE POLICY owner_reads ON zonectl.claims FOR SELECT TO '||owner||' USING (true)';
+ DROP POLICY IF EXISTS owner_reads ON zonectl.worker_logins;
+ EXECUTE 'CREATE POLICY owner_reads ON zonectl.worker_logins FOR SELECT TO '||owner||' USING (true)';
+END $$;
 COMMIT;

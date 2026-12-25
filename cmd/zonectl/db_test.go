@@ -293,6 +293,10 @@ func (b *bench) try(who, path string, body any) *httptest.ResponseRecorder {
 	r.Header.Set("Authorization", "Bearer "+b.tokens[who])
 	w := httptest.NewRecorder()
 	b.ServeHTTP(w, r)
+	// Browsers refuse an answer that is more than one JSON document.
+	if !json.Valid(w.Body.Bytes()) {
+		b.t.Errorf("%s %s: no single JSON document: %.300s", method, path, w.Body.String())
+	}
 	return w
 }
 

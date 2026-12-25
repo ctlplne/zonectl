@@ -206,9 +206,12 @@ func TestWhoSetAForwarding(t *testing.T) {
 		}
 		return []SetChange{c}
 	}
-	// The order in which people asked is not the order in which it happened.
-	got := Forwarded([]RecordChange{{ID: "a", Sent: at(9), Sets: x("a.example.", true)}, {ID: "b", Sent: at(5), Sets: x("a.example.", false)}, {ID: "c", Sets: x("c.example.", true)}, {ID: "d", Sent: at(7), Sets: x("d.example.", true)}, {ID: "e", Sent: at(8), Sets: x("d.example.", false)}})
-	if !got["a.example."] || got["c.example."] || got["d.example."] {
+	// The order in which people asked is not the order in which it happened. A
+	// removal that nobody confirmed can have failed, so the servers are still ours.
+	got := Forwarded([]RecordChange{{ID: "a", Sent: at(9), Sets: x("a.example.", true)}, {ID: "b", Sent: at(5), Published: at(6), Sets: x("a.example.", false)}, {ID: "c", Sets: x("c.example.", true)},
+		{ID: "d", Sent: at(7), Sets: x("d.example.", true)}, {ID: "e", Sent: at(8), Published: at(9), Sets: x("d.example.", false)},
+		{ID: "f", Sent: at(7), Published: at(7), Sets: x("f.example.", true)}, {ID: "g", Sent: at(8), Sets: x("f.example.", false)}, {ID: "h", Sent: at(8), Sets: x("static.example.", false)}})
+	if !got["a.example."] || got["c.example."] || got["d.example."] || !got["f.example."] || got["static.example."] {
 		t.Error(got)
 	}
 	c := RecordChange{Sets: x("a.example.", true)}
@@ -239,5 +242,97 @@ func TestProlongASetting(t *testing.T) {
 	steps, _ := ReadRecordSheet("name,type,value\nrouters,DHCP,192.0.2.2")
 	if c, ok := r.Prolonged(steps, []RecordChange{{ID: "rec-0001", State: "verified", Until: &until, Sets: list}}, now); !ok || c.ID != "rec-0001" {
 		t.Error("the end of a changed setting cannot move")
+	}
+}
+
+// The resolver takes servers that look further in two steps. A run can end between
+// them, and the zone is then neither as before nor as approved.
+func TestForwardingHalfWay(t *testing.T) {
+	sent := time.Unix(5, 0)
+	set := func(name string, before, after *SetState) SetChange {
+		return SetChange{Zone: AccessName, Name: name, Type: ForwardType, Before: before, After: after}
+	}
+	live := func(name string, values ...string) Record {
+		return Record{Zone: AccessName, Name: name, Type: ForwardType, Values: values}
+	}
+	root := set(".", nil, &SetState{Values: []string{"resolver 198.51.100.7:53", "resolver 198.51.100.8:53"}})
+	r := recordRules()
+	r.Records = append(r.Records, live(".", "authority 198.51.100.7:53", "authority 198.51.100.8:53"))
+	c := RecordChange{ID: "x", Sets: []SetChange{root}}
+	if _, err := Remaining(c.Sets, r.During(c).Records); err == nil || r.Partly(c) != "" {
+		t.Error("what someone else did counts as a part of a change that was never sent")
+	}
+	c.Sent = &sent
+	if left, err := Remaining(c.Sets, r.During(c).Records); err != nil || len(left) != 1 || !strings.HasPrefix(r.Partly(c), "The resolver asks the new servers for all other names already") || !root.Half(r.Records) {
+		t.Error("a change that stopped halfway cannot go on", left, err, r.Partly(c))
+	}
+	was := &SetState{Values: []string{"authority 192.0.2.77:53"}}
+	c.Sets = []SetChange{set("corp.example.", was, &SetState{Values: []string{"resolver 198.51.100.7:53"}})}
+	r.Records = []Record{live("corp.example.", "authority 198.51.100.7:53")}
+	if left, err := Remaining(c.Sets, r.During(c).Records); err != nil || len(left) != 1 || r.Records[0].Values[0] != "authority 198.51.100.7:53" {
+		t.Error("the state before was lost", left, err, r.Records)
+	}
+	for name, x := range map[string][]string{"others": {"authority 198.51.100.9:53"}, "one more": {"authority 198.51.100.7:53", "authority 198.51.100.8:53"}, "done": {"resolver 198.51.100.7:53"}, "as before": was.Values} {
+		r.Records = []Record{live("corp.example.", x...)}
+		if r.Partly(c) != "" || c.Sets[0].Half(r.Records) {
+			t.Error(name, "counts as halfway")
+		}
+	}
+	// The first step is the whole of this change.
+	same := set("corp.example.", &SetState{Values: []string{"authority 198.51.100.7:53"}}, &SetState{Values: []string{"resolver 198.51.100.7:53"}})
+	r.Records = []Record{live("corp.example.", "authority 198.51.100.7:53")}
+	if same.Half(r.Records) {
+		t.Error("the state before the change counts as halfway")
+	}
+}
+
+func TestForwardingOfOwnZonesAndLoops(t *testing.T) {
+	r := moreRules()
+	r.Resolver, r.Self = "192.0.2.10:53", []string{"192.0.2.10:53", "127.0.0.1:53", "[2001:db8:7::10]:53"}
+	for name, x := range map[string]struct{ sheet, want string }{
+		"its own servers":     {"name,type,value\nexample.com,FORWARD,authority 192.0.2.10:5300", ""},
+		"servers of others":   {"name,type,value\nexample.com,FORWARD,authority 203.0.113.66", "example.com. is a zone of this site, so the resolver may ask only its own servers for it: authority 192.0.2.10:5300"},
+		"a further resolver":  {"name,type,value\n_msdcs.corp.example,FORWARD,resolver 203.0.113.66", "may ask only its own servers"},
+		"below a further one": {"name,type,value\nx.example.com,FORWARD,authority 192.0.2.10:5300", "belongs to this site's own zone example.com.. Delegate"},
+		"the site zone":       {"name,type,value\nlab.test,FORWARD,authority 192.0.2.10:5300", "belongs to this site's own zone lab.test."},
+		"itself":              {"name,type,value\n.,FORWARD,resolver 192.0.2.10", "the resolver would ask itself at 192.0.2.10:53"},
+		"itself inside":       {"name,type,value\n.,FORWARD,resolver 127.0.0.1", "the resolver would ask itself at 127.0.0.1:53"},
+		"itself over IPv6":    {"name,type,value\n.,FORWARD,resolver 2001:db8:7::10", "the resolver would ask itself at [2001:db8:7::10]:53"},
+	} {
+		_, _, err := change(t, r, x.sheet)
+		if x.want == "" && err != nil || x.want != "" && (err == nil || !strings.Contains(err.Error(), x.want)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	_, notes, err := change(t, r, "name,type,value\n.,FORWARD,resolver 198.51.100.53")
+	if text := strings.Join(notes, "\n"); err != nil || !strings.Contains(text, "your own zones as well") || !strings.Contains(text, "example.com.") {
+		t.Error("nobody is told that the forwarder answers for further zones too", notes, err)
+	}
+}
+
+// One server of a pair can lose a setting again, for example if it starts from its
+// old file. The change is not done then, although the other server has it.
+func TestSettingThatOneServerLacks(t *testing.T) {
+	sent := time.Unix(5, 0)
+	routers := SetChange{Zone: DHCPZone, Name: "routers.dhcp.", Type: DHCPType, After: &SetState{Values: []string{"192.0.2.1"}}}
+	pool := SetChange{Zone: DHCPZone, Name: "pool.dhcp.", Type: DHCPType, Before: &SetState{Values: []string{"a"}}, After: &SetState{Values: []string{"b"}}}
+	c := RecordChange{ID: "x", Sets: []SetChange{routers, pool}, Sent: &sent}
+	r := recordRules()
+	r.DHCP.Pair, r.DHCP.Apart = []string{"kea2", "kea1"}, []string{"pool", "routers"}
+	r.Records = []Record{{Zone: DHCPZone, Name: routers.Name, Type: DHCPType, Values: []string{"192.0.2.1"}}, {Zone: DHCPZone, Name: pool.Name, Type: DHCPType, Values: []string{"b"}}}
+	if left, err := r.Left(c); err != nil || len(left) != 2 {
+		t.Error("the first server has it, so the change counts as done", left, err)
+	}
+	r.Records = []Record{{Zone: DHCPZone, Name: pool.Name, Type: DHCPType, Values: []string{"a"}}}
+	if left, err := r.Left(c); err != nil || len(left) != 2 || r.Partly(c) == "" {
+		t.Error("the second server has it, so the change counts as done", left, err)
+	}
+	r.DHCP.Apart = nil
+	if left, err := r.Left(c); err != nil || len(left) != 2 || r.Partly(c) != "" {
+		t.Error(left, err)
+	}
+	r.DHCP.Apart = []string{"ntp-servers"}
+	if r.Partly(c) != "" || r.During(c).Known(c.Sets) == nil {
+		t.Error("a difference that somebody else made belongs to this change")
 	}
 }

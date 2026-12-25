@@ -8,10 +8,12 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"slices"
 	"syscall"
 	"time"
 
 	"zonectl/internal/ddi"
+	"zonectl/internal/provider"
 	"zonectl/internal/store"
 )
 
@@ -97,7 +99,10 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 					hold = sentence(e.Error())
 					return nil
 				}
-				snap, checked = inputs, checked || live
+				if snap, e = s.aside(t, inputs, id); e != nil {
+					return e
+				}
+				checked = checked || live
 				n, e = ddi.Progress(job.Plan, snap, s.Delegated, other, time.Now())
 				return e
 			}
@@ -115,7 +120,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 				return t.Append(actor, "conflict", rand.Text(), map[string]string{"ID": id, "Reason": issue})
 			}
 			// Nothing was written yet, so a freeze can still stop this change.
-			if n == 0 {
+			if n == 0 && !(job.State != "approved" && snap.Anywhere(ddi.Reserved(job.Plan.Claim))) {
 				if hold, err = startable(t, id, time.Now()); err != nil || hold != "" {
 					return err
 				}
@@ -135,6 +140,9 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			case "persisting":
 				if n == 1 {
 					dispatch = "config-write"
+				} else if n == 0 {
+					// Kea started again before it had kept the reservation.
+					dispatch, turn = "config-set", snap.Turn(ddi.Reserved(job.Plan.Claim))
 				}
 			case "publishing-A":
 				if n == 1 {
@@ -156,7 +164,8 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 				return t.Transition(&job, actor, next)
 			}
 			if dispatch == "" {
-				return errors.New("unexpected provider state")
+				issue = "a step that was done and confirmed is no longer there. Someone changed the services outside zonectl. Compare the reservation and both records with this change, and bring back what is missing"
+				return t.Append(actor, "conflict", rand.Text(), map[string]string{"ID": id, "Reason": issue})
 			}
 			if err := t.Append(actor, "dispatch", rand.Text(), intent(id, revision, dispatch, turn)); err != nil {
 				return err
@@ -171,7 +180,7 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 			return job, 409, hold
 		}
 		if issue != "" {
-			return job, 409, issue
+			return job, 409, sentence(issue)
 		}
 		if job.State == "awaiting-observation" || job.State == "verified" {
 			return job, 200, ""
@@ -182,7 +191,10 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 		a := job.Plan.Claim
 		switch dispatch {
 		case "config-set":
-			e = writer.At(turn).Reserve(ctx, a, turn.Digest)
+			var side provider.Config
+			if side, e = writer.At(ctx, turn); e == nil {
+				e = side.Reserve(ctx, a, turn.Digest)
+			}
 		case "config-write":
 			e = writer.Persist(ctx)
 		case "A", "PTR":
@@ -208,6 +220,30 @@ func (s *Server) execute(ctx context.Context, id, revision, actor string) (store
 		}
 	}
 	return job, 409, "Execution limit reached. Inspect the latest readback."
+}
+
+// aside leaves out what other changes have brought to only one server of a pair.
+func (s *Server) aside(t *store.Tx, snap ddi.Snapshot, except string) (ddi.Snapshot, error) {
+	under, err := s.halfway(t)
+	return snap.Aside(others(under, except)), err
+}
+
+// halfway lists the changes that can have reached one server of a pair only.
+func (s *Server) halfway(t *store.Tx) ([]store.Work, error) {
+	if s.Provider.PeerSocket == "" {
+		return nil, nil
+	}
+	list, err := t.Brief()
+	return slices.DeleteFunc(list, func(w store.Work) bool { return w.State != "reserving" && w.State != "unreserving" }), err
+}
+
+func others(list []store.Work, except string) (out []ddi.Assignment) {
+	for _, w := range list {
+		if w.Plan.ID != except {
+			out = append(out, w.Plan.Claim)
+		}
+	}
+	return out
 }
 
 // intent is the history entry before a step goes to a provider.

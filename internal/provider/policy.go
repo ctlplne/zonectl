@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -101,6 +102,64 @@ func (c Config) Allowed(ctx context.Context) ([]string, error) {
 	}
 	r, err := c.Access.read(ctx)
 	return r.Values, err
+}
+
+// listens lists the addresses at which the resolver answers itself. A forwarding to
+// one of them would let it ask itself.
+func (c Config) listens(ctx context.Context) []string {
+	out := []string{c.Resolver}
+	port := "53"
+	if at, err := netip.ParseAddrPort(c.Resolver); err == nil {
+		port = strconv.Itoa(int(at.Port()))
+	}
+	add := func(ip netip.Addr, port string) {
+		if text := net.JoinHostPort(ip.Unmap().String(), port); !slices.Contains(out, text) {
+			out = append(out, text)
+		}
+	}
+	inside := []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.IPv6Loopback()}
+	var all []struct {
+		Name  string
+		Value any
+	}
+	if err := c.Access.call(ctx, http.MethodGet, "/config", nil, &all); err != nil {
+		for _, ip := range inside {
+			add(ip, port)
+		}
+		return out
+	}
+	value := func(name string) string {
+		for _, x := range all {
+			if text, ok := x.Value.(string); ok && x.Name == name {
+				return text
+			}
+		}
+		return ""
+	}
+	if n := strings.TrimSpace(value("local-port")); n != "" {
+		port = n
+	}
+	for _, text := range strings.FieldsFunc(value("local-address"), func(r rune) bool { return r == ',' || r == ' ' }) {
+		ip, at := netip.Addr{}, port
+		if both, err := netip.ParseAddrPort(text); err == nil {
+			ip, at = both.Addr(), strconv.Itoa(int(both.Port()))
+		} else if ip, err = netip.ParseAddr(strings.Trim(text, "[]")); err != nil {
+			continue
+		}
+		if !ip.IsUnspecified() {
+			add(ip, at)
+			continue
+		}
+		// It answers at every address of its machine. Of those only these are known, as
+		// other servers of the site can run on other machines.
+		for _, own := range inside {
+			add(own, at)
+		}
+		if own, err := netip.ParseAddrPort(c.Resolver); err == nil {
+			add(own.Addr(), at)
+		}
+	}
+	return out
 }
 
 // change replaces the whole list. The API has no condition, so read it again

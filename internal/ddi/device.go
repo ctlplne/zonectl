@@ -29,6 +29,8 @@ type DHCPOption struct {
 type DHCPLevel struct {
 	Kind, Name string
 	Options    []DHCPOption
+	// Device is whom a reservation is for. One without an address has options only.
+	Device string
 }
 
 // Given is all that a DHCP server gives to the devices of one subnet.
@@ -48,6 +50,7 @@ type DeviceLook struct {
 	Changes []RecordChange // of the settings
 	Records []Record
 	Unread  string // why the zones could not be read
+	Partly  string // further zones that could not be read
 }
 
 // Find reads what a person typed: an identifier, an address or a name. Either
@@ -235,7 +238,7 @@ func (l DeviceLook) Explain(typed string, now time.Time) (Explained, error) {
 		step("Lease", "The DHCP server knows no lease.")
 	}
 	l.times(step)
-	l.options(at, home, step)
+	l.options(device, at, home, step)
 	for _, text := range d.Restricts {
 		step("Limit", "%s", Sentence(text))
 	}
@@ -267,7 +270,7 @@ func (l DeviceLook) times(step func(string, string, ...any)) {
 // options names the level that decides about each option. A reservation comes
 // first, then the pool, the subnet, the shared network, the classes of the device
 // and at last the general settings.
-func (l DeviceLook) options(at, home string, step func(string, string, ...any)) {
+func (l DeviceLook) options(device, at, home string, step func(string, string, ...any)) {
 	type source struct {
 		DHCPLevel
 		DHCPOption
@@ -277,7 +280,8 @@ func (l DeviceLook) options(at, home string, step func(string, string, ...any)) 
 	var names []string
 	for _, kind := range []string{"reservation", "pool", "subnet", "network", "class", "general"} {
 		for _, x := range l.Given.Levels {
-			if x.Kind != kind || kind == "reservation" && (x.Name != home || at != home) || kind == "pool" && !inPools([]string{x.Name}, ip) {
+			mine := x.Name != "" && x.Name == home && at == home || x.Name == "" && x.Device != "" && x.Device == device
+			if x.Kind != kind || kind == "reservation" && !mine || kind == "pool" && !inPools([]string{x.Name}, ip) {
 				continue
 			}
 			for _, o := range x.Options {
@@ -290,7 +294,7 @@ func (l DeviceLook) options(at, home string, step func(string, string, ...any)) 
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if slices.ContainsFunc(found[name], func(s source) bool { return s.Never }) {
+		if slices.ContainsFunc(found[name], func(s source) bool { return s.Never && s.Kind != "class" && len(s.Classes) == 0 }) {
 			step("Options", "%s: the DHCP server is told never to send it.", name)
 			continue
 		}
@@ -301,10 +305,14 @@ func (l DeviceLook) options(at, home string, step func(string, string, ...any)) 
 				s.Classes = []string{s.DHCPLevel.Name}
 			}
 			if len(s.Classes) > 0 {
-				classes = append(classes, strings.Join(s.Classes, " or ")+" gets "+s.Data)
+				gets := received(name, s.Data)
+				if s.Never {
+					gets = "none"
+				}
+				classes = append(classes, strings.Join(s.Classes, " or ")+" gets "+gets)
 				continue
 			}
-			text = s.Data + ", from " + map[string]string{"reservation": "the reservation", "pool": "the pool " + s.DHCPLevel.Name, "subnet": "the subnet", "network": "the shared network " + s.DHCPLevel.Name, "general": "the general settings"}[s.Kind]
+			text = received(name, s.Data) + ", from " + map[string]string{"reservation": "the reservation", "pool": "the pool " + s.DHCPLevel.Name, "subnet": "the subnet", "network": "the shared network " + s.DHCPLevel.Name, "general": "the general settings"}[s.Kind]
 			if s.Note != "" {
 				text += " (" + s.Note + ")"
 			}
@@ -348,4 +356,16 @@ func (l DeviceLook) names(at string, step func(string, string, ...any)) {
 		return some5(list)
 	}
 	step("Names", "Names that lead to %s: %s. Its reverse name: %s.", at, say(forward, "none"), say(reverse, "none"))
+	if l.Partly != "" {
+		step("Names", "More names can stand in %s, which cannot be read now.", l.Partly)
+	}
+}
+
+// received is what the device sees of an option. Kea keeps a comma inside a text
+// with a backslash, and does not send that.
+func received(name, data string) string {
+	if slices.Contains(textOptions, name) {
+		return strings.ReplaceAll(data, `\,`, ",")
+	}
+	return data
 }

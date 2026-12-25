@@ -884,6 +884,8 @@ Their records then change, appear under **DNS records** and are explained like t
 
 `zonectl check` tests each zone. Every zone belongs to one site only, so name it once. Several sites can still share a forward zone. zonectl then refuses record changes for devices that another of these sites manages.
 
+A name belongs to the closest of these zones. If the zone above it keeps a copy of its address, as the way to a name server, zonectl names that copy and leaves it alone. Before you take a zone out of the list, finish or cancel its open changes.
+
 The [export](#turn-an-export-into-files-for-other-software) of the site holds these zones too, and a [move to another provider](#move-to-another-dns-provider) can take them along.
 
 ### Let a change end by itself
@@ -983,7 +985,7 @@ Write `ADDRESS:PORT` for another port than 53. The name `.` stands for every nam
 
 Prepare the Recursor as [above](#decide-who-may-ask-the-resolver), and add `"Forwarding": true` beside `"API"` and `"KeyFile"` in `Access`. The lines `forward-zones=` and `forward-zones-recurse=` may hold zones of your own, but they must be there even if they are empty. Without them, Recursor 4.8 keeps a file that it cannot load, and does not start with it again. zonectl looks after each step whether the Recursor has loaded the change, takes it back if not, and names a file that stays.
 
-zonectl refuses servers for your own zones and leaves zones alone that stand in the Recursor's own configuration. The change is **verified** once the resolver gets an answer about the zone from its new servers. A resolver that validates refuses a zone that exists only in your network, because its signed parent zones do not know it. It then needs an exception. Add a line such as `addNTA("corp.example.com", "exists only here")` to its Lua configuration file, which is `/etc/powerdns/zonectl.lua` on a server that zonectl set up, and restart it.
+zonectl leaves zones alone that stand in the Recursor's own configuration, such as the two zones of the site. For a [further zone](#look-after-further-zones) of the site, the resolver may ask only the servers of that zone. An address at which the resolver itself answers is refused, because it would ask itself in a circle. The change is **verified** once the resolver gets an answer about the zone from its new servers. A resolver that validates refuses a zone that exists only in your network, because its signed parent zones do not know it. It then needs an exception. Add a line such as `addNTA("corp.example.com", "exists only here")` to its Lua configuration file, which is `/etc/powerdns/zonectl.lua` on a server that zonectl set up, and restart it.
 
 ## Change what DHCP gives to devices
 
@@ -1042,7 +1044,17 @@ These are only the fields that a pair adds to [a profile](examples/site-pair.jso
 2. **The second server** takes the change first, then the primary one. Kea leaves its pair for one heartbeat when it takes new settings. During that time zonectl lets the other server answer all devices, with Kea's own command `ha-scopes`, so nobody waits for an address.
 3. **Both servers** keep the change for their next start before zonectl goes on to DNS.
 
-With the usual heartbeat of 10 seconds, one device or one change of settings takes about 25 seconds. `heartbeat-delay` must not be above 15000.
+With the usual heartbeat of 10 seconds, one device, [one batch of devices](#request-several-devices) or one change of settings takes about 25 seconds. `heartbeat-delay` must not be above 15000.
+
+**Large servers pause.** A server that joins its pair again copies all leases from the other one, and Kea gives out no address meanwhile. This happens once for each server on every change of the configuration, whoever makes it. Devices keep the addresses they have. On two Kea 2.2 servers on one busy laptop the longest pause was:
+
+| Leases on the server | Longest pause |
+| --- | --- |
+| 1,000 | 0.3 seconds |
+| 20,000 | 11 seconds |
+| 100,000 | 39 seconds |
+
+Above some thousand leases, [plan the changes](#freeze-and-schedule-changes) for quiet hours. If zonectl says that the servers have not joined again, repeat the step after a moment.
 
 | What you see | What it means |
 | --- | --- |
@@ -1179,7 +1191,7 @@ printer-22.lab.test,02:00:00:00:00:22,Facilities,New floor,2030-01-01
 {"Action": "preview", "Batch": "floor-three", "Rows": "THE_CSV_TEXT", "Revision": ""}
 ```
 
-A **preview** shows the address each device would get, or why it cannot have one, and claims nothing. **Submit** claims every address or none. Another person **approves** exactly the batch they saw, again completely or not at all. An operator **applies** it one device after another. A device with a problem does not stop the others, unless three fail in a row. Repeat the step until none is left. Each device then has its own change, client check, history and retirement.
+A **preview** shows the address each device would get, or why it cannot have one, and claims nothing. **Submit** claims every address or none. Another person **approves** exactly the batch they saw, again completely or not at all. An operator **applies** it. The DHCP server gets the reservations of the whole batch in one write, and then each device gets its names, one after another. A device with a problem does not stop the others, unless three fail in a row. Repeat the step until none is left. Each device then has its own change, client check, history and retirement.
 
 To fill in what repeats, add templates to the site configuration. They appear in the request form:
 

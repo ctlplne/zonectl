@@ -25,6 +25,8 @@ import (
 type Settings struct {
 	Records []ddi.Record
 	DHCP    ddi.DHCPServer
+	// Listens names the addresses at which the resolver itself answers.
+	Listens []string
 	// Problems says by type why a part could not be read. The records of the zones
 	// stay usable then.
 	Problems map[string]string
@@ -55,6 +57,7 @@ func (c Config) Settings(ctx context.Context) Settings {
 			return []ddi.Record{r}, nil
 		})
 		read(ddi.ForwardType, func() ([]ddi.Record, error) { return c.Access.forwards(ctx) })
+		wait.Go(func() { out.Listens = c.listens(ctx) })
 	}
 	if c.hasKea() {
 		read(ddi.DHCPType, func() (list []ddi.Record, err error) {
@@ -406,6 +409,14 @@ func (c Config) Given(ctx context.Context) (out ddi.Given, err error) {
 	space := strings.ToLower(keaSections(c.Scope).root)
 	add := func(kind string, name any, level map[string]any) {
 		x := ddi.DHCPLevel{Kind: kind}
+		if kind == "reservation" {
+			id := "hw-address"
+			if c.Scope.V6() {
+				id = "duid"
+			}
+			text, _ := level[id].(string)
+			x.Device = plainIdentifier(text)
+		}
 		x.Name, _ = name.(string)
 		for _, o := range options(level, space) {
 			note := o.rule
@@ -449,27 +460,27 @@ func (c Config) Given(ctx context.Context) (out ddi.Given, err error) {
 
 // with returns the whole configuration as a change leaves it. It fails with
 // ErrPrerequisite if the subnet is in any other state than before the change.
-func (c Config) with(ctx context.Context, list []ddi.SetChange) (map[string]any, error) {
-	var raw map[string]any
-	if err := c.kea(ctx, "config-get", nil, &raw); err != nil {
-		return nil, err
+func (c Config) with(ctx context.Context, list []ddi.SetChange) (raw map[string]any, digest string, err error) {
+	if err = c.kea(ctx, "config-get", nil, &raw); err != nil {
+		return nil, "", err
 	}
+	digest = ddi.Fingerprint(raw)
 	now, server, err := subnetSettings(raw, c.Scope)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if server.Fixed != "" {
-		return nil, Refusal{Reason: server.Fixed}
+		return nil, "", Refusal{Reason: server.Fixed}
 	}
 	if why := c.half(raw); why != "" {
-		return nil, Refusal{Reason: why}
+		return nil, "", Refusal{Reason: why}
 	}
 	if left, err := ddi.Remaining(list, now); err != nil || len(left) != len(list) {
-		return nil, ErrPrerequisite
+		return nil, "", ErrPrerequisite
 	}
 	sub, _, err := configParts(raw, c.Scope)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	space := strings.ToLower(keaSections(c.Scope).root)
 	for _, s := range list {
@@ -478,10 +489,10 @@ func (c Config) with(ctx context.Context, list []ddi.SetChange) (map[string]any,
 			values = s.After.Values
 		}
 		if err := set(sub, strings.TrimSuffix(s.Name, "."+ddi.DHCPZone), space, values); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 	}
-	return raw, nil
+	return raw, digest, nil
 }
 
 // set writes one setting into the subnet. Without values the subnet has none of
@@ -593,20 +604,20 @@ func (c Config) Try(ctx context.Context, list []ddi.SetChange) error {
 			}
 			continue // The other server of the pair has it already.
 		}
-		if _, err := side.tested(ctx, list); err != nil {
+		if _, _, err := side.tested(ctx, list); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c Config) tested(ctx context.Context, list []ddi.SetChange) (map[string]any, error) {
-	raw, err := c.with(ctx, list)
+func (c Config) tested(ctx context.Context, list []ddi.SetChange) (map[string]any, string, error) {
+	raw, digest, err := c.with(ctx, list)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	delete(raw, "hash")
-	return raw, c.kea(ctx, "config-test", raw, nil)
+	return raw, digest, c.kea(ctx, "config-test", raw, nil)
 }
 
 // changeDHCP writes the settings to one server. For a pair it is called twice.
@@ -615,20 +626,25 @@ func (c Config) changeDHCP(ctx context.Context, list []ddi.SetChange) error {
 	if err != nil {
 		return err
 	}
-	raw, err := c.tested(ctx, list)
+	raw, digest, err := c.tested(ctx, list)
 	if err == nil && c.PeerSocket != "" {
 		partner, done := c.partner(), false
 		if done, err = partner.has(ctx, list); err == nil && !done {
-			_, err = partner.tested(ctx, list)
+			_, _, err = partner.tested(ctx, list)
 		}
 	}
-	switch {
-	case raw != nil && err != nil && !errors.Is(err, ErrPrerequisite):
+	// Only a server that answered has refused something.
+	var no keaRefusal
+	if errors.As(err, &no) {
 		return Refusal{Reason: err.Error()}
-	case err != nil:
+	} else if err != nil {
 		return err
 	}
-	return c.covered(ctx, func() error { return c.kea(ctx, "config-set", raw, nil) })
+	err = c.covered(ctx, func() error { return c.setConfig(ctx, raw, digest) })
+	if errors.Is(err, errMoved) {
+		return ErrPrerequisite
+	}
+	return err
 }
 
 // compare tells whether a setting is as a change wants it.
@@ -725,7 +741,8 @@ func (r ResolverAPI) changeForward(ctx context.Context, s ddi.SetChange) error {
 	if err != nil {
 		return err
 	}
-	if left, err := ddi.Remaining([]ddi.SetChange{s}, forwarded(list)); err != nil || len(left) != 1 {
+	live := forwarded(list)
+	if left, err := ddi.Remaining([]ddi.SetChange{s}, live); (err != nil || len(left) != 1) && !s.Half(live) {
 		return ErrPrerequisite
 	}
 	path := zonePath(s.Name)

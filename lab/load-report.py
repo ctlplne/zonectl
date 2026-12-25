@@ -20,9 +20,11 @@ def check(what, value, target, unit='', best=''):
     print(f"{'met   ' if good else 'MISSED'} {what}: {value:g}{unit} (at most {target:g}{unit}{best})")
 
 
-wires = {'idle': 'management has nothing to do', 'busy': 'management publishes and answers', 'silent': 'the control interfaces hang',
-         'gone': 'management and its database are off', 'long': f'{minutes} minutes of a quiet day'}
-idle = read('wire-idle')
+wires = {'still-0': 'management has nothing to do, at the start', 'busy': 'management publishes and answers', 'still-1': 'management has nothing to do again',
+         'silent': 'the control interfaces hang', 'still-2': 'management has nothing to do again', 'still-3': 'management has nothing to do again',
+         'gone': 'management and its database are off', 'still-4': 'management has nothing to do again', 'long': f'{minutes} minutes of a quiet day'}
+# The two quiet measurements right before and after each situation.
+around = {'busy': (0, 1), 'silent': (1, 2), 'gone': (3, 4)}
 for name, text in wires.items():
     data = read('wire-' + name)
     print(f'\nNames and leases while {text}')
@@ -30,8 +32,9 @@ for name, text in wires.items():
         d = data[kind]
         print(f"  {kind:<10} {d['answers']:>7} answers, {d['per_second']:.0f}/s, p50 {d['p50_ms']} ms, p95 {d['p95_ms']} ms, p99 {d['p99_ms']} ms, max {d['max_ms']} ms, {d['failed']} failed {d['errors'] or ''} {d['late']} late")
         check(f'{kind} failed, in 10,000', round(10000 * d['failed'] / max(1, d['answers'] + d['failed']), 2), 10)
-        if name in ('busy', 'silent', 'gone'):
-            check(f'{kind} p99', d['p99_ms'], max(50, 3 * idle[kind]['p99_ms']), ' ms')
+        if name in around:
+            usual = max(read(f'wire-still-{n}')[kind]['p99_ms'] for n in around[name])
+            check(f'{kind} p99', d['p99_ms'], max(50, 3 * usual), ' ms', ', which is 50 or three times the usual')
 
 for name, text, strict in (('busy', '20 readers while 80 devices are published', True), ('silent', '20 readers while the control interfaces hang', True),
                            ('long', f'10 readers for {minutes} minutes', True), ('outage', '20 readers while the database is away for 30 seconds', False)):

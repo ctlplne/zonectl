@@ -387,3 +387,40 @@ func request(method, path, token, body string) (*http.Request, *httptest.Respons
 	r.Header.Set("Authorization", "Bearer "+token)
 	return r, httptest.NewRecorder()
 }
+
+// Two administrators can run the schema and its updates. The function that names
+// the devices of other sites belongs to the first one, whoever updates it.
+func TestUpdateByAnotherAdministrator(t *testing.T) {
+	b := newBench(t)
+	pool := b.DB.Pool
+	hall := b.Provider.Scope
+	hall.Site, hall.Prefix, hall.Reverse, hall.SubnetID = "hall", "198.18.9.0/24", "9.18.198.in-addr.arpa.", 9
+	if err := (store.DB{Scope: hall, Pool: pool}).Do(t.Context(), true, func(tx *store.Tx) error {
+		_, err := tx.Exec(t.Context(), "INSERT INTO zonectl.claims (tenant,domain,scope,address,name,device,change_id) VALUES ($1,'office',$2,'198.18.9.50','camera.lab.test.','x','x')", tx.Tenant, tx.Key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admin(t, pool, `CREATE ROLE first_admin NOLOGIN; CREATE ROLE second_admin NOLOGIN; GRANT first_admin TO second_admin;
+DO $$ DECLARE x record; BEGIN
+ ALTER SCHEMA zonectl OWNER TO first_admin;
+ FOR x IN SELECT c.oid::regclass AS name FROM pg_class c WHERE c.relnamespace='zonectl'::regnamespace AND c.relkind IN ('r','v') LOOP EXECUTE format('ALTER TABLE %s OWNER TO first_admin',x.name); END LOOP;
+ FOR x IN SELECT p.oid::regprocedure AS name FROM pg_proc p WHERE p.pronamespace='zonectl'::regnamespace LOOP EXECUTE format('ALTER FUNCTION %s OWNER TO first_admin',x.name); END LOOP;
+END $$;`)
+	names := func() (n int) {
+		if err := b.DB.Do(t.Context(), false, func(tx *store.Tx) error {
+			list, err := tx.OtherDevices()
+			n = len(list)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for _, who := range []string{"first_admin", "second_admin"} {
+		admin(t, pool, "SET ROLE "+who+";\n"+store.Update)
+		if n := names(); n != 1 {
+			t.Fatal(who, "ran the update, and the devices of other sites are no longer protected", n)
+		}
+	}
+}

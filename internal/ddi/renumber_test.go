@@ -331,3 +331,36 @@ func TestRenumberGivesEveryDeviceItsOwnAddress(t *testing.T) {
 		}
 	}
 }
+
+// Other sites have further zones, which can name the old network as well. As long
+// as nobody has looked there, it must not look safe to remove.
+func TestRenumberLooksIntoFurtherZones(t *testing.T) {
+	now := time.Unix(1798200000, 0)
+	in := moving(now)
+	in.Further = []Snapshot{{Scope: Scope{Site: "hamburg"}, Records: []Record{{Zone: "example.com.", Name: "www.example.com.", Type: "A", TTL: 300, Values: []string{"192.0.2.46"}, ManagedType: true}}}}
+	out, err := Renumber(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(out.Records, func(r RenumberRecord) bool { return r.Name == "www.example.com." })
+	if i < 0 || out.Records[i].Site != "hamburg" || strings.Contains(out.Records[i].Note, "last saved data") {
+		t.Fatalf("%+v", out.Records)
+	}
+	// Everything has moved.
+	in.From.Records, in.From.Plan, in.From.Changes, in.From.Network.Reservations, in.From.Network.Leases, in.Elsewhere, in.Further = nil, nil, nil, nil, []Lease{}, nil, nil
+	in.To.Network.Options = map[string]string{"domain-name-servers": "198.18.96.10"}
+	last := func() string {
+		out, err := Renumber(in)
+		if err != nil || len(out.Steps) != 1 {
+			t.Fatal(out.Steps, err)
+		}
+		return out.Steps[0].What
+	}
+	if text := last(); !strings.HasPrefix(text, "Every device has moved, and no active lease, record or setting of another site names") {
+		t.Error(text)
+	}
+	in.Unsearched = []string{"branch.example."}
+	if text := last(); !strings.Contains(text, "Look through these zones yourself, because it could not search them: branch.example.") {
+		t.Error("a zone that nobody searched does not matter", text)
+	}
+}

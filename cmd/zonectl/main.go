@@ -227,6 +227,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		result = list
 	case "POST /v1/forget":
 		s.forget(ctx, w, r, u)
+		return
 	case "GET /v1/explain":
 		s.explain(ctx, w, r)
 		return

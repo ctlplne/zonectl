@@ -218,6 +218,17 @@ func (m ZoneMove) Remaining(rows []MoveRow) ([]MoveSet, error) {
 	return out, nil
 }
 
+// Beyond names the zones in which this move created something, and which nobody
+// compares any more.
+func (m ZoneMove) Beyond(zones []string) (lost []string) {
+	for _, s := range m.Steps {
+		if slices.Contains(m.Sent, s.Key()) && !slices.Contains(zones, s.Zone) && !slices.Contains(lost, s.Zone) {
+			lost = append(lost, s.Zone)
+		}
+	}
+	return lost
+}
+
 // Undo lists the sets this move created that are still exactly as it left them.
 // kept names those that changed since and therefore stay.
 func (m ZoneMove) Undo(rows []MoveRow) (remove []MoveSet, kept []string) {

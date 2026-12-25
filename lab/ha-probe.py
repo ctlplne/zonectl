@@ -1,6 +1,7 @@
 """Ask for an address again and again, as devices that nobody knows, and write
-down who answered. An offer binds nothing, so no pool runs empty. It runs only in
-the device guest of the lab."""
+down who answered. An offer binds nothing, so no pool runs empty. With a number,
+the devices claim to have waited that many seconds already, which tells the second
+server of a pair that the first one is gone. It runs only in the device guest."""
 import json
 import os
 import select
@@ -13,9 +14,12 @@ import time
 DEV, OUT = 'ddi0', '/run/probe.json'
 EVERY = 0.2  # seconds between two questions
 WAIT = 1.0  # how long a question can wait for its offer
+WAITED = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
 s.bind((DEV, 0))
 s.setblocking(False)
+# Kea sends an offer to the address of the asking device, which is none of ours.
+s.setsockopt(263, 1, struct.pack('iHH8s', socket.if_nametoindex(DEV), 1, 0, b''))
 
 
 def checksum(b):
@@ -26,7 +30,7 @@ def checksum(b):
 
 
 def discover(xid, mac):
-    boot = struct.pack('!BBBBIHH4s4s4s4s16s64s128s', 1, 1, 6, 0, xid, 0, 0x8000, *[b'\0' * 4] * 4, mac + b'\0' * 10, b'', b'')
+    boot = struct.pack('!BBBBIHH4s4s4s4s16s64s128s', 1, 1, 6, 0, xid, WAITED, 0x8000, *[b'\0' * 4] * 4, mac + b'\0' * 10, b'', b'')
     boot += b'\x63\x82\x53\x63\x35\x01\x01\xff' + b'\0' * 52
     udp = struct.pack('!HHHH', 68, 67, 8 + len(boot), 0) + boot
     ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), xid & 0xffff, 0, 64, 17, 0, b'\0' * 4, b'\xff' * 4)

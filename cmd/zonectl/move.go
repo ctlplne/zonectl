@@ -286,6 +286,14 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 					return nil
 				}
 				all := ddi.Together(list)
+				zones := []string{s.Provider.Scope.Zone, s.Provider.Scope.Reverse}
+				for _, z := range s.Move.Zones {
+					zones = append(zones, z.Name)
+				}
+				if lost := all.Beyond(zones); len(lost) > 0 {
+					problem = "The site configuration does not name " + firstOf(lost) + " in Zones of Move any more, so nobody sees what this move created there. Add it again, and then withdraw the move."
+					return nil
+				}
 				next, _ = all.Undo(rows)
 			}
 			next = slices.DeleteFunc(next, func(x ddi.MoveSet) bool { return slices.Contains(refused.Keys, x.Key()) })

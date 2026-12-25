@@ -44,6 +44,17 @@ new(){
   want=$(dpkg-query -W -f '${Conffiles}\n' "kea-dhcp$f-server" 2>/dev/null | awk -v p="$path" '$1==p{print $2}')
   if [ -e "$path" ] && [ "$(md5sum <"$path" | cut -d' ' -f1)" != "$want" ]; then stop "Someone has changed $path. This script is only for a new server."; fi
  done
+ # PowerDNS and its resolver could serve somebody already, with any kind of database.
+ for own in pdns-server:/etc/powerdns/pdns.conf pdns-recursor:/etc/powerdns/recursor.conf pdns-recursor:/etc/powerdns/recursor.lua; do
+  path=${own#*:}
+  want=$(dpkg-query -W -f '${Conffiles}\n' "${own%%:*}" 2>/dev/null | awk -v p="$path" '$1==p{print $2}')
+  if [ -e "$path" ] && [ "$(md5sum <"$path" | cut -d' ' -f1)" != "$want" ]; then stop "Someone has changed $path. This script is only for a new server."; fi
+ done
+ for path in /etc/powerdns/pdns.d/*.conf "$resolver"/*.conf; do
+  if [ -e "$path" ] && ! dpkg-query -S "$path" >/dev/null 2>&1; then stop "$path holds settings of somebody. This script is only for a new server."; fi
+ done
+ names=$(pdnsutil list-all-zones 2>/dev/null | head -3 | tr '\n' ' ' || true)
+ [ -z "$names" ] || stop "PowerDNS serves zones already, such as $names. This script is only for a new server."
  other=$(ss -Hlunp 'sport = :53' 2>/dev/null | grep -v 'pdns_recursor\|pdns_server' | grep -F -e "$ADDRESS:53" -e '0.0.0.0:53' -e '*:53' || true)
  [ -z "$other" ] || stop "Another program answers DNS queries at this address: $other"
  [ -z "$(cd / && as postgres psql -XqtAc "SELECT 1 FROM pg_database WHERE datname='zonectl'" 2>/dev/null)" ] || stop 'PostgreSQL has a database named zonectl already.'

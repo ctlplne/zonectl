@@ -50,7 +50,10 @@ zonectl refresh /lab/plan.csv >/dev/null
 : >/run/read-trace
 INNER
 
-wire -seconds 60 >"$out/wire-idle.json"
+# still measures what names and leases take without any management work. Other
+# programs share this computer, so it runs right before and after each situation.
+still(){ wire -seconds 60 >"$out/wire-still-$1.json"; }
+still 0
 echo 'PASS measured names and leases while management had nothing to do'
 
 wire -seconds 300 >"$out/wire-busy.json" & a=$!
@@ -70,6 +73,7 @@ size
 INNER
 wait "$a"; wait "$b"
 note batch_ms "$(sed -n 2p "$out/batch")"
+still 1
 guest 1 80 <<'INNER'
 missing=0
 for i in $(seq "$1" "$2"); do
@@ -121,6 +125,7 @@ test "$(grep -cx 'accepted A' /run/read-trace)" = 100
 test "$(grep -cx 'accepted PTR' /run/read-trace)" = 100
 INNER
 note backlog_ms "$(sed -n 1p "$out/backlog")"
+still 2
 echo 'PASS 20 scheduled changes waited while the servers did not listen, and then finished by themselves, each record with exactly one write'
 
 # The database goes away for 30 seconds and comes back.
@@ -144,6 +149,7 @@ note database_ms "$(sed -n 1p "$out/outage")"
 echo 'PASS management answered again after its database came back, with the same history and without a restart'
 
 # No management at all.
+still 3
 guest <<'INNER'
 . /run/load.sh
 stop_api
@@ -160,6 +166,7 @@ echo "$(($(date +%s%3N)-begin))"
 zonectl history | sha256sum | cmp - /run/history
 INNER
 note start_ms "$(sed -n 1p "$out/start")"
+still 4
 echo 'PASS measured names and leases without management and its database, and started both again'
 
 # A long quiet day in short: people read, devices renew, and nothing may grow.

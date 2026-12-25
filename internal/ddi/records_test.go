@@ -263,7 +263,7 @@ func TestRecordExpectedAnswers(t *testing.T) {
 }
 
 func TestSentence(t *testing.T) {
-	for in, want := range map[string]string{"": "", "no answer": "No answer.", "Done.": "Done.", "ns.lab.test. is needed": "ns.lab.test. is needed.", "web.lab.test. A: x": "web.lab.test. A: x.", "it gave up.": "It gave up."} {
+	for in, want := range map[string]string{"": "", "no answer": "No answer.", "Done.": "Done.", "ns.lab.test. is needed": "ns.lab.test. is needed.", "web.lab.test. A: x": "web.lab.test. A: x.", "it gave up.": "It gave up.", "zonectl only reads it": "zonectl only reads it.", "it belongs to example.com.. Change it": "It belongs to example.com. Change it."} {
 		if got := Sentence(in); got != want {
 			t.Errorf("%q: %q", in, got)
 		}

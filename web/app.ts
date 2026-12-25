@@ -678,7 +678,8 @@ function drawHistory(place:HTMLElement,events:HistoryEvent[]){
  const body=t.createTBody()
  for(const e of events){
   const b=e.Body??{},r=body.insertRow()
-  const detail=[b.Action?actions[b.Action]??b.Action:'',b.Reason??'',b.Result??'',...(Array.isArray(b.Reasons)?b.Reasons:[]),...(Array.isArray(b.Notes)?b.Notes:[])].filter(Boolean).join('. ')
+  const step=b.Action?(actions[b.Action]??b.Action)+(b.Server?' at '+b.Server:'')+(b.Together?', together with '+(b.Together-1)+' other devices':''):''
+  const detail=[step,b.Reason??'',b.Result??'',...(Array.isArray(b.Reasons)?b.Reasons:[]),...(Array.isArray(b.Notes)?b.Notes:[])].filter(Boolean).join('. ')
   for(const v of [e.Occurred,e.Actor,kinds[e.Kind]??e.Kind,detail])r.insertCell().textContent=v
  }
  const raw=document.createElement('details'),title=document.createElement('summary'),pre=document.createElement('pre')

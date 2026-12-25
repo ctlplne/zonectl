@@ -251,13 +251,14 @@ type zoneAPI struct {
 	zones map[string]map[string]any
 	allow []string
 	gone  bool
+	down  string // requests with this method fail
 }
 
 func (r *zoneAPI) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	path := strings.TrimPrefix(q.URL.Path, "/api/v1/servers/localhost")
 	name := strings.TrimPrefix(path, "/zones/")
 	switch {
-	case r.gone:
+	case r.gone, q.Method == r.down:
 		w.WriteHeader(500)
 	case path == "/cache/flush":
 		w.Write([]byte(`{"count":2,"result":"Flushed cache."}`))
@@ -315,6 +316,28 @@ func TestForwardingLifecycle(t *testing.T) {
 	b.dnsDown.Store(false)
 	if d = b.records("client", step("check", d)); d.State != "verified" {
 		t.Fatalf("%+v", d)
+	}
+	// A removal that failed takes nothing from us, so the step can be repeated.
+	e := b.askRecords("developer", "rec-fwd-04", "action,name,type\ndelete,corp.example,FORWARD")
+	b.records("reviewer", step("approve", e))
+	api.down = "DELETE"
+	contains(t, b.do("netops", "records", step("apply", e), 409, nil), "gave no clear answer")
+	if r := b.zone("client", "?q=corp.example"); len(r.Sets) != 1 || r.Sets[0].Keeper != "" {
+		t.Fatalf("%+v", r.Sets)
+	}
+	api.down = ""
+	if e = b.records("netops", step("apply", e)); e.State != "verified" {
+		t.Fatalf("%+v", e)
+	}
+	// Servers that look further arrive in two steps. Nobody may leave it at the first.
+	f := b.askRecords("developer", "rec-fwd-05", "name,type,value\n.,FORWARD,resolver 198.51.100.55")
+	b.records("reviewer", step("approve", f))
+	api.down = "PUT"
+	contains(t, b.do("netops", "records", step("apply", f), 409, nil), "gave no clear answer")
+	contains(t, b.do("reviewer", "records", step("cancel", f), 409, nil), "The resolver asks the new servers for all other names already, but as if they held the zone themselves. Publish this change again, which finishes it.")
+	api.down = ""
+	if f = b.records("netops", step("apply", f)); f.State != "verified" || api.zones["."]["recursion_desired"] != true {
+		t.Fatalf("%+v %+v", f, api.zones["."])
 	}
 	b.do("developer", "forget", obj{"Name": "www.corp.example"}, 403, nil)
 	b.do("netops", "forget", obj{"Name": "a b"}, 400, nil)

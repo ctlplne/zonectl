@@ -537,6 +537,10 @@ type RecordRules struct {
 	// are the addresses of all DNS servers of the site.
 	Resolver string
 	Servers  []string
+	// Homes names the authoritative servers of each zone, with their ports.
+	Homes map[string][]string
+	// Self lists where the resolver itself answers.
+	Self []string
 	// Own lists the forwarded zones that a change here has set.
 	Own  map[string]bool
 	DHCP DHCPServer
@@ -557,22 +561,82 @@ func (r RecordRules) Known(changes []SetChange) error {
 		if why := r.Unread[c.Zone]; why != "" {
 			return errors.New("the zone " + c.Zone + " cannot be read now: " + why)
 		}
+		// What nobody reads any more looks as if it were gone.
+		if Setting(c.Type) && !r.Writes(c.Type) {
+			return errors.New("the site configuration does not let zonectl change settings of the type " + c.Type + " any more. Allow it again before you go on with this change")
+		}
+		if !Setting(c.Type) && !slices.Contains(r.zones(), c.Zone) || c.Type == PolicyType && c.Zone != r.Policy {
+			return errors.New("the site configuration does not name the zone " + c.Zone + " any more. Add it again before you go on with this change")
+		}
 		if c.Type == DHCPType && len(r.DHCP.Apart) > 0 {
-			return errors.New(strings.Join(r.DHCP.Pair, " and ") + " have different settings for this subnet (" + strings.Join(r.DHCP.Apart, ", ") + "). Make them equal first")
+			return errors.New("the DHCP servers " + strings.Join(r.DHCP.Pair, " and ") + " have different settings for this subnet (" + strings.Join(r.DHCP.Apart, ", ") + "). Make them equal first")
 		}
 	}
 	return nil
 }
 
-// During returns the rules for a change that is under way. It reaches the servers
-// of a DHCP pair one after the other, so they can differ in what it sets.
+// During returns the rules for a change that is under way. What has reached only a
+// part of the servers counts as still to do.
 func (r RecordRules) During(c RecordChange) RecordRules {
-	if c.Sent != nil && !slices.ContainsFunc(r.DHCP.Apart, func(name string) bool {
-		return !slices.ContainsFunc(c.Sets, func(s SetChange) bool { return s.Type == DHCPType && s.Name == name+"."+DHCPZone })
-	}) {
+	if c.Sent == nil {
+		return r
+	}
+	if r.pairOnly(c) {
 		r.DHCP.Apart = nil
 	}
+	for _, s := range c.Sets {
+		if i := s.half(r.Records); i >= 0 {
+			r.Records = slices.Clone(r.Records)
+			if s.Before == nil {
+				r.Records = slices.Delete(r.Records, i, i+1)
+			} else {
+				r.Records[i].Values = s.Before.Values
+			}
+		}
+	}
 	return r
+}
+
+// Left lists what is still to do of a change. In a DHCP pair, a setting is still to
+// do as long as one of the servers lacks it, whichever that is.
+func (r RecordRules) Left(c RecordChange) ([]SetChange, error) {
+	left, err := Remaining(c.Sets, r.During(c).Records)
+	if err != nil || c.Sent == nil || len(r.DHCP.Apart) == 0 || !r.pairOnly(c) {
+		return left, err
+	}
+	out := []SetChange{}
+	for _, s := range c.Sets {
+		lacks := s.Type == DHCPType && slices.Contains(r.DHCP.Apart, strings.TrimSuffix(s.Name, "."+DHCPZone))
+		if lacks || slices.ContainsFunc(left, func(x SetChange) bool { return x.Zone == s.Zone && x.key() == s.key() }) {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+// Partly says what a change has reached so far, if that is neither nothing nor all
+// of one setting. It cannot be left like this.
+func (r RecordRules) Partly(c RecordChange) string {
+	if c.Sent == nil {
+		return ""
+	}
+	if len(r.DHCP.Apart) > 0 && r.pairOnly(c) {
+		return "One server of the DHCP pair has this change already"
+	}
+	for _, s := range c.Sets {
+		if s.half(r.Records) >= 0 {
+			return "The resolver asks the new servers for " + zoneText(s.Name) + " already, but as if they held the zone themselves"
+		}
+	}
+	return ""
+}
+
+// pairOnly tells whether the servers of a DHCP pair differ in nothing but what
+// this change sets. It reaches one of them after the other.
+func (r RecordRules) pairOnly(c RecordChange) bool {
+	return !slices.ContainsFunc(r.DHCP.Apart, func(name string) bool {
+		return !slices.ContainsFunc(c.Sets, func(s SetChange) bool { return s.Type == DHCPType && s.Name == name+"."+DHCPZone })
+	})
 }
 
 // zones lists the zones that these rules are about.
@@ -823,12 +887,13 @@ func (r RecordRules) Changes(steps []RecordStep) ([]SetChange, []string, error) 
 }
 
 // Sentence begins a message with a capital letter and ends it with a full stop.
-// A DNS name at the beginning stays as it is.
+// A DNS name at the beginning stays as it is, and so does the name zonectl.
 func Sentence(s string) string {
-	if s = strings.TrimSuffix(s, "."); s == "" {
+	// A full name already ends with a dot.
+	if s = strings.TrimSuffix(strings.ReplaceAll(s, ".. ", ". "), "."); s == "" {
 		return ""
 	}
-	if first, _, _ := strings.Cut(s, " "); !strings.Contains(strings.Trim(first, ".,:"), ".") {
+	if first, _, _ := strings.Cut(s, " "); first != "zonectl" && !strings.Contains(strings.Trim(first, ".,:"), ".") {
 		s = strings.ToUpper(s[:1]) + s[1:]
 	}
 	return s + "."
@@ -887,9 +952,9 @@ func (r RecordRules) Check(changes []SetChange) ([]string, error) {
 		return nil, fmt.Errorf("one change holds up to %d record sets", MaxRecordSets)
 	}
 	notes := []string{}
-	leads := r.leads(changes)
+	leads, near := r.leads(changes), &around{r, changes, map[string]zoneSets{}}
 	for _, part := range r.parts(changes) {
-		more, err := r.in(part[0].Zone).check(part, leads)
+		more, err := r.in(part[0].Zone).check(part, leads, near)
 		if err != nil {
 			return nil, err
 		}
@@ -900,6 +965,49 @@ func (r RecordRules) Check(changes []SetChange) ([]string, error) {
 		}
 	}
 	return notes, nil
+}
+
+// around looks at every zone of the site as a change leaves it.
+type around struct {
+	rules   RecordRules
+	changes []SetChange
+	read    map[string]zoneSets
+}
+
+func (a *around) zone(name string) zoneSets {
+	if a.read[name] == nil {
+		a.read[name] = a.rules.in(name).after(a.changes)
+	}
+	return a.read[name]
+}
+
+// at returns the closest zone that holds a name, with its sets. It returns nothing
+// for a name of others and for a zone that could not be read.
+func (a *around) at(name string) (string, zoneSets) {
+	zone := a.rules.zoneOf(name, "")
+	if zone == "" || a.rules.Unread[zone] != "" {
+		return "", nil
+	}
+	return zone, a.zone(zone)
+}
+
+// Blind names the zones in which nobody could look for records that lead to a name
+// which a change takes away. It is no part of what is approved, because a zone can
+// be silent for a moment only.
+func (r RecordRules) Blind(changes []SetChange) string {
+	if !slices.ContainsFunc(changes, func(c SetChange) bool { return !Setting(c.Type) && (c.After == nil || c.Type == "CNAME") }) {
+		return ""
+	}
+	var silent []string
+	for _, zone := range r.More {
+		if r.Unread[zone] != "" {
+			silent = append(silent, zone)
+		}
+	}
+	if len(silent) == 0 {
+		return ""
+	}
+	return "Records that lead to these names could stand in " + some5(silent) + ", which cannot be read now."
 }
 
 // leads maps each name to the sets of any zone that lead to it after a change.
@@ -925,7 +1033,7 @@ func (r RecordRules) leads(changes []SetChange) map[string][]string {
 	return out
 }
 
-func (r RecordRules) check(changes []SetChange, pointed map[string][]string) ([]string, error) {
+func (r RecordRules) check(changes []SetChange, pointed map[string][]string, near *around) ([]string, error) {
 	changes, others := slices.Clone(changes), slices.DeleteFunc(slices.Clone(changes), func(c SetChange) bool { return !Setting(c.Type) })
 	changes = slices.DeleteFunc(changes, func(c SetChange) bool { return Setting(c.Type) })
 	before, z := r.sets(), r.sets()
@@ -963,12 +1071,13 @@ func (r RecordRules) check(changes []SetChange, pointed map[string][]string) ([]
 		}
 	}
 	for _, c := range changes {
-		if err := r.checkSet(c, z, note); err != nil {
+		if err := r.checkSet(c, z, near, note); err != nil {
 			return nil, err
 		}
+		near.glue(c, note)
 	}
 	for _, name := range touched {
-		if err := r.checkName(name, before, z, pointed, note); err != nil {
+		if err := r.checkName(name, before, z, pointed, near, note); err != nil {
 			return nil, err
 		}
 	}
@@ -993,7 +1102,7 @@ func (r RecordRules) check(changes []SetChange, pointed map[string][]string) ([]
 		case c.Type == AccessType:
 			err = r.checkAccess(c, note)
 		case c.Type == ForwardType:
-			err = r.checkForward(c, is, note)
+			err = r.checkForward(c, is, near.rules.zones(), note)
 		case c.Type == DHCPType:
 			dhcp = append(dhcp, c)
 		default:
@@ -1011,7 +1120,23 @@ func (r RecordRules) check(changes []SetChange, pointed map[string][]string) ([]
 	return notes, nil
 }
 
-func (r RecordRules) checkSet(c SetChange, z zoneSets, note func(string, ...any)) error {
+// glue tells about a copy of an address in the zone above. It leads there to a name
+// server, and zonectl writes a name only into its closest zone.
+func (a *around) glue(c SetChange, note func(string, ...any)) {
+	if c.Type != "A" && c.Type != "AAAA" {
+		return
+	}
+	for _, up := range a.rules.zones() {
+		if up == c.Zone || !dns.IsSubDomain(up, c.Name) || a.rules.Unread[up] != "" {
+			continue
+		}
+		if set := a.zone(up)[c.Name][c.Type]; set != nil && (c.After == nil || !slices.Equal(set.Values, c.After.Values)) {
+			note("%s keeps its own copy of the address of %s, %s. zonectl does not change it there. Compare it at the DNS provider.", up, c.Name, strings.Join(set.Values, ", "))
+		}
+	}
+}
+
+func (r RecordRules) checkSet(c SetChange, z zoneSets, near *around, note func(string, ...any)) error {
 	if c.Before != nil {
 		note("Caches can keep the old answer for %s for up to %s.", c.Label(), seconds(int64(c.Before.TTL)))
 	}
@@ -1042,8 +1167,9 @@ func (r RecordRules) checkSet(c SetChange, z zoneSets, note func(string, ...any)
 			if t == c.Name {
 				return errors.New(c.Name + " cannot be an alias of itself")
 			}
+			alias := func(name string) []string { _, sets := near.at(name); return points(sets[name]["CNAME"]) }
 			at, seen := t, []string{c.Name}
-			for next := points(z[at]["CNAME"]); len(next) > 0; next = points(z[at]["CNAME"]) {
+			for next := alias(at); len(next) > 0; next = alias(at) {
 				if slices.Contains(seen, at) {
 					return errors.New(c.Name + " would become part of a circle of aliases: " + strings.Join(append(seen, at), ", "))
 				}
@@ -1056,17 +1182,19 @@ func (r RecordRules) checkSet(c SetChange, z zoneSets, note func(string, ...any)
 				note("%s leads to its address through %d aliases.", c.Name, len(seen))
 			}
 		}
-		if !dns.IsSubDomain(c.Zone, t) || c.Type == "PTR" || c.Type == "DNAME" || z.cut(c.Zone, t) != "" || z[t]["NS"] != nil && t != c.Zone && c.Type != "NS" {
+		// The goal can stand in another zone of this site.
+		zone, there := near.at(t)
+		if zone == "" || c.Type == "PTR" || c.Type == "DNAME" || there.cut(zone, t) != "" || there[t]["NS"] != nil && t != zone && c.Type != "NS" {
 			continue
 		}
 		switch {
 		case c.Type == "CNAME":
-			if len(z[t]) == 0 && wildcard(z, c.Zone, t) == "" {
+			if len(there[t]) == 0 && wildcard(there, zone, t) == "" {
 				note("%s points to %s, which does not exist.", c.Label(), t)
 			}
-		case z[t]["CNAME"] != nil:
+		case there[t]["CNAME"] != nil:
 			return fmt.Errorf("%s points to %s, which is an alias. Point it to the real name", c.Label(), t)
-		case !z.address(t) && wildcard(z, c.Zone, t) == "":
+		case !there.address(t) && wildcard(there, zone, t) == "":
 			note("%s points to %s, which has no address.", c.Label(), t)
 		}
 	}
@@ -1096,7 +1224,7 @@ func wildcard(z zoneSets, zone, name string) string {
 	return ""
 }
 
-func (r RecordRules) checkName(name string, before, z zoneSets, pointed map[string][]string, note func(string, ...any)) error {
+func (r RecordRules) checkName(name string, before, z zoneSets, pointed map[string][]string, near *around, note func(string, ...any)) error {
 	zone := r.zoneOf(name, "")
 	var types []string
 	for t := range z[name] {
@@ -1158,7 +1286,11 @@ func (r RecordRules) checkName(name string, before, z zoneSets, pointed map[stri
 				return fmt.Errorf("%s would be delegated, so its own %s record would no longer be answered. Remove it in the same change", name, t)
 			}
 		}
-		if hidden := below(func(other, t string) bool { return slices.Contains(hosts, other) && (t == "A" || t == "AAAA") }); len(hidden) > 0 {
+		// What this zone still has of a lower zone of this site is answered from there.
+		lower := func(other string) bool { child, _ := near.at(other); return child != "" && child != zone }
+		if hidden := below(func(other, t string) bool {
+			return slices.Contains(hosts, other) && (t == "A" || t == "AAAA") || lower(other)
+		}); len(hidden) > 0 {
 			return fmt.Errorf("%s would be delegated, and these names below it would no longer be answered: %s", name, some5(hidden))
 		}
 		for host := range r.Held {
@@ -1167,9 +1299,19 @@ func (r RecordRules) checkName(name string, before, z zoneSets, pointed map[stri
 			}
 		}
 		for _, h := range hosts {
-			if dns.IsSubDomain(name, h) && !z.address(h) {
-				return fmt.Errorf("the name server %s is inside %s, so nobody could find it. Add its address in the same change", h, name)
+			if !dns.IsSubDomain(name, h) || z.address(h) {
+				continue
 			}
+			child, there := near.at(h)
+			switch {
+			case child == "" || child == zone:
+				return fmt.Errorf("the name server %s is inside %s, so nobody could find it. Add its address in the same change", h, name)
+			case !there.address(h):
+				return fmt.Errorf("the name server %s has no address in %s. Add it in the same change", h, child)
+			case !slices.Equal(near.rules.Homes[child], near.rules.Homes[zone]):
+				return fmt.Errorf("the name server %s is inside %s, which other servers answer. So %s needs its address as well, and zonectl writes this name only into %s. Add it to %s at the DNS provider first, or name a server outside", h, name, zone, child, zone)
+			}
+			// The same servers answer both zones, so nobody has to find this one first.
 		}
 		if before[name]["NS"] == nil {
 			note("Everything below %s will be answered by %s only. Check that they serve that zone before you approve.", name, some5(hosts))

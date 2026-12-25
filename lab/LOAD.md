@@ -49,7 +49,7 @@ People have to sign in again after management restarts.
 
 `make scale-test` loads 64 sites into PostgreSQL and reads them, without DNS or DHCP servers. It takes about three minutes.
 
-`./lab/load` measures real PowerDNS and Kea servers, a resolver, 40 devices that keep renewing, 20 readers and 100 changes. It takes about 80 minutes. Give it a shorter long run in minutes to try it:
+`./lab/load` measures real PowerDNS and Kea servers, a resolver, 40 devices that keep renewing, 20 readers and 100 changes. What names and leases take without any management work is measured right before and after each situation, because other programs on the same computer change it. It takes about 85 minutes. Give it a shorter long run in minutes to try it:
 
 ```sh
 make lab-bin

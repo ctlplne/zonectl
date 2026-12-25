@@ -82,6 +82,9 @@ func TestBulkIsAllOrNothing(t *testing.T) {
 	if out.Counts["awaiting-observation"] != 2 || out.Rows[1].State != "approved" || out.Rows[1].Problem == "" || b.values("printer-23.lab.test.") != "192.0.2.52" || b.values("printer-22.lab.test.") != "192.0.2.222" {
 		t.Fatalf("%+v", out)
 	}
+	if sets, _ := b.kept(); sets != 1 {
+		t.Fatal("two devices took", sets, "new configurations")
+	}
 	b.zones.Apply("lab.test.", rivalSet("printer-22.lab.test."), nil)
 	call("netops", "apply", "floor-three", "", first, 200)
 	if out.Counts["awaiting-observation"] != 3 {

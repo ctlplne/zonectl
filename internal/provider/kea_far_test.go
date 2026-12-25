@@ -114,6 +114,7 @@ func TestKeaAddresses(t *testing.T) {
 		{"https://kea1.example.com:8000/", "https://kea2.example.com:8000/", &KeaAccess{CertificateFile: "/run/crt", KeyFile: "/run/key"}, true},
 		{"http://127.0.0.1:8000/", "", nil, true},
 		{"/run/kea4", "https://kea2.example.com:8000/", nil, false}, // anybody could change that server
+		{"/run/kea4", "HTTPS://kea2.example.com:8000/", nil, false},
 		{"/run/kea4", "http://kea2.example.com:8000/", login, false},
 		{"https://kea1.example.com:8000/", "https://kea1.example.com:8000/", login, false},
 		{"https://zonectl:secret@kea1.example.com:8000/", "", login, false},
