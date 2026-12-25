@@ -141,10 +141,16 @@ func TestMoveBetweenProviders(t *testing.T) {
 	if !out.Ready || out.Left != 0 || out.Move.State != "staged" || len(out.Answers) != 0 || out.Counts["same"] != 6 {
 		t.Fatalf("%+v", out)
 	}
+	contains(t, out.Next, "It also has record sets that the current one lacks, so look at those first. Freeze changes")
 	sets, _ := next.List("lab.test.")
 	if n := len(sets); n != 8 { // three of its own and five copied
 		t.Fatal(n, sets)
 	}
+	// A signed zone needs a step at its parent before anyone moves it.
+	b.zones.Apply("lab.test.", nil, []standin.Set{{Name: "lab.test.", Type: "DNSKEY", TTL: 60, Values: []string{"257 3 13 mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ=="}}})
+	b.do("netops", "move", nil, 200, &out)
+	contains(t, out.Next, "Signed at the current provider: lab.test. If the parent zone has a DS record for that, remove it now")
+	b.zones.Apply("lab.test.", []standin.Set{{Name: "lab.test.", Type: "DNSKEY"}}, nil)
 
 	// After the cutover the old provider becomes the next one. A record that was
 	// added since shows up as missing there, so going back would not lose it.
@@ -170,6 +176,7 @@ func TestMoveBetweenProviders(t *testing.T) {
 	// Withdrawing takes back only what was copied and is still unchanged.
 	next.Apply("lab.test.", []standin.Set{{Name: "txt.lab.test.", Type: "TXT"}}, []standin.Set{{Name: "txt.lab.test.", Type: "TXT", TTL: 60, Values: []string{`"edited"`}}})
 	step("netops", "withdraw", second, 200)
+	contains(t, out.Next, "The withdrawal left these record sets at the new provider, because someone changed them after the copy: txt.lab.test. TXT. Decide there what becomes of them. Propose this move.")
 	sets, _ = next.List("lab.test.")
 	var left []string
 	for _, s := range sets {
@@ -181,5 +188,9 @@ func TestMoveBetweenProviders(t *testing.T) {
 	}
 	if h := b.do("netops", "history", nil, 200, nil); strings.Count(h, `"move-approved"`) != 2 || strings.Contains(h, "PRIVATE KEY") {
 		t.Fatal("wrong history")
+	}
+	next.Apply("lab.test.", []standin.Set{{Name: "txt.lab.test.", Type: "TXT"}}, nil)
+	if b.do("netops", "move", nil, 200, &out); strings.Contains(out.Next, "The withdrawal left") {
+		t.Fatal(out.Next)
 	}
 }

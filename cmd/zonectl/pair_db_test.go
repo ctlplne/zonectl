@@ -213,6 +213,17 @@ func (b *bench) freeze(id string) {
 	b.do("netops", "freeze", obj{"ID": id, "From": stamp(-time.Minute), "Until": stamp(time.Hour), "Reason": "Quarter end"}, 200, nil)
 }
 
+// An older history cannot tell what became of a change that has reached one server
+// only. A person has to know that this is the reason, and which device it is.
+func TestRestoreNamesAPairThatDiffers(t *testing.T) {
+	b, p := paired(t, "hot-standby", "standby")
+	b.grantPair(p)
+	w := b.approved("printer-07-001", "07")
+	p.Refused(p.First, "config-set", "out of memory")
+	b.do("netops", "apply", obj{"ID": w.Plan.ID, "Revision": w.Revision}, 409, nil)
+	contains(t, b.do("netops", "restore", nil, 409, nil), "Nothing can be reconciled before both DHCP servers agree. The supported subnet settings or reservations differ between Kea peers: the reservation of 192.0.2.50. Correct this at the servers and compare again.")
+}
+
 // Two servers must not stay unequal. Once one of them has a change, the other one
 // gets it too, also while changes are frozen.
 func TestPairGoesOnInAFreeze(t *testing.T) {

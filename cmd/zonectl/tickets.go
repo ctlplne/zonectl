@@ -60,8 +60,8 @@ var ticketSteps = map[string]string{
 	"net-withdrawn":        "Withdrawn by %s.",
 	"move-proposed":        "Asked for by %s.",
 	"move-approved":        "Approved by %s.",
-	"move-staged":          "The next DNS provider holds every record. Now change the delegation.",
-	"move-withdrawn":       "Withdrawn by %s. The next DNS provider holds none of these records any more.",
+	"move-staged":          "The approved records are copied. Compare both providers in zonectl before anyone changes the delegation.",
+	"move-withdrawn":       "Withdrawn by %s.",
 }
 
 // The name of a change starts with its kind, because people choose the IDs of
@@ -89,7 +89,7 @@ func noteOf(h *history, e store.Event) (n ticketNote, ok bool) {
 		From, To, Retirement                 string
 		Until                                *time.Time
 		Sets                                 []ddi.SetChange
-		Summary                              []string
+		Summary, Stays                       []string
 		Plan                                 ddi.Plan
 	}
 	step, wanted := ticketSteps[e.Kind]
@@ -129,6 +129,9 @@ func noteOf(h *history, e store.Event) (n ticketNote, ok bool) {
 				n.Title += fmt.Sprintf(" and %d more", more)
 			}
 		}
+		if e.Kind == "record-cancelled" && len(b.Stays) > 0 {
+			n.Line += " These were published already and stay: " + firstOf(b.Stays) + "."
+		}
 		if n.Text = strings.Join(sets, "\n"); b.Until != nil {
 			n.Text += "\n\nEnds by itself at " + b.Until.UTC().Format(time.RFC3339) + "."
 		}
@@ -140,6 +143,11 @@ func noteOf(h *history, e store.Event) (n ticketNote, ok bool) {
 	case "move":
 		// The rest of the name follows from the history.
 		n.Change, n.Title = moveTicket, "Move DNS from "+b.From+" to "+b.To
+		if e.Kind == "move-withdrawn" && len(b.Stays) > 0 {
+			n.Line += " Someone changed these records after the copy, so they stay at the next DNS provider: " + firstOf(b.Stays) + "."
+		} else if e.Kind == "move-withdrawn" {
+			n.Line += " The next DNS provider holds none of the copied records any more."
+		}
 	default:
 		p := b.Plan
 		if n.Change, reason = p.ID, p.Reason; p.ID == "" {

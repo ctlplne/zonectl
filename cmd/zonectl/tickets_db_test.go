@@ -196,10 +196,13 @@ func TestTicketsCloseWithTheirChange(t *testing.T) {
 	for _, r := range []string{"list-1", "list-2"} {
 		add("move-proposed", obj{"Revision": r, "From": "PowerDNS", "To": "Route 53", "Reason": "Data center closes"})
 	}
-	add("move-withdrawn", obj{"Revision": "list-2", "Reason": "Wrong zone"})
+	add("move-staged", obj{"Revision": "list-2", "Reason": "Data center closes"})
+	add("move-withdrawn", obj{"Revision": "list-2", "Reason": "Wrong zone", "Stays": []string{"txt.lab.test. TXT"}})
 	add("move-proposed", obj{"Revision": "list-2", "From": "PowerDNS", "To": "Route 53", "Reason": "Again"})
-	d.follow(4)
-	d.is(6, "Move DNS from PowerDNS to Route 53 (bench)", closed, "Asked for by netops. Data center closes", "Asked for by netops. Data center closes", "Withdrawn by netops. The next DNS provider holds none of these records any more.")
+	d.follow(5)
+	d.is(6, "Move DNS from PowerDNS to Route 53 (bench)", closed, "Asked for by netops. Data center closes", "Asked for by netops. Data center closes",
+		"The approved records are copied. Compare both providers in zonectl before anyone changes the delegation.",
+		"Withdrawn by netops. Someone changed these records after the copy, so they stay at the next DNS provider: txt.lab.test. TXT.")
 	d.is(7, "Move DNS from PowerDNS to Route 53 (bench)", "open", "Asked for by netops. Again")
 	add("move-proposed", obj{"Revision": "list-3", "From": "Route 53", "To": "BIND 9", "Reason": "Own servers again"})
 	add("move-approved", obj{"Revision": "list-3", "Reason": "yes"})

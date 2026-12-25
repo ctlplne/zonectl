@@ -81,6 +81,9 @@ func TestDomainsFromCheckToRepair(t *testing.T) {
 	if open() != "" || len(out.Alerts) != 1 || out.Alerts[0].State != "fixed" || out.Next != "Nothing is waiting." {
 		t.Fatal(out)
 	}
+	if got := b.leaving()["domains.csv"]; !strings.HasSuffix(got, "\nedge.test.,Registrar A,Web team,2099-01-01,manual,ns1.other.test.\n") {
+		t.Fatalf("whoever leaves loses the register: %q", got)
+	}
 	moved.Store(true)
 	b.do("netops", "delegation", obj{"Check": "now"}, 200, &out)
 	if open() != "warning Web team" || !strings.Contains(out.Alerts[0].Problem, "unexpected ns9.elsewhere.test.") {

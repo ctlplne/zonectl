@@ -121,6 +121,75 @@ func TestFurtherZonesGetFiles(t *testing.T) {
 	}
 }
 
+func TestResolverGetsFiles(t *testing.T) {
+	b := sample()
+	set := func(typ, name string, values ...string) ddi.Record {
+		zone := ddi.AccessName
+		if typ == ddi.DHCPType {
+			zone = ddi.DHCPZone
+		}
+		return ddi.Record{Zone: zone, Name: name, Type: typ, Values: values}
+	}
+	b.Settings = []ddi.Record{
+		set(ddi.AccessType, ddi.AccessName, "!192.0.2.66/32", "192.0.2.0/24", "2001:db8::/32", "192.0.2.0/24\nwebserver=yes"),
+		set(ddi.ForwardType, ".", "resolver 198.51.100.1:53", "resolver [2001:db8::53]:5353"),
+		set(ddi.ForwardType, "corp.example.", "authority 192.0.2.30:53"),
+		set(ddi.ForwardType, "evil.example.\n+.", "authority 192.0.2.66:53"),
+		set(ddi.ForwardType, "odd.example.", "authority 192.0.2.66:53;192.0.2.67"),
+		set(ddi.DHCPType, "pool.dhcp.", "192.0.2.100 - 192.0.2.149"), set(ddi.DHCPType, "lease-time.dhcp.", "3600"),
+		set(ddi.DHCPType, "ntp-servers.dhcp.", "192.0.2.5, 192.0.2.6"), set(ddi.DHCPType, "domain-name.dhcp.", "older.test"),
+	}
+	special := set(ddi.DHCPType, "time-servers.dhcp.", "192.0.2.7")
+	special.Policy = "only some devices get it"
+	b.Settings = append(b.Settings, special)
+	b.Inventory.Network.Unread = []string{"option ntp-servers", "option time-servers for class phones", "option time-servers"}
+	b.Policy = "policy.test."
+	b.Zones = []ddi.Record{{Zone: b.Policy, Name: b.Policy, Type: "SOA", TTL: 60, Values: []string{"ns.lab.test. h.lab.test. 1 3600 600 86400 20"}}, {Zone: b.Policy, Name: b.Policy, Type: "NS", TTL: 60, Values: []string{"ns.lab.test."}},
+		{Zone: b.Policy, Name: "*.ads.example.policy.test.", Type: "CNAME", TTL: 60, Values: []string{"."}}, {Zone: b.Policy, Name: "32.66.2.0.192.rpz-ip.policy.test.", Type: "CNAME", TTL: 60, Values: []string{"rpz-passthru."}}}
+	out := files(t, b)
+	line := func(path string) string {
+		_, body, _ := strings.Cut(string(out[path]), "Recursor.")
+		_, body, _ = strings.Cut(body, "\n")
+		return strings.TrimPrefix(body, "# are resolvers. All others hold the zone themselves.\n")
+	}
+	if got := line("resolver/forward-zones.txt"); got != "+.=198.51.100.1:53, [2001:db8::53]:5353\ncorp.example.=192.0.2.30:53\n" {
+		t.Errorf("%q", got)
+	}
+	if got := line("resolver/allow-from.txt"); got != "!192.0.2.66/32\n192.0.2.0/24\n2001:db8::/32\n" {
+		t.Errorf("%q", got)
+	}
+	if zone := string(out["zones/policy.test.zone"]); !strings.Contains(zone, "*.ads.example.policy.test.\t60\tIN\tCNAME\t.\n") || !strings.Contains(zone, "rpz-passthru.") {
+		t.Error(zone)
+	}
+	kea, review := string(out["kea-dhcp4.json"]), string(out["REVIEW.txt"])
+	if !strings.Contains(kea, "192.0.2.5, 192.0.2.6") || strings.Contains(kea, "older.test") || strings.Contains(kea, "3600") || strings.Contains(kea, "192.0.2.7") {
+		t.Error(kea)
+	}
+	for _, want := range []string{`The network "192.0.2.0/24\nwebserver=yes" cannot be written`, `The servers for "evil.example.\n+." cannot be written`, `The servers for "odd.example." cannot`, "Load it as a response policy zone (RPZ)", "kea-dhcp4.json: option time-servers for class phones", "kea-dhcp4.json: option time-servers\n"} {
+		if !strings.Contains(review, want) {
+			t.Error("review lacks", want, review)
+		}
+	}
+	if strings.Contains(review, "ntp-servers") {
+		t.Error("an option is called missing, although the file has it")
+	}
+}
+
+func TestDomainRegisterGetsAFile(t *testing.T) {
+	b := sample()
+	if len(files(t, b)["domains.csv"]) > 0 {
+		t.Error("a file without any domain")
+	}
+	b.Domains = []ddi.Registration{{Name: "example.com.", Registrar: "=cmd()", Owner: "'Web, team", Expires: "2027-01-31", Renewal: "manual", Nameservers: []string{"ns1.example.net.", "ns2.example.net."}}}
+	raw := files(t, b)["domains.csv"]
+	if got, err := ddi.Registrations(strings.NewReader(string(raw))); err != nil || fmt.Sprint(got) != fmt.Sprint(b.Domains) {
+		t.Error(got, err)
+	}
+	if rows(t, raw)[1][1] != "'=cmd()" {
+		t.Error("a spreadsheet would run this text", string(raw))
+	}
+}
+
 func TestAliasBesideOthersIsNamed(t *testing.T) {
 	b := sample()
 	b.Inventory.Records = append(b.Inventory.Records, ddi.Record{Zone: "lab.test.", Name: "alias.lab.test.", Type: "TXT", TTL: 60, Values: []string{`"x"`}})

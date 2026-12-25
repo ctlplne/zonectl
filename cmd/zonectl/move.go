@@ -56,26 +56,35 @@ func (s *Server) compare(ctx context.Context) (from, to provider.Config, rows []
 	return from, to, ddi.CompareZones(a, b, to.Writes), nil
 }
 
-func (s *Server) moveReport(ctx context.Context) (moveReport, provider.Config, error) {
+// moveReport compares both providers and says what comes next.
+func (s *Server) moveReport(ctx context.Context) (out moveReport, to provider.Config, err error) {
+	var stays []string
 	from, to, rows, err := s.compare(ctx)
 	if err != nil {
 		return moveReport{}, to, err
 	}
-	out := moveReport{From: moveName(from), To: moveName(to), Checked: time.Now().UTC(), Counts: map[string]int{}, Rows: rows, Answers: []string{}}
+	out = moveReport{From: moveName(from), To: moveName(to), Checked: time.Now().UTC(), Counts: map[string]int{}, Rows: rows, Answers: []string{}}
 	for _, r := range rows {
 		out.Counts[r.State]++
 	}
 	out.Revision = ddi.MoveRevision(s.Provider.Scope, out.From, out.To, rows)
 	err = s.DB.Do(ctx, false, func(t *store.Tx) error {
 		list, e := t.Moves()
-		if n := len(list); e == nil && n > 0 && list[n-1].From == out.From && list[n-1].To == out.To && list[n-1].State != "withdrawn" {
-			out.Move = &list[n-1]
+		if n := len(list); e == nil && n > 0 && list[n-1].From == out.From && list[n-1].To == out.To {
+			if out.Move = &list[n-1]; out.Move.State == "withdrawn" {
+				stays, out.Move = out.Move.Left(rows), nil
+			}
 		}
 		return e
 	})
 	if err != nil {
 		return out, to, errors.New("the history cannot be read")
 	}
+	defer func() {
+		if len(stays) > 0 {
+			out.Next = strings.TrimSpace("The withdrawal left these record sets at the new provider, because someone changed them after the copy: " + firstOf(stays) + ". Decide there what becomes of them. " + out.Next)
+		}
+	}()
 	out.Left = out.Counts["missing"]
 	open := out.Counts["different"] + out.Counts["review"]
 	switch {
@@ -103,14 +112,24 @@ func (s *Server) moveReport(ctx context.Context) (moveReport, provider.Config, e
 	if out.Answers == nil {
 		out.Answers = []string{}
 	}
-	out.Ready = open == 0 && len(out.Answers) == 0 && len(all) > 0
+	signed, unknown := from.Signed(ctx, append([]string{from.Scope.Zone, from.Scope.Reverse}, to.MoreNames()...))
+	out.Ready = open == 0 && len(out.Answers) == 0 && len(all) > 0 && len(unknown) == 0
 	switch {
 	case len(out.Answers) > 0:
 		out.Next = "The new provider holds the records but answers some names differently. Check its servers before you go on."
 	case open > 0:
 		out.Next = "Settle the record sets marked different or review by hand, then check again."
+	case len(unknown) > 0:
+		out.Next = "The copy is complete, but the current provider did not tell whether these zones are signed: " + strings.TrimSuffix(firstOf(unknown), ".") + ". Compare again before anyone changes the delegation."
 	default:
-		out.Next = "Both providers hold the same records and the new one answers for them. Freeze changes, change the delegation or forwarding, and then configure this site for the new provider with the old one as its next provider."
+		out.Next = "Both providers hold the same records and the new one answers for them."
+		if out.Counts["extra"] > 0 {
+			out.Next = "The new provider holds every record of the current one and answers for them. It also has record sets that the current one lacks, so look at those first."
+		}
+		if len(signed) > 0 {
+			out.Next += " Signed at the current provider: " + strings.TrimSuffix(firstOf(signed), ".") + ". If the parent zone has a DS record for that, remove it now and wait until its lifetime has passed. Otherwise every resolver that validates refuses the answers of the new provider."
+		}
+		out.Next += " Freeze changes, change the delegation or forwarding, and then configure this site for the new provider with the old one as its next provider."
 	}
 	return out, to, nil
 }
@@ -214,7 +233,7 @@ func (s *Server) agreeMove(ctx context.Context, action, revision, reason string,
 	return problem, err
 }
 
-func refusedText(r provider.Refusal) string {
+func refusedText(r provider.Refusal, copying bool) string {
 	names := []string{}
 	for _, k := range r.Keys {
 		_, name, _ := strings.Cut(k, " ")
@@ -223,6 +242,9 @@ func refusedText(r provider.Refusal) string {
 	more := ""
 	if len(names) > moveShown {
 		names, more = names[:moveShown], " and others"
+	}
+	if !copying {
+		return "Everything else was removed, but the new provider keeps " + strings.Join(names, ", ") + more + ". " + r.Reason + ". Correct that there and withdraw the move again."
 	}
 	return "Everything else was copied, but the new provider does not accept " + strings.Join(names, ", ") + more + ". " + r.Reason + ". Often the name it points to does not exist. Correct it at the current provider, or add it by hand, and compare again."
 }
@@ -252,6 +274,7 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 		}
 		var m ddi.ZoneMove
 		var next []ddi.MoveSet
+		var stays []string
 		var mark store.Mark
 		err = s.DB.Do(ctx, true, func(t *store.Tx) error {
 			list, e := t.Moves()
@@ -294,11 +317,11 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 					problem = "The site configuration does not name " + firstOf(lost) + " in Zones of Move any more, so nobody sees what this move created there. Add it again, and then withdraw the move."
 					return nil
 				}
-				next, _ = all.Undo(rows)
+				next, stays = all.Undo(rows)
 			}
 			next = slices.DeleteFunc(next, func(x ddi.MoveSet) bool { return slices.Contains(refused.Keys, x.Key()) })
 			if len(next) == 0 && len(refused.Keys) > 0 {
-				problem = refusedText(refused)
+				problem = refusedText(refused, copying)
 				return nil
 			}
 			// One batch holds sets of one zone.
@@ -309,14 +332,16 @@ func (s *Server) runMove(ctx context.Context, copying bool, revision, reason str
 				}
 			}
 			if len(next) == 0 {
-				kind := "move-staged"
-				if !copying {
-					kind = "move-withdrawn"
-				}
 				if copying && m.State == "staged" {
 					return nil
 				}
-				return t.Append(u.ID, kind, rand.Text(), map[string]string{"Revision": revision, "Reason": reason})
+				kind, body := "move-staged", map[string]any{"Revision": revision, "Reason": reason}
+				if !copying {
+					if kind = "move-withdrawn"; len(stays) > 0 {
+						body["Stays"] = stays
+					}
+				}
+				return t.Append(u.ID, kind, rand.Text(), body)
 			}
 			keys := []string{}
 			for _, x := range next {

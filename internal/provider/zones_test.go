@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
 	"zonectl/internal/standin"
 )
@@ -161,6 +162,33 @@ func TestPowerDNSNamesFurtherZonesInItsWay(t *testing.T) {
 		if !slices.Contains(paths, want) {
 			t.Errorf("no %q in %q", want, paths)
 		}
+	}
+}
+
+// Whoever moves a signed zone must know it, and also that nobody could tell.
+func TestSignedZonesAreNamed(t *testing.T) {
+	key, err := dns.NewRR("lab.test. 60 IN DNSKEY 257 3 13 mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := func(w dns.ResponseWriter, q *dns.Msg) {
+		m := new(dns.Msg).SetReply(q)
+		m.Authoritative = true
+		switch q.Question[0].Name {
+		case "lab.test.":
+			m.Answer = []dns.RR{key}
+		case "2.0.192.in-addr.arpa.":
+			m.Rcode = dns.RcodeRefused
+		}
+		w.WriteMsg(m)
+	}
+	// The further zone has servers of its own, so nobody may ask the others for it.
+	servers(t, map[string]dns.HandlerFunc{"192.0.2.10:5300": answer, "198.51.100.1:53": answer})
+	c := newCloud(t, "route53", false).site
+	c.Zones = []MoreZone{{Name: "more.test.", ID: "ZMORE", Servers: []string{"198.51.100.1:53"}}, {Name: "gone.test.", ID: "ZGONE", Servers: []string{"198.51.100.9:53"}}}
+	signed, unknown := c.Signed(t.Context(), []string{"lab.test.", "2.0.192.in-addr.arpa.", "more.test.", "gone.test."})
+	if !slices.Equal(signed, []string{"lab.test."}) || !slices.Equal(unknown, []string{"2.0.192.in-addr.arpa.", "gone.test."}) {
+		t.Error(signed, unknown)
 	}
 }
 

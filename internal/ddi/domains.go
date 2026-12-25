@@ -123,7 +123,7 @@ func Registrations(r io.Reader) ([]Registration, error) {
 			return bad("repeats a domain")
 		}
 		seen[name] = true
-		d := Registration{Name: name, Registrar: strings.TrimSpace(f[1]), Owner: strings.TrimSpace(f[2]), Expires: f[3], Renewal: f[4]}
+		d := Registration{Name: name, Registrar: strings.TrimSpace(unquoted(f[1])), Owner: strings.TrimSpace(unquoted(f[2])), Expires: f[3], Renewal: f[4]}
 		if d.Registrar == "" || d.Owner == "" || len(d.Registrar) > 200 || len(d.Owner) > 200 {
 			return bad("needs a registrar and an owner of up to 200 bytes")
 		}
@@ -149,6 +149,15 @@ func Registrations(r io.Reader) ([]Registration, error) {
 			return nil, fmt.Errorf("one site can track up to %d domains", MaxDomains)
 		}
 	}
+}
+
+// DomainSheet writes a register in the form that Registrations reads.
+func DomainSheet(list []Registration) [][]string {
+	rows := [][]string{{"domain", "registrar", "owner", "expires", "renewal", "nameservers"}}
+	for _, d := range list {
+		rows = append(rows, []string{d.Name, Quoted(d.Registrar), Quoted(d.Owner), d.Expires, d.Renewal, strings.Join(d.Nameservers, " ")})
+	}
+	return rows
 }
 
 func differs(have, want []string) string {

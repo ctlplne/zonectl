@@ -677,6 +677,7 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 		return
 	}
 	var problems, notes []string
+	blind := func(text string) { in.Blind = append(in.Blind, text) }
 	hidden := 0
 	for _, x := range s.tenantSites() {
 		if x.Server == s {
@@ -691,18 +692,18 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 			further, unread := x.Provider.MoreRecords(ctx)
 			in.Further = append(in.Further, ddi.Snapshot{Scope: scope, Records: further})
 			for _, zone := range slices.Sorted(maps.Keys(unread)) {
-				problems = append(problems, "The zone "+zone+" of site "+scope.Site+" could not be searched for the old network. "+sentence(unread[zone]))
+				blind("The zone " + zone + " of site " + scope.Site + " could not be searched for the old network. " + sentence(unread[zone]))
 			}
 		}
 		switch {
 		case here && scope.Prefix == in.Target && in.To == nil:
 			if !mine {
-				problems = append(problems, "Site "+scope.Site+" serves "+in.Target+", but you have no role there.")
+				blind("Site " + scope.Site + " serves " + in.Target + ", but you have no role there.")
 				continue
 			}
 			side, err := x.look(ctx)
 			if err != nil {
-				problems = append(problems, err.Error()+".")
+				blind(err.Error() + ".")
 				continue
 			}
 			in.To = &side
@@ -713,12 +714,12 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 		default:
 			var last *savedEntry
 			if x.DB.Do(ctx, false, func(t *store.Tx) (e error) { last, e = x.lastSaved(t); return e }) != nil || last == nil || !last.complete {
-				problems = append(problems, "Site "+scope.Site+" has no complete saved data, so its records and settings could not be searched. Save its observations first.")
+				blind("Site " + scope.Site + " has no complete saved data, so its records and settings could not be searched. Save its observations first.")
 				continue
 			}
 			at := last.snap.Read()
 			if time.Since(at) > searchTrust {
-				problems = append(problems, "The saved data of site "+scope.Site+" is from "+at.Format(time.DateOnly)+". Save its observations again.")
+				blind("The saved data of site " + scope.Site + " is from " + at.Format(time.DateOnly) + ". Save its observations again.")
 			}
 			in.Elsewhere = append(in.Elsewhere, *last.snap)
 		}
@@ -736,7 +737,7 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 		further, unread := s.Provider.MoreRecords(ctx)
 		in.From.Records = slices.Concat(in.From.Records, further)
 		for _, zone := range slices.Sorted(maps.Keys(unread)) {
-			problems = append(problems, "The zone "+zone+" could not be searched for the old network. "+sentence(unread[zone]))
+			blind("The zone " + zone + " could not be searched for the old network. " + sentence(unread[zone]))
 		}
 	}
 	if len(in.Unsearched) > 0 {
@@ -765,7 +766,7 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 		notes = append(notes, "No site here looks after a network plan, so nobody checked whether "+in.Target+" is meant for something else.")
 	}
 	if hidden > 0 {
-		problems = append(problems, fmt.Sprintf("%d of your organization's other sites could not be searched for the old network, because you have no role there. Ask someone who does.", hidden))
+		blind(fmt.Sprintf("%d of your organization's other sites could not be searched for the old network, because you have no role there. Ask someone who does.", hidden))
 	}
 	in.Now = time.Now()
 	out, err := ddi.Renumber(in)

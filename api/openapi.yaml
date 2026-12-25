@@ -1384,6 +1384,9 @@ paths:
                   History: {type: array, items: {$ref: '#/components/schemas/Event'}}
                   Exceptions: {type: array, items: {type: string}}
                   Zones: {type: array, items: {$ref: '#/components/schemas/RRSet'}, description: Records of further zones}
+                  Policy: {type: string, description: The one among Zones whose records are rules about names of others}
+                  Settings: {type: array, items: {$ref: '#/components/schemas/RRSet'}, description: 'Who may ask the resolver, which servers it asks, and what the DHCP server gives to the devices of this subnet'}
+                  Domains: {type: array, items: {$ref: '#/components/schemas/Registration'}, description: The register of domains at registrars}
                   NetworkPlan:
                     type: object
                     description: Only from the site that looks after the network plan

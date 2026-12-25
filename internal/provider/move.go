@@ -159,6 +159,21 @@ func rrset(s ddi.MoveSet) ([]dns.RR, error) {
 	return out, nil
 }
 
+// Signed names the zones for which this provider has signing keys, and those for
+// which it did not tell. Resolvers that validate accept no other provider for such
+// a zone as long as its parent names these keys.
+func (c Config) Signed(ctx context.Context, zones []string) (signed, unknown []string) {
+	for _, zone := range zones {
+		switch a := c.Reply(ctx, c.Servers(zone)[0].Address, zone, "DNSKEY"); {
+		case a.Problem != "":
+			unknown = append(unknown, zone)
+		case len(a.Values) > 0:
+			signed = append(signed, zone)
+		}
+	}
+	return signed, unknown
+}
+
 // CreateSets adds record sets of one zone that do not exist yet.
 func (c Config) CreateSets(ctx context.Context, list []ddi.MoveSet) error {
 	if len(list) == 0 {

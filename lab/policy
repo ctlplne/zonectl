@@ -173,6 +173,40 @@ verified rec-access-2
 INNER
 test -z "$(from)"
 echo 'PASS a second network could ask the resolver after approval, also after a restart, and no longer once that was taken back. An open resolver was refused'
+# Whoever leaves zonectl takes the rules along. This second resolver gets nothing
+# but the files of an export.
+phase "$server" leaving <<'INNER'
+. /run/policy-lib.sh
+zonectl export >/run/export.json
+zonectl unpack /run/export.json /run/leaving >/dev/null
+mkdir -p /run/other
+cat >/run/other/recursor.conf <<END
+local-address=192.0.2.10
+local-port=5399
+socket-dir=/run/other
+dnssec=process-no-validate
+hint-file=no
+dont-query=
+security-poll-suffix=
+forward-zones-file=/run/leaving/resolver/forward-zones.txt
+allow-from-file=/run/leaving/resolver/allow-from.txt
+lua-config-file=/run/other/policy.lua
+END
+echo 'rpzFile("/run/leaving/zones/policy.test.zone", {policyName="policy.test."})' >/run/other/policy.lua
+pdns_recursor --config-dir=/run/other --daemon=no >/run/other.log 2>&1 &
+echo $! >/run/other.pid
+for i in $(seq 1 30);do if dig +short +tries=1 +time=1 -p 5399 @192.0.2.10 plotter.lab.test A | grep -q '^192';then break;fi; sleep 1;done
+grep -q 'Load it as a response policy zone' /run/leaving/REVIEW.txt
+INNER
+said(){ sed -n 's/.*status: \([A-Z]*\),.*/\1/p; s/^[^;].*[[:space:]]A[[:space:]][[:space:]]*\([0-9.]*\)$/\1/p' | xargs; }
+for name in old.example ads.example any.ads.example walled.example shop.ads.example plotter.lab.test nothing.lab.test; do
+ old=$(ask "$name" A | said); new=$(ask -p 5399 "$name" A | said)
+ if [ -z "$old" ] || [ "$old" != "$new" ]; then echo "$name: $old at the first resolver, $new at the second one"; docker exec "$server" tail -5 /run/other.log; exit 1; fi
+done
+test "$(ask -p 5399 walled.example A | said)" = 'NOERROR 192.0.2.46'; test "$(ask -p 5399 old.example A | said)" = NXDOMAIN
+test -z "$(docker exec "$client" dig +short +tries=1 +time=2 -b 198.18.5.9 -p 5399 @192.0.2.10 plotter.lab.test A 2>/dev/null | grep -v '^;' || true)"
+docker exec "$server" sh -c 'kill "$(cat /run/other.pid)"'
+echo 'PASS a second resolver got nothing but the files of an export. For a real client it blocked, redirected and forwarded the same names, and it refused the same network'
 phase "$server" caches <<'INNER'
 . /run/policy-lib.sh
 # The resolver remembers what was and what was not.

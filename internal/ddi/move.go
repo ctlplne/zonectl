@@ -48,6 +48,9 @@ type ZoneMove struct {
 	Steps                      []MoveSet
 	// Sent holds the sets that this move was allowed to create.
 	Sent []string
+	// Stays names the sets that its withdrawal left at the new provider, because
+	// somebody had changed them there.
+	Stays []string `json:",omitempty"`
 }
 
 // ownedByTarget are types that a provider makes itself.
@@ -250,6 +253,16 @@ func (m ZoneMove) Undo(rows []MoveRow) (remove []MoveSet, kept []string) {
 	return remove, kept
 }
 
+// Left names those sets of a withdrawn move that the new provider still has.
+func (m ZoneMove) Left(rows []MoveRow) (out []string) {
+	for _, r := range rows {
+		if name := r.Name + " " + r.Type; r.Target != nil && slices.Contains(m.Stays, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // Together joins the current move with the earlier ones between the same two
 // providers since the last withdrawal.
 func Together(list []ZoneMove) ZoneMove {
@@ -305,7 +318,7 @@ func Moves(events []WindowEvent) ([]ZoneMove, error) {
 		case "move-staged":
 			m.State = "staged"
 		case "move-withdrawn":
-			m.State = "withdrawn"
+			m.State, m.Stays = "withdrawn", b.Stays
 		}
 	}
 	return out, nil

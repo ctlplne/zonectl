@@ -17,7 +17,24 @@ import (
 	"zonectl/internal/ddi"
 	"zonectl/internal/provider"
 	"zonectl/internal/standin"
+	"zonectl/internal/unpack"
 )
+
+// leaving returns the files of an export.
+func (b *bench) leaving() map[string]string {
+	b.t.Helper()
+	var bundle unpack.Bundle
+	b.do("netops", "export", nil, 200, &bundle)
+	files, err := unpack.Files(bundle)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	out := map[string]string{}
+	for name, raw := range files {
+		out[name] = string(raw)
+	}
+	return out
+}
 
 func (b *bench) subnet() map[string]any {
 	b.mu.Lock()
@@ -106,6 +123,11 @@ func TestDHCPSettingsLifecycle(t *testing.T) {
 	sub := b.subnet()
 	if sub["valid-lifetime"] != float64(3600) || option(sub, "ntp-servers") != "192.0.2.5, 192.0.2.6" || option(sub, "domain-name") != "lab.test" || len(sub["reservations"].([]any)) != 1 {
 		t.Fatal(sub)
+	}
+	// Whoever leaves takes the new options along.
+	if out := b.leaving(); !strings.Contains(out["kea-dhcp4.json"], `"data": "192.0.2.5, 192.0.2.6",
+            "name": "ntp-servers"`) || strings.Contains(out["REVIEW.txt"], "ntp-servers") {
+		t.Error(out["kea-dhcp4.json"], out["REVIEW.txt"])
 	}
 	if until := time.Until(*c.CacheUntil); until < 7*time.Hour || until > 8*time.Hour+time.Minute {
 		t.Error("devices can keep the older settings for", until)
@@ -339,6 +361,10 @@ func TestForwardingLifecycle(t *testing.T) {
 	if f = b.records("netops", step("apply", f)); f.State != "verified" || api.zones["."]["recursion_desired"] != true {
 		t.Fatalf("%+v %+v", f, api.zones["."])
 	}
+	// Whoever leaves takes the servers and the networks along.
+	files := b.leaving()
+	contains(t, files["resolver/forward-zones.txt"], "\n+.=198.51.100.55:53\nlab.test.=192.0.2.10:5300\n")
+	contains(t, files["resolver/allow-from.txt"], "\n192.0.2.0/24\n")
 	b.do("developer", "forget", obj{"Name": "www.corp.example"}, 403, nil)
 	b.do("netops", "forget", obj{"Name": "a b"}, 400, nil)
 	contains(t, b.do("netops", "forget", obj{"Name": "www.corp.example"}, 200, nil), `"Entries":2`)
@@ -349,7 +375,9 @@ func TestForwardingLifecycle(t *testing.T) {
 	if r := b.zone("client", ""); len(r.Problems) != 2 {
 		t.Fatalf("%+v", r.Problems)
 	}
+	contains(t, b.do("netops", "export", nil, 200, nil), "The list of servers that the resolver asks could not be read and is missing here.")
 	b.Provider.Access = nil
+	contains(t, b.do("netops", "export", nil, 200, nil), "Which networks may ask it and which servers it asks is not exported.")
 	b.do("netops", "forget", obj{"Name": "www.corp.example"}, 409, nil)
 }
 

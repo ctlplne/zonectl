@@ -27,15 +27,25 @@ func (c Config) RecordZones(ctx context.Context) ([]ddi.Record, error) {
 	list, err := c.ReadZones(ctx)
 	if err == nil && c.Policy != "" {
 		var rules []ddi.Record
-		if rules, err = c.ReadZone(ctx, c.Policy); err != nil {
-			return nil, errors.New(c.Policy + " at " + c.DNSSystem() + ": " + err.Error())
+		if rules, err = c.PolicyZone(ctx); err != nil {
+			return nil, err
 		}
-		for i := range rules {
-			rules[i].Zone = c.Policy
-		}
-		list = append(list, ddi.PolicyRules(c.Policy, ddi.SameSpelling(rules))...)
+		list = append(list, ddi.PolicyRules(c.Policy, rules)...)
 	}
 	return ddi.SameSpelling(list), err
+}
+
+// PolicyZone reads the zone with the rules about names of others as it stands at
+// the DNS server.
+func (c Config) PolicyZone(ctx context.Context) ([]ddi.Record, error) {
+	rules, err := c.ReadZone(ctx, c.Policy)
+	if err != nil {
+		return nil, errors.New(c.Policy + " at " + c.DNSSystem() + ": " + err.Error())
+	}
+	for i := range rules {
+		rules[i].Zone = c.Policy
+	}
+	return ddi.SameSpelling(rules), nil
 }
 
 // WritesRecord tells whether this adapter can store a type. PowerDNS and BIND

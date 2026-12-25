@@ -164,6 +164,9 @@ func (s *Server) restored(ctx context.Context, t *store.Tx, n notes) (restoreRep
 	snap := s.Provider.Collect(ctx, nil)
 	now := time.Now()
 	if !snap.Complete(now) {
+		if why := snap.PeerProblem(now); why != "" {
+			return out, nil, errApart{errors.New(why)}
+		}
 		return out, nil, errIncomplete
 	}
 	lo, hi, err := s.Delegated.Addresses(s.Provider.Scope, snap.Network.Pools)
@@ -184,6 +187,10 @@ func (s *Server) restored(ctx context.Context, t *store.Tx, n notes) (restoreRep
 }
 
 var errIncomplete = errors.New("a service did not answer")
+
+// errApart says why the two DHCP servers of a pair cannot be compared with the
+// history.
+type errApart struct{ error }
 
 // restore shows how an older history differs from the live services. An
 // approver accepts exactly what was shown, and writes may start again.
@@ -258,7 +265,11 @@ func (s *Server) restore(ctx context.Context, w http.ResponseWriter, r *http.Req
 		last, e = t.Mark()
 		return e
 	})
+	var apart errApart
 	switch {
+	case errors.As(err, &apart):
+		send(w, 409, "Nothing can be reconciled before both DHCP servers agree. "+apart.Error()+" Correct this at the servers and compare again.")
+		return
 	case errors.Is(err, errIncomplete):
 		send(w, 409, "DNS or DHCP did not answer completely, so nothing can be reconciled now.")
 		return

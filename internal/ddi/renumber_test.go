@@ -363,4 +363,13 @@ func TestRenumberLooksIntoFurtherZones(t *testing.T) {
 	if text := last(); !strings.Contains(text, "Look through these zones yourself, because it could not search them: branch.example.") {
 		t.Error("a zone that nobody searched does not matter", text)
 	}
+	// Something that should have been searched could not be. That is no zone to look
+	// through by hand, but a reason to keep the network.
+	in.Blind = []string{"Site hamburg has no complete saved data."}
+	if text := last(); strings.Contains(text, "emove the old network") || !strings.Contains(text, "Keep the old network until they are solved") {
+		t.Error("the old network looks safe to remove", text)
+	}
+	if out, _ := Renumber(in); out.Ready || !slices.Contains(out.Problems, in.Blind[0]) {
+		t.Error("the reason is missing", out.Problems)
+	}
 }

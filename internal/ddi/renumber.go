@@ -31,8 +31,9 @@ type RenumberInput struct {
 	To        *RenumberSide
 	Elsewhere []Snapshot // the last saved data of other sites
 	Further   []Snapshot // records of the further zones of other sites, read now
-	// Unsearched names zones in which nobody looked for the old network.
-	Unsearched []string
+	// Unsearched names zones in which nobody looked for the old network. Blind says
+	// what else could not be searched, and why. That is a problem until it is solved.
+	Unsearched, Blind []string
 	// Allowed lists who may ask the resolver of the old site, if that is known.
 	Allowed []string
 	Hold    int64 // seconds that the old site keeps a released address
@@ -136,6 +137,7 @@ func Renumber(in RenumberInput) (Renumbering, error) {
 	}
 	out := Renumbering{From: p.String(), To: q.String(), Checked: in.Now.UTC(), Problems: []string{}, Notes: []string{}, Devices: []RenumberDevice{}, Records: []RenumberRecord{}, Settings: []string{}, Steps: []RenumberStep{}}
 	problem := func(format string, args ...any) { out.Problems = append(out.Problems, fmt.Sprintf(format, args...)) }
+	out.Problems = append(out.Problems, in.Blind...)
 	if in.To == nil {
 		problem("No site of zonectl serves %s, so nothing is known about addresses in use there.", q)
 	}
@@ -572,6 +574,10 @@ func (r rehearsal) timing(out *Renumbering) {
 		}
 	}
 	if len(out.Records) == 0 && out.Leases == 0 && out.elsewhere == 0 && waiting == 0 {
+		if len(r.in.Blind) > 0 {
+			add("Now", "Every device has moved, and nothing that zonectl could search names "+out.From+" any more. But it could not search everything, as the problems say. Keep the old network until they are solved, then rehearse again.")
+			return
+		}
 		if zones := r.in.Unsearched; len(zones) > 0 {
 			add("Now", "Every device has moved, and nothing that zonectl could search names "+out.From+" any more. Look through these zones yourself, because it could not search them: "+some5(zones)+". Then remove the old network from the router, the DHCP server and the plan.")
 			return

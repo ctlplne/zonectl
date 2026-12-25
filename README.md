@@ -676,7 +676,7 @@ The console has the same under **Rehearse a new address range**. zonectl reads t
 - whether devices can still renew after the move, or the DHCP server needs its own address in the new network
 - the order of the work, and how long clients and caches can keep the old values
 
-Nothing is changed or reserved. Run it again during the move. It then shows which devices have moved, and which leases and records are left. When none is left, you can remove the old network.
+Nothing is changed or reserved. Run it again during the move. It then shows which devices have moved, and which leases and records are left. It tells you to remove the old network only when none is left and zonectl could search everything.
 
 It sees only what these services hold. It cannot find an address that someone typed into a device, a firewall or a program. Set up the new network as a site of zonectl first, or the result cannot be complete. It searches the other sites in their last saved observations and names the oldest one. If one of them is older than a day or missing, or you have no role there, the result says so and is not ready.
 
@@ -794,11 +794,11 @@ Use `BIND`, `Cloud`, or `API` and `KeyFile`, exactly as for a site of that kind.
 1. **Compare** with **Compare both providers** in the console or `zonectl move`. Every record set is the same, to copy, different, only at the new provider, set by the new provider itself, or left for you to review. The last group holds aliases, routing rules, disabled records and types that zonectl cannot write there. Nothing is dropped silently.
 2. **Propose and approve.** An operator proposes exactly this list, and another person approves it. If the current provider changes a listed record or adds one, the copy stops and you propose again.
 3. **Copy.** Only missing record sets are created. zonectl never changes or replaces a record that the new provider already has. If an answer is lost, repeat the step. It checks what arrived first.
-4. **Check.** When nothing is missing, zonectl asks the new servers for every record. **Ready** means that both providers hold the same records and the new servers answer for them.
+4. **Check.** When nothing is missing, zonectl asks the new servers for every record. **Ready** means that the new provider holds every record of the current one and its servers answer for them. The result also tells whether the new provider has more records, and which zones are signed at the current one.
 5. **Change over yourself.** Freeze changes, change the delegation or the forwarding of your resolvers, and configure the site for the new provider. Put the old provider into `Move`. Old answers stay in caches for up to their TTL, so keep the old provider running.
 6. **Go back if you must.** With the old provider in `Move`, the same steps copy everything that was added since, before you change the delegation back.
 
-`{"Action": "withdraw", ...}` or **Withdraw what was copied** removes what a move created, except for records that somebody changed since.
+`{"Action": "withdraw", ...}` or **Withdraw what was copied** removes what a move created. Records that somebody changed since stay, and the result names them.
 
 ```json
 {"Action": "propose", "Revision": "THE_REVISION_OF_THE_LIST", "Reason": "Leave the old provider"}
@@ -1346,10 +1346,12 @@ zonectl unpack export.json leaving
 | File | Use |
 | --- | --- |
 | `REVIEW.txt` | Read this first. It lists what the files leave out or change. |
-| `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. |
+| `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. The zone with your [blocked names](#block-or-allow-names-of-others) is among them, as a response policy zone (RPZ) for BIND 9, Unbound and PowerDNS Recursor. |
+| `resolver/forward-zones.txt` and `resolver/allow-from.txt` | Only if the site has `Access` to its resolver. Which servers it asks, and which networks may ask it. PowerDNS Recursor reads them with `forward-zones-file` and `allow-from-file`. |
 | `kea-dhcp4.json` or `kea-dhcp6.json` | The subnet with its pools, options, timers and reservations. Add the interfaces, lease database, control socket and hooks. |
 | `plan.csv` | The address plan in the format that zonectl reads. |
 | `networks.csv` | Only from the site that looks after the [network plan](#plan-networks-and-vlans). `zonectl network check` reads it again. |
+| `domains.csv` | Only if the site has a [domain register](#track-domains-and-delegation). `zonectl register` reads it again. |
 | `source-records.csv` | Only if another product owned the plan. Every record with its identifier, the addresses it held and the names of fields that were not read. Keep held addresses out of a new site's reservation range, because `plan.csv` cannot hold them. |
 | `netbox/NN-NAME.csv` | Files for the import pages of NetBox 4. Import them in the order of their numbers. IPv4 only. |
 
@@ -1359,7 +1361,7 @@ Keys, signatures and records that a provider decides, such as aliases, are left 
 
 Never load these files into a second server while the old one still answers for the zone or serves the subnet. The files contain no leases, so an address without a reservation can still be in use.
 
-`./lab/bind-rebuild` rebuilds an exported site on an empty BIND 9 server and an empty Kea, and a client gets its address and name from them. `./lab/netbox` ends by importing the files into an empty NetBox and reading the same plan back.
+`./lab/bind-rebuild` rebuilds an exported site on an empty BIND 9 server and an empty Kea, and a client gets its address and name from them. `./lab/netbox` ends by importing the files into an empty NetBox and reading the same plan back. `./lab/policy` starts a second resolver from nothing but these files, and it blocks and forwards the same names for a client.
 
 ## Management interruption and independent exit
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"zonectl/internal/ddi"
 	"zonectl/internal/store"
 )
@@ -23,8 +24,15 @@ type Bundle struct {
 	Ownership  []store.Work
 	History    []store.Event
 	Exceptions []string
-	// Zones holds the records of further zones.
-	Zones []ddi.Record `json:",omitempty"`
+	// Zones holds the records of further zones. Policy names the one among them whose
+	// records are rules about names of others.
+	Zones  []ddi.Record `json:",omitempty"`
+	Policy string       `json:",omitempty"`
+	// Settings holds what belongs to no zone: who may ask the resolver, which servers
+	// it asks, and what the DHCP server gives to the devices of this subnet.
+	Settings []ddi.Record `json:",omitempty"`
+	// Domains is the register of domains at registrars.
+	Domains []ddi.Registration `json:",omitempty"`
 	// NetworkPlan is part of the export of the site that looks after it.
 	NetworkPlan *networkExport `json:",omitempty"`
 }
@@ -64,8 +72,11 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 				"Lease observations are historical. Do not reactivate them or assume absence permits reuse.",
 				"Ownership, approvals and events are archived. Reconcile with live providers before resuming management.",
 				"Provider credentials, signing material, server defaults, hook settings and transfer policy are not portable.",
-				"The DHCP profile includes the subnet, address pools, device reservations, timers and local domain and resolver options only.",
+				"The DHCP profile holds the subnet, its pools, device reservations, timers, its own options, and the domain and resolver options that it inherits. Nothing else of the DHCP server is exported.",
 			}}
+		if e = t.Latest("domains", &bundle.Domains); e != nil && !errors.Is(e, pgx.ErrNoRows) {
+			return e
+		}
 		// Say what is unfinished, so nobody has to find it in the history.
 		for _, j := range jobs {
 			switch j.State {
@@ -111,8 +122,20 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if snap.Network.Shared != "" {
 			bundle.Exceptions = append(bundle.Exceptions, "This subnet belongs to the shared network "+snap.Network.Shared+". The network and its other subnets are not reconstructed.")
 		}
+		settings := s.Provider.Settings(ctx)
+		bundle.Settings = settings.Records
+		for _, typ := range slices.Sorted(maps.Keys(settings.Problems)) {
+			what := map[string]string{ddi.AccessType: "The list of who may ask the resolver", ddi.ForwardType: "The list of servers that the resolver asks", ddi.DHCPType: "The own options of the subnet"}[typ]
+			bundle.Exceptions = append(bundle.Exceptions, what+" could not be read and is missing here. "+sentence(settings.Problems[typ]))
+		}
+		if s.Provider.Access == nil {
+			bundle.Exceptions = append(bundle.Exceptions, "This site has no access to the settings of its resolver. Which networks may ask it and which servers it asks is not exported.")
+		}
+		plain := ddi.PlainOptions(settings.Records)
 		for _, x := range snap.Network.Unread {
-			bundle.Exceptions = append(bundle.Exceptions, snap.DHCPSource()+" has a setting whose value is not exported: "+x)
+			if _, there := plain[strings.TrimPrefix(x, "option ")]; !there {
+				bundle.Exceptions = append(bundle.Exceptions, snap.DHCPSource()+" has a setting whose value is not exported: "+x)
+			}
 		}
 		if len(snap.Network.Relays) > 0 || len(snap.Network.Classes) > 0 {
 			bundle.Exceptions = append(bundle.Exceptions, "Relays and client classes require manual migration. Class tests, relay process configuration and option inheritance are not reconstructed.")
@@ -121,6 +144,14 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		bundle.Zones, unread = s.Provider.MoreRecords(ctx)
 		for _, zone := range slices.Sorted(maps.Keys(unread)) {
 			bundle.Exceptions = append(bundle.Exceptions, "The zone "+zone+" could not be read and is missing here. "+sentence(unread[zone]))
+		}
+		var rules []ddi.Record
+		if policy := s.Provider.Policy; policy != "" {
+			if rules, e = s.Provider.PolicyZone(ctx); e != nil {
+				bundle.Exceptions = append(bundle.Exceptions, "The zone "+policy+" with the rules about names of others could not be read and is missing here. "+sentence(e.Error()))
+			} else {
+				bundle.Policy = policy
+			}
 		}
 		for _, r := range slices.Concat(snap.Records, bundle.Zones) {
 			if r.HasComments || len(r.Disabled) > 0 {
@@ -136,6 +167,13 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s requires provider-specific handling", r.Name, r.Type))
 			}
 		}
+		// A rule is an alias or an address by its form, and nothing special.
+		for _, r := range rules {
+			if r.HasComments || len(r.Disabled) > 0 {
+				bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%s %s has comments or disabled records requiring manual review", r.Name, r.Type))
+			}
+		}
+		bundle.Zones = append(bundle.Zones, rules...)
 		return nil
 	})
 	if err != nil || s.Networks == "" {

@@ -262,6 +262,18 @@ func (c SetChange) anOption() bool {
 	return c.Type == DHCPType && name != PoolName && name != BlockName && DHCPTimes[name] == ""
 }
 
+// PlainOptions lists the options that a subnet has of its own and gives to every
+// device.
+func PlainOptions(settings []Record) map[string]string {
+	out := map[string]string{}
+	for _, r := range settings {
+		if r.Policy == "" && len(r.Values) == 1 && (SetChange{Type: r.Type, Name: r.Name}).anOption() {
+			out[strings.TrimSuffix(r.Name, "."+DHCPZone)] = r.Values[0]
+		}
+	}
+	return out
+}
+
 // DHCPServer is what the rules must know about the subnet besides its settings.
 type DHCPServer struct {
 	// Delegated is the range from which zonectl gives addresses to devices.

@@ -32,6 +32,9 @@ type Bundle struct {
 	Ownership  []Change
 	Exceptions []string
 	Zones      []ddi.Record // of further zones
+	Policy     string       // the one among them with rules about names of others
+	Settings   []ddi.Record // of the resolver and the subnet
+	Domains    []ddi.Registration
 	// NetworkPlan is there if this site looked after it.
 	NetworkPlan *struct{ Entries []ddi.Block }
 }
@@ -85,13 +88,22 @@ func Files(b Bundle) (map[string][]byte, error) {
 			return nil, err
 		}
 	}
+	if len(b.Domains) > 0 {
+		if out["domains.csv"], err = table(ddi.DomainSheet(b.Domains)); err != nil {
+			return nil, err
+		}
+	}
 	if err := source(s, out, note); err != nil {
 		return nil, err
 	}
 	if err := zones(s, b.Zones, out, note); err != nil {
 		return nil, err
 	}
-	if err := kea(s, out, note); err != nil {
+	if b.Policy != "" {
+		note("%s holds rules about names of others, such as blocked ones. Load it as a response policy zone (RPZ), and not as an ordinary zone.", b.Policy)
+	}
+	resolver(b.Settings, out, note)
+	if err := kea(s, b.Settings, out, note); err != nil {
 		return nil, err
 	}
 	if err := netbox(s, extra, out, note); err != nil {
@@ -288,6 +300,55 @@ func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, note fun
 	return nil
 }
 
+// resolver writes two files that a PowerDNS Recursor reads: which servers it asks
+// for a zone, and which networks may ask it.
+func resolver(settings []ddi.Record, out map[string][]byte, note func(string, ...any)) {
+	const asks, answers = "resolver/forward-zones.txt", "resolver/allow-from.txt"
+	var zones, clients strings.Builder
+	for _, r := range settings {
+		switch r.Type {
+		case ddi.ForwardType:
+			var servers []string
+			further, bad := "", !plainName(r.Name)
+			for _, v := range r.Values {
+				kind, to, _ := strings.Cut(v, " ")
+				at, err := netip.ParseAddrPort(to)
+				if bad = bad || err != nil || kind != "authority" && kind != "resolver"; kind == "resolver" {
+					further = "+"
+				}
+				servers = append(servers, at.String())
+			}
+			if bad || len(servers) == 0 {
+				note("The servers for %q cannot be written to %s: %s", r.Name, asks, strings.Join(r.Values, ", "))
+				continue
+			}
+			fmt.Fprintf(&zones, "%s%s=%s\n", further, r.Name, strings.Join(servers, ", "))
+		case ddi.AccessType:
+			for _, v := range r.Values {
+				_, err := netip.ParsePrefix(strings.TrimPrefix(v, "!"))
+				if _, e := netip.ParseAddr(strings.TrimPrefix(v, "!")); err != nil && e != nil {
+					note("The network %q cannot be written to %s.", v, answers)
+					continue
+				}
+				fmt.Fprintln(&clients, v)
+			}
+		}
+	}
+	if zones.Len() > 0 {
+		out[asks] = []byte("# For forward-zones-file of a PowerDNS Recursor. A plus sign means that these servers\n# are resolvers. All others hold the zone themselves.\n" + zones.String())
+		note("%s names the servers of this site as they are now. Correct their addresses if the zones move.", asks)
+	}
+	if clients.Len() > 0 {
+		out[answers] = []byte("# For allow-from-file of a PowerDNS Recursor. These networks may ask it.\n" + clients.String())
+	}
+}
+
+// plainName tells whether a name can stand in a line of the resolver's file.
+func plainName(name string) bool {
+	_, ok := dns.IsDomainName(name)
+	return ok && name == ddi.CanonicalName(name) && !strings.ContainsAny(name, "\\=#,;+^ ")
+}
+
 // parse accepts one value in the standard text format and nothing after it.
 func parse(r ddi.Record, value string) (dns.RR, error) {
 	if strings.ContainsAny(value, "\r\n") {
@@ -304,7 +365,7 @@ func parse(r ddi.Record, value string) (dns.RR, error) {
 	return rr, nil
 }
 
-func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error {
+func kea(s ddi.Snapshot, own []ddi.Record, out map[string][]byte, note func(string, ...any)) error {
 	n := s.Network
 	if n.Prefix != s.Scope.Prefix {
 		return errors.New("the export has no DHCP subnet for this site")
@@ -314,7 +375,9 @@ func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error
 		family, subnets, name = "Dhcp6", "subnet6", "kea-dhcp6.json"
 	}
 	options := []map[string]string{}
-	for k, v := range n.Options {
+	all := ddi.PlainOptions(own)
+	maps.Copy(all, n.Options)
+	for k, v := range all {
 		options = append(options, map[string]string{"name": k, "data": v})
 	}
 	slices.SortFunc(options, func(a, b map[string]string) int { return strings.Compare(a["name"], b["name"]) })
@@ -362,7 +425,9 @@ func kea(s ddi.Snapshot, out map[string][]byte, note func(string, ...any)) error
 		note("The export has no lease time, so %s uses the default of Kea.", name)
 	}
 	for _, x := range n.Unread {
-		note("The DHCP server also had this, and it is not in %s: %s", name, x)
+		if _, there := all[strings.TrimPrefix(x, "option ")]; !there {
+			note("The DHCP server also had this, and it is not in %s: %s", name, x)
+		}
 	}
 	if len(n.Leases) > 0 {
 		note("%d leases were seen at the time of the export. They are not in %s. An address without a lease there can still be in use.", len(n.Leases), name)

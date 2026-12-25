@@ -83,6 +83,17 @@ func TestMoveHistory(t *testing.T) {
 	if len(remove) != 1 || remove[0].Name != "a." || len(kept) != 1 || kept[0] != "b. A" {
 		t.Fatal(remove, kept)
 	}
+	// What a withdrawal leaves behind is known as long as it is there.
+	list, err = Moves([]WindowEvent{
+		event("move-proposed", "ops", ZoneMove{Revision: "r1", From: "old", To: "new", Steps: []MoveSet{set("a."), set("b.")}}),
+		event("move-withdrawn", "ops", map[string]any{"Revision": "r1", "Stays": []string{"a. A", "b. A"}}),
+	})
+	if err != nil || list[0].State != "withdrawn" {
+		t.Fatal(list, err)
+	}
+	if left := list[0].Left([]MoveRow{row("a.", "192.0.2.7"), {Name: "b.", Type: "A", Values: []string{"192.0.2.1"}}, row("c.", "192.0.2.1")}); !slices.Equal(left, []string{"a. A"}) {
+		t.Fatal(left)
+	}
 	if _, err := Moves([]WindowEvent{event("move-approved", "boss", map[string]string{"Revision": "r1"})}); err == nil {
 		t.Fatal("accepted an approval without a proposal")
 	}
