@@ -1,0 +1,14 @@
+#!/bin/sh
+# Test the web console against an invented server, in a browser without any
+# network. Give a folder to also get pictures of the page.
+set -eu
+cd "$(dirname "$0")/.."
+npm --silent --prefix web run build
+browser=$(docker run -d --rm --name zonectl-console-$$ --network none mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 900)
+trap 'docker stop -t 1 "$browser" >/dev/null' EXIT
+docker exec "$browser" mkdir -p /tmp/web /tmp/pictures
+docker cp -q web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp -q lab/console.cjs "$browser:/tmp/console.cjs"
+for file in web/index.html web/style.css web/dist/app.js; do docker cp -q "$file" "$browser:/tmp/web/"; done
+docker exec "$browser" node /tmp/console.cjs ${1:+/tmp/pictures}
+if [ -n "${1:-}" ]; then mkdir -p "$1"; docker cp -q "$browser:/tmp/pictures/." "$1"; fi

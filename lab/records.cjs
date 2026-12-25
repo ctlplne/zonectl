@@ -32,6 +32,7 @@ async function run(){
   await page.getByRole('button',{name:'Ask for this record change',exact:true}).dblclick()
   await status(/waits for approval by another person/)
   const open=page.locator('#records-requests > details').filter({hasText:'help.lab.test'})
+  await open.first().waitFor()
   assert.equal(await open.count(),1)
   await login('reviewer')
   assert.match(await page.locator('#estate-work').innerText(),/help\.lab\.test\.[\s\S]*Review and approve the record change/)
@@ -40,7 +41,7 @@ async function run(){
   await login('netops')
   await page.getByRole('button',{name:'Publish these records',exact:true}).click()
   await status(/verified\. The authoritative servers and the resolver answer as approved|published\. /)
-  assert.match(await open.innerText(),/authority 192\.0\.2\.10:5300[\s\S]*As approved/)
+  await open.filter({hasText:/authority 192\.0\.2\.10:5300[\s\S]*As approved/}).waitFor()
   // Find it by keyboard, and start another change from the list.
   await page.getByLabel('Find records',{exact:true}).fill('help')
   await page.keyboard.press('Enter')

@@ -167,7 +167,7 @@ async function main() {
    await page.getByRole('button',{name:'Submit request'}).click()
    await page.getByText('Claim held.',{exact:false}).waitFor()
    await login('reviewer')
-   const pending=page.locator('details').filter({has:page.getByRole('button',{name:'Approve this revision',includeHidden:true})}).filter({hasText:'printer-09.lab.test.'})
+   const pending=page.locator('#proposals > details').filter({hasText:/^printer-09\.lab\.test\. · \S+ · proposed/})
    await pending.locator(':scope > summary').click()
    assert.equal(await pending.locator('tbody tr').count(),4)
    await pending.getByRole('button',{name:'Approve this revision'}).click()

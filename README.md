@@ -1094,6 +1094,8 @@ The lab uses the embedded TypeScript console on the service container's loopback
 6. As requester, give a reason and **Request retirement**. The reviewer checks the retained values and approves retirement. The operator withdraws only approved values. **Check for safe release** rechecks lease and DNS evidence after the displayed deadlines. Reuse requires a separate request.
 7. **Export configuration** downloads live provider data, intent, ownership, history and exceptions. Keep the file private. It contains device identifiers. **Export history** downloads the local timeline alone.
 
+`./lab/console` needs no lab. It opens the console in a browser without any network and gives it invented answers that are late, lost, refused or not JSON, a session that ends, a clock that differs, second clicks and lists of thousands of entries. It also checks the names of all controls, text contrast in the light and the dark theme, and a narrow screen. All browser tests use Chromium. Other browsers and real screen readers were not tried.
+
 The [OpenAPI description](api/openapi.yaml) covers all local routes. `ruby api/check.rb` checks paths and local references. The CLI uses the same operations. Use `zonectl evidence ID` for a single change and `zonectl export` for the full JSON bundle.
 
 ## Turn an export into files for other software

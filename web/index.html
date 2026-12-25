@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Inventory · zonectl</title><link rel="stylesheet" href="/style.css"><script defer src="/dist/app.js"></script></head>
-<body><header><div><strong>zonectl</strong><span id="scope">Local workspace</span></div>
+<body><header><div><h1>zonectl</h1><span id="scope">Local workspace</span></div>
 <form id="login"><span id="sign-in"><label>Access token <input type="password" id="token" required autocomplete="off"></label> <button id="connect">Connect</button></span><span id="signed-in" hidden></span><span id="logins"></span><button id="disconnect" type="button" hidden>Disconnect</button></form></header>
 <main><p role="status" id="message">Connect with a local operator token to view inventory.</p>
 <p id="terminal-code" hidden></p>
@@ -18,7 +18,7 @@
 <div id="find-results"></div>
 </section>
 <section id="workspace" hidden>
-<div class="tools"><h1>Address inventory</h1><button id="reload">Reload</button><button id="history">Export history</button><button id="export" hidden>Export configuration</button></div>
+<div class="tools"><h2>Address inventory</h2><button id="reload" type="button">Reload</button><button id="history" type="button">Export history</button><button id="export" type="button" hidden>Export configuration</button></div>
 <section id="lookup" aria-labelledby="lookup-title">
 <h2 id="lookup-title">Search saved inventory</h2>
 <form id="lookup-form">
@@ -126,7 +126,7 @@
 <details id="restore" hidden><summary>Restored database</summary>
 <p>After zonectl's database was restored from a backup, it does not know later changes. Compare every open change with the live services. An approver then accepts the result, which corrects the states shown here. The services themselves are not changed.</p>
 <button id="restore-read" type="button">Compare after a restore</button>
-<p id="restore-state"></p><div id="restore-items"></div>
+<p id="restore-state" role="status"></p><div id="restore-items"></div>
 <form id="restore-form" hidden><label>Reason to accept <input name="Reason" maxlength="500" autocomplete="off" required></label>
 <button>Accept this comparison</button></form></details>
 <section id="move" hidden aria-labelledby="move-title">
@@ -140,7 +140,7 @@
 <form id="move-form" hidden>
 <label>Reason for this step <input id="move-reason" required maxlength="500" autocomplete="off"></label>
 <p id="move-unread" hidden>Show all rows before you approve.</p>
-<button id="move-act"></button>
+<button id="move-act">Next step</button>
 <button id="move-withdraw" type="button" hidden>Withdraw what was copied</button>
 </form>
 <p>Copying never changes a record that already exists at the new provider. Clients keep using the current provider until you change the delegation or forwarding.</p>
@@ -224,6 +224,7 @@
 <p id="freeze-now"></p>
 <div id="freeze-list"></div>
 <div id="schedule-list"></div>
+<p id="windows-note"></p>
 <details id="freeze-panel" hidden><summary>Freeze changes</summary>
 <form id="freeze-form">
 <label>From (UTC) <input name="From" required placeholder="2026-12-24T22:00Z" autocomplete="off"></label>
@@ -233,11 +234,12 @@
 <p>New changes cannot start during a freeze. A change that is already in progress can finish. Only an approver can lift a freeze early.</p>
 </details>
 </section>
-<h2>Compare an address plan</h2>
-<form id="import"><label>Address plan <input required id="csv" type="file" accept=".csv"></label>
+<h2 id="plan-title">Address plan</h2>
+<form id="import" hidden><label>Address plan <input required id="csv" type="file" accept=".csv"></label>
 <button value="preview">Preview</button><button id="save-csv" value="refresh">Save observations</button></form>
 <p id="mode"></p>
 <div id="sources"></div>
+<p id="sampled"></p>
 <label>Filter CSV rows <input type="search" id="search" placeholder="Name, address, owner or device"></label>
 <div id="assignments"></div>
 <section id="dynamic" hidden aria-labelledby="dynamic-title">
@@ -279,7 +281,7 @@
 </section>
 <section id="changes">
 <h2>Device changes</h2>
-<details id="request-panel"><summary>Request a device</summary>
+<details id="request-panel" hidden><summary>Request a device</summary>
 <form id="request">
 <label>Hostname <input name="Name" required></label>
 <label><span id="identifier">MAC address</span> <input name="Device" required autocomplete="off"></label>
@@ -289,12 +291,13 @@
 <p id="template-choice" hidden><label for="template">Fill in from a template</label> <select id="template"></select></p>
 <button>Submit request</button>
 </form></details>
-<details id="bulk-panel"><summary>Request several devices</summary>
+<details id="bulk-panel" hidden><summary>Request several devices</summary>
 <p>Choose a CSV file with the columns name, device, owner, reason and retire_on, for up to 100 devices. A preview claims nothing. Submitting claims every address or none.</p>
 <form id="bulk-form"><label>Device list <input id="bulk-csv" type="file" accept=".csv" required></label>
 <button>Preview these devices</button> <button id="bulk-submit" type="button" hidden>Submit all of them</button></form>
 <div id="bulk-rows"></div>
 </details>
+<p id="changes-note"></p>
 <div id="batches"></div>
 <form id="observer" hidden><label>Client report <input id="report" type="file" accept=".json" required></label>
 <button>Verify observations</button></form>
