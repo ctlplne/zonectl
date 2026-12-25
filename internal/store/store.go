@@ -74,7 +74,7 @@ func guard(ctx context.Context, tx pgx.Tx) error {
 		return err
 	}
 	if !ok {
-		return errors.New("unsafe runtime role or RLS")
+		return errors.New("the login has too many rights, or the tables lack their row-level security")
 	}
 	return nil
 }
@@ -384,7 +384,8 @@ func (t *Tx) Windows() ([]ddi.Freeze, []ddi.Schedule, error) {
 const noticeKinds = `('proposed','approved','conflict','uncertain','awaiting-observation','verified',
  'retire-proposed','retire-approved','on-hold','retired','cancelled','freeze','unfreeze','scheduled','unscheduled','schedule-result','domain-alert','emergency-access','move-proposed','move-approved','move-staged','move-withdrawn','superseded','restore-accepted','alert','report',
  'record-proposed','record-approved','record-cancelled','record-refused','record-published','record-verified',
- 'key-proposed','key-approved','key-cancelled','key-added','key-delegated','key-removed','key-stopping','key-stopped','key-verified')`
+ 'key-proposed','key-approved','key-cancelled','key-added','key-delegated','key-removed','key-stopping','key-stopped','key-verified','key-abandoned',
+ 'net-proposed','net-approved','net-withdrawn')`
 
 // After returns notable events beyond a position, in order.
 func (t *Tx) After(seq int64, limit int) ([]Event, error) {
@@ -408,6 +409,65 @@ func (t *Tx) Delivered(name string) (int64, bool, error) {
 		return 0, false, nil
 	}
 	return n, err == nil, err
+}
+
+// Ticket reads the ticket that follows a change.
+func (t *Tx) Ticket(system, change string, v any) (bool, error) {
+	var b []byte
+	err := t.QueryRow(t.ctx, "SELECT body FROM zonectl.events WHERE kind='ticket' AND request=$1", "ticket/"+system+"/"+change).Scan(&b)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, json.Unmarshal(b, v)
+}
+
+// TicketRow names the ticket of one change.
+type TicketRow struct{ Change, Key, Link string }
+
+// Tickets lists the newest tickets of the connected system.
+func (t *Tx) Tickets(system string, limit int) ([]TicketRow, error) {
+	rows, err := t.Query(t.ctx, "SELECT body->>'Change',body->>'Key',body->>'Link' FROM zonectl.events WHERE kind='ticket' AND starts_with(request,$1) ORDER BY seq DESC LIMIT $2", "ticket/"+system+"/", limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[TicketRow])
+}
+
+// OpenTickets lists the tickets that zonectl has not closed yet.
+func (t *Tx) OpenTickets(system string) ([]json.RawMessage, error) {
+	rows, err := t.Query(t.ctx, `SELECT e.body FROM zonectl.events e WHERE e.kind='ticket' AND starts_with(e.request,$1)
+ AND NOT EXISTS (SELECT FROM zonectl.events c WHERE c.kind='ticket-closed' AND c.request=$2||(e.body->>'Change')) ORDER BY e.seq`, "ticket/"+system+"/", "ticket-closed/"+system+"/")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[json.RawMessage])
+}
+
+// MoveNumber counts the moves to other DNS providers up to a position, and
+// tells whether the last one was withdrawn. A new list of records continues a
+// move. A withdrawal or other providers begin the next one.
+func (t *Tx) MoveNumber(until int64) (n int, withdrawn bool, err error) {
+	rows, err := t.Query(t.ctx, `SELECT kind,coalesce(body->>'From',''),coalesce(body->>'To','') FROM zonectl.events
+ WHERE kind IN ('move-proposed','move-withdrawn') AND seq<=$1 ORDER BY seq`, until)
+	if err != nil {
+		return 0, false, err
+	}
+	var kind, from, to, lastFrom, lastTo string
+	_, err = pgx.ForEachRow(rows, []any{&kind, &from, &to}, func() error {
+		if kind == "move-withdrawn" {
+			withdrawn = true
+			return nil
+		}
+		if n == 0 || withdrawn || from != lastFrom || to != lastTo {
+			n++
+		}
+		withdrawn, lastFrom, lastTo = false, from, to
+		return nil
+	})
+	return n, withdrawn, err
 }
 
 // Challenges rebuilds the validation values from the stored events.

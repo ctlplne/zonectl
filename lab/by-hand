@@ -1,0 +1,311 @@
+#!/bin/sh
+# The same five jobs twice in one lab: once with the servers' own tools, once
+# with zonectl. It counts typed commands, typed characters and comparisons by
+# eye, and measures the machine's time. The log holds every command, so anyone
+# can judge the choice. It cannot measure how long a person thinks, or how often
+# a person makes a mistake. In the log, "as reviewer" means the terminal of
+# another person with a token of their own, and "kea" sends one command to Kea's
+# control socket. Run after ./lab/run managed and ./lab/client discrepancy, then
+# finish with ./lab/run clean.
+set -eu
+if [ "${1:-}" != inside ]; then
+ cd "$(dirname "$0")/.."
+ ./lab/run verify
+ server=zonectl-ddi-service
+ docker cp lab/. "$server:/lab/"
+ part(){ docker exec "$server" sh /lab/by-hand inside "$@"; }
+ part prepare
+ part hand-find
+ ./lab/poweroff
+ part hand-add
+ ./lab/client printer serving
+ part hand-added
+ part hand-break
+ docker exec "$server" sh /lab/foreign add lab.test printer-07 A 20 192.0.2.89 >/dev/null
+ part hand-retire
+ ./lab/poweroff
+ part hand-free
+ part hand-exit
+ part restore
+ ./lab/client discrepancy serving
+ part zonectl-find
+ ./lab/poweroff
+ part zonectl-add
+ ./lab/client printer serving
+ ./lab/attest collect
+ part zonectl-added
+ part zonectl-break
+ docker exec "$server" sh /lab/foreign add lab.test printer-07 A 20 192.0.2.89 >/dev/null
+ part zonectl-retire
+ ./lab/poweroff
+ part zonectl-free
+ part zonectl-exit
+ part result >build/by-hand.txt
+ cat build/by-hand.txt
+ python3 - <<'PY'
+import re
+rows=re.findall(r'^\| [^|]+ \| (\d+) \| (\d+) \| (\d+) \| (\d+) \|$',open('README.md',encoding='utf-8').read(),re.M)
+got=re.findall(r'^RESULT .+? (?:hand|zonectl) +(\d+) +\d+ +(\d+) +[\d.]+$',open('build/by-hand.txt').read(),re.M)
+got=[got[i]+got[i+1] for i in range(0,len(got),2)]
+if len(got)!=5 or rows!=got: raise SystemExit('README.md shows other numbers: %s instead of %s'%(rows,got))
+print('PASS README.md shows these numbers')
+PY
+ ./lab/run verify
+ exit
+fi
+
+umask 077
+mkdir -p /run/by-hand; cd /run/by-hand
+job=$2
+way=${job%%-*}
+# An administrator's machine has these two under short names.
+pdnsutil(){ command pdnsutil --config-dir=/run/pdns "$@"; }
+kea(){ # COMMAND [JSON | @FILE]
+ case "${2:-}" in
+  '') printf '{"command":"%s"}' "$1" ;;
+  @*) jq -c --arg c "$1" '{command:$c,arguments:.}' "${2#@}" ;;
+  *) printf '{"command":"%s","arguments":%s}' "$1" "$2" ;;
+ esac | socat -t 5 - UNIX-CONNECT:/run/kea/dhcp4.sock
+}
+commands=0 typed=0 looks=0 ms=0
+count(){ commands=$((commands+1)); typed=$((typed+${#1})); echo "  \$ $1" >>log; }
+run_line(){ # Run what a person typed.
+ count "$1"
+ begin=$(date +%s%3N); code=0; eval "$1" >out 2>err || code=$?
+ ms=$((ms+$(date +%s%3N)-begin))
+}
+t(){ run_line "$1"; if [ "$code" != 0 ]; then echo "failed: $1"; cat out err; exit 1; fi; }
+try(){ run_line "$1"; } # An empty answer is an answer too.
+look(){ # WHAT TEST. A person compares by eye. The lab checks that it is true.
+ looks=$((looks+1)); echo "  (compare) $1" >>log
+ if ! eval "$2"; then echo "not as expected: $1"; cat out err; exit 1; fi
+}
+file(){ typed=$((typed+$(jq -c . "$1" | wc -c)-1)); echo "  (write $1) $(jq -c . "$1")" >>log; }
+job(){ echo "$way: $1" >>log; }
+done_with(){ printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$way" "$commands" "$typed" "$looks" "$ms" >>counts; commands=0 typed=0 looks=0 ms=0; }
+state(){ { command pdnsutil --config-dir=/run/pdns list-zone lab.test; command pdnsutil --config-dir=/run/pdns list-zone 2.0.192.in-addr.arpa; } | grep -v SOA | tr -s '\t ' ' ' | sort; jq -c '[.Dhcp4.subnet4[0].reservations[]|{"hw-address","ip-address"}]|sort_by(."ip-address")' /run/kea/kea.conf; }
+ok='jq -e "(if type==\"array\" then .[0] else . end).result==0" out >/dev/null'
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+
+case "$job" in
+prepare)
+ : >log; : >counts
+ cp /lab/plan.csv plan.csv
+ state >start
+ ;;
+
+hand-find)
+ job 'find out what is wrong with the plotter'
+ t 'grep plotter plan.csv'
+ t 'dig +short @192.0.2.10 plotter.lab.test'
+ look 'the plan says .45 and DNS says .46' 'test "$(cat out)" = 192.0.2.46'
+ try 'dig +short @192.0.2.10 -x 192.0.2.45'
+ look 'the planned address has the reverse name of something else' 'test "$(cat out)" = unexpected.lab.test.'
+ try 'dig +short @192.0.2.10 -x 192.0.2.46'
+ look 'the address in use has no reverse name' 'test ! -s out'
+ t 'pdnsutil list-zone lab.test | grep plotter'
+ look 'the zone itself says .46, so this is no old answer of the resolver' 'grep -q 192.0.2.46 out'
+ t 'kea config-get | jq ".arguments.Dhcp4.subnet4[].reservations"'
+ look 'the reservation says .46' 'grep -q 192.0.2.46 out'
+ t "kea lease4-get-by-hw-address '{\"hw-address\":\"02:00:00:00:00:45\"}'"
+ look 'the device holds .46 right now' 'jq -e ".arguments.leases[0].\"ip-address\"==\"192.0.2.46\"" out >/dev/null'
+ done_with find
+ ;;
+
+hand-add)
+ job 'connect a new printer under a fixed name and address'
+ try 'pdnsutil list-zone lab.test | grep printer-07'
+ look 'the name is free' 'test ! -s out'
+ t 'kea config-get >before.json'
+ t 'jq ".arguments.Dhcp4.subnet4[0]|.pools,.reservations" before.json'
+ look '.50 is outside the pool and not reserved' 'grep -q 192.0.2.100 out && ! grep -q 192.0.2.50 out'
+ t "kea lease4-get '{\"ip-address\":\"192.0.2.50\"}'"
+ look 'no device holds .50' 'jq -e ".result==3" out >/dev/null'
+ try 'dig +short @192.0.2.10 -p 5300 -x 192.0.2.50'
+ look '.50 has no reverse name from earlier' 'test ! -s out'
+ t "jq '{Dhcp4:.arguments.Dhcp4}|.Dhcp4.subnet4[0].reservations+=[{\"hw-address\":\"02:00:00:00:00:07\",\"ip-address\":\"192.0.2.50\"}]' before.json >after.json"
+ t 'jq ".Dhcp4.subnet4[0].reservations" after.json'
+ look 'the old reservation is still there and the new one has no typing mistake' 'grep -q 02:00:00:00:00:45 out && grep -q 02:00:00:00:00:07 out'
+ t 'kea config-test @after.json'
+ look 'Kea accepts it' "$ok"
+ t 'kea config-set @after.json'
+ look 'Kea uses it' "$ok"
+ t "kea config-write '{\"filename\":\"/run/kea/kea.conf\"}'"
+ look 'Kea saved it for the next start' "$ok"
+ t 'pdnsutil add-record lab.test printer-07 A 20 192.0.2.50'
+ t 'pdnsutil add-record 2.0.192.in-addr.arpa 50 PTR 20 printer-07.lab.test.'
+ t 'dig +short @192.0.2.10 printer-07.lab.test'
+ look 'the resolver gives the new address' 'test "$(cat out)" = 192.0.2.50'
+ t 'dig +short @192.0.2.10 -x 192.0.2.50'
+ look 'and the new reverse name' 'test "$(cat out)" = printer-07.lab.test.'
+ printf '%s %s %s %s\n' "$commands" "$typed" "$looks" "$ms" >part
+ ;;
+hand-added)
+ read -r commands typed looks ms <part
+ t "kea lease4-get '{\"ip-address\":\"192.0.2.50\"}'"
+ look 'the printer, and nothing else, holds .50' 'jq -e ".arguments.\"hw-address\"==\"02:00:00:00:00:07\"" out >/dev/null'
+ done_with add
+ state >hand-added
+ ;;
+
+hand-break)
+ job 'continue a change after the connection broke between the forward and the reverse record'
+ kea config-get | jq '{Dhcp4:.arguments.Dhcp4}|.Dhcp4.subnet4[0].reservations+=[{"hw-address":"02:00:00:00:00:09","ip-address":"192.0.2.51"}]' >after.json
+ kea config-set @after.json >/dev/null; kea config-write '{"filename":"/run/kea/kea.conf"}' >/dev/null
+ pdnsutil add-record lab.test printer-09 A 20 192.0.2.51 >/dev/null
+ try 'pdnsutil list-zone lab.test | grep printer-09'
+ look 'the forward record exists' 'grep -q 192.0.2.51 out'
+ try 'dig +short @192.0.2.10 -p 5300 -x 192.0.2.51'
+ look 'the reverse record is missing' 'test ! -s out'
+ t 'kea config-get | jq ".arguments.Dhcp4.subnet4[0].reservations"'
+ look 'the reservation is active' 'grep -q 02:00:00:00:00:09 out'
+ t 'grep -c 02:00:00:00:00:09 /run/kea/kea.conf'
+ look 'and saved for the next start' 'test "$(cat out)" = 1'
+ t 'pdnsutil add-record 2.0.192.in-addr.arpa 51 PTR 20 printer-09.lab.test.'
+ t 'dig +short @192.0.2.10 -x 192.0.2.51'
+ look 'the reverse name is right now' 'test "$(cat out)" = printer-09.lab.test.'
+ done_with break
+ state >hand-broken
+ ;;
+
+hand-retire)
+ job 'take the printer back, although somebody else added a second address to its name'
+ t 'pdnsutil list-zone lab.test | grep printer-07'
+ look 'one of the two addresses is not mine and must stay' 'grep -q 192.0.2.89 out && grep -q 192.0.2.50 out'
+ t 'pdnsutil replace-rrset lab.test printer-07 A 20 192.0.2.89'
+ t 'dig +short @192.0.2.10 -p 5300 -x 192.0.2.50'
+ look 'the reverse name is mine alone' 'test "$(cat out)" = printer-07.lab.test.'
+ t 'pdnsutil delete-rrset 2.0.192.in-addr.arpa 50 PTR'
+ t 'kea config-get >before.json'
+ t "jq '{Dhcp4:.arguments.Dhcp4}|del(.Dhcp4.subnet4[0].reservations[]|select(.\"hw-address\"==\"02:00:00:00:00:07\"))' before.json >after.json"
+ t 'jq ".Dhcp4.subnet4[0].reservations" after.json'
+ look 'only my reservation is gone' 'grep -q 02:00:00:00:00:45 out && grep -q 02:00:00:00:00:09 out && ! grep -q 02:00:00:00:00:07 out'
+ t 'kea config-test @after.json'
+ look 'Kea accepts it' "$ok"
+ t 'kea config-set @after.json'
+ look 'Kea uses it' "$ok"
+ t "kea config-write '{\"filename\":\"/run/kea/kea.conf\"}'"
+ look 'Kea saved it for the next start' "$ok"
+ t "kea lease4-get '{\"ip-address\":\"192.0.2.50\"}'"
+ look 'the lease still runs. Its end is cltt plus valid-lft, so note the time' 'jq -e ".arguments.\"valid-lft\"==30" out >/dev/null'
+ printf '%s %s %s %s\n' "$commands" "$typed" "$looks" "$ms" >part
+ state >hand-retired
+ ;;
+hand-free)
+ read -r commands typed looks ms <part
+ for i in $(seq 1 60); do if ! kea lease4-get '{"ip-address":"192.0.2.50"}' | jq -e '.result==0 and .arguments.state==0 and .arguments.cltt+.arguments."valid-lft">now' >/dev/null; then break; fi; sleep 1; done
+ sleep 21 # as long as a cache may keep the record
+ t "kea lease4-get '{\"ip-address\":\"192.0.2.50\"}'"
+ look 'the lease has ended' 'jq -e ".result==3 or .arguments.state!=0 or .arguments.cltt+30<now" out >/dev/null'
+ try 'dig +short @192.0.2.10 -x 192.0.2.50'
+ look 'the resolver forgot the old name, so .50 can be used again' 'test ! -s out'
+ done_with retire
+ ;;
+
+hand-exit)
+ job 'take everything out'
+ t 'pdnsutil list-zone lab.test >lab.test.zone'
+ t 'pdnsutil list-zone 2.0.192.in-addr.arpa >2.0.192.in-addr.arpa.zone'
+ t 'cp /run/kea/kea.conf kea.conf'
+ t 'cp /run/kea/leases.csv leases.csv'
+ done_with exit
+ ;;
+
+restore)
+ pdnsutil delete-rrset lab.test printer-07 A >/dev/null; pdnsutil delete-rrset lab.test printer-09 A >/dev/null; pdnsutil delete-rrset 2.0.192.in-addr.arpa 51 PTR >/dev/null
+ kea config-get | jq '{Dhcp4:.arguments.Dhcp4}|del(.Dhcp4.subnet4[0].reservations[]|select(."hw-address"=="02:00:00:00:00:09"))' >after.json
+ kea config-set @after.json >/dev/null; kea config-write '{"filename":"/run/kea/kea.conf"}' >/dev/null
+ state | cmp - start
+ sleep 6 # the resolver keeps a missing name for up to 5 seconds
+ ;;
+
+zonectl-find)
+ job 'find out what is wrong with the plotter'
+ t 'zonectl refresh plan.csv' # also saves the plan, which the next jobs need
+ look 'the findings name the forward record, both reverse records, the reservation and the lease' 'jq -e "[.Findings[]|select(.Name==\"plotter.lab.test.\").Problem]|(index(\"A differs: 192.0.2.46\") and index(\"PTR differs: unexpected.lab.test.\") and index(\"Lease conflict at 192.0.2.46\") and index(\"Reservation differs at 192.0.2.46\") and any(.[];startswith(\"The reverse name of 192.0.2.46\")))" out >/dev/null'
+ done_with find
+ ;;
+
+zonectl-add)
+ job 'connect a new printer under a fixed name and address'
+ cp /lab/request.json request.json; file request.json
+ t 'as developer request request.json >asked.json'
+ t "jq '{ID:.Plan.ID,Revision}' asked.json >approval.json"
+ t 'jq .Plan asked.json'
+ look 'the approver reads the address, the old and the new values' 'jq -e ".Claim.Address==\"192.0.2.50\"" out >/dev/null'
+ t 'as reviewer approve approval.json'
+ t 'zonectl apply approval.json'
+ look 'published, a check from the device is due' 'jq -e ".State==\"awaiting-observation\"" out >/dev/null'
+ cp approval.json /run/approve
+ printf '%s %s %s %s\n' "$commands" "$typed" "$looks" "$ms" >part
+ ;;
+zonectl-added)
+ read -r commands typed looks ms <part
+ cp /run/client-report client-report
+ count 'sh report >client-report' # on the device. See lab/attest
+ t 'as client observe client-report'
+ look 'verified' 'jq -e ".State==\"verified\"" out >/dev/null'
+ done_with add
+ state | cmp - hand-added
+ ;;
+
+zonectl-break)
+ job 'continue a change after the connection broke between the forward and the reverse record'
+ jq '.ID="printer-09-001"|.Request.Name="printer-09.lab.test"|.Request.Device="02:00:00:00:00:09"' /lab/request.json >second.json
+ as developer request second.json | jq '{ID:.Plan.ID,Revision}' >second-approval.json
+ as reviewer approve second-approval.json >/dev/null
+ touch /run/fail-ptr
+ if zonectl apply second-approval.json >/dev/null 2>&1; then echo 'the reverse record was not refused'; exit 1; fi
+ rm /run/fail-ptr
+ t 'zonectl apply second-approval.json'
+ look 'published' 'jq -e ".State==\"awaiting-observation\"" out >/dev/null'
+ done_with break
+ state | cmp - hand-broken
+ ;;
+
+zonectl-retire)
+ job 'take the printer back, although somebody else added a second address to its name'
+ jq '.Reason="Printer replaced"' approval.json >retire.json; file retire.json
+ t 'as developer retire retire.json >asked.json'
+ t "jq '{ID:.Plan.ID,Revision}' asked.json >removal.json"
+ t 'jq .Plan.Retirement asked.json'
+ look 'the approver reads that .89 stays' 'grep -q 192.0.2.89 out'
+ t 'as reviewer review removal.json'
+ t 'zonectl withdraw removal.json'
+ look 'on hold, with the time of the release' 'jq -e ".State==\"on-hold\"" out >/dev/null'
+ printf '%s %s %s %s\n' "$commands" "$typed" "$looks" "$ms" >part
+ state | cmp - hand-retired
+ ;;
+zonectl-free)
+ read -r commands typed looks ms <part
+ for i in $(seq 1 60); do zonectl release removal.json >out 2>err || true; if jq -e '.State=="retired"' out >/dev/null; then break; fi; sleep 2; done
+ count 'zonectl release removal.json' # The page and the answer before name the time. A person asks once.
+ look 'the address is free again' 'jq -e ".State==\"retired\"" out >/dev/null'
+ done_with retire
+ ;;
+
+zonectl-exit)
+ job 'take everything out'
+ t 'zonectl export >site.json'
+ t 'zonectl history >history.json'
+ jq -e 'length>10' history.json >/dev/null
+ done_with exit
+ ;;
+
+result)
+ cat log
+ echo 'PASS five jobs were done with the own tools of the servers and with zonectl. After each step, both ways left the same records and reservations'
+ awk -F'\t' '
+  BEGIN{split("find add break retire exit",o," "); n["find"]="Find what is wrong with a device";n["add"]="Connect a device";n["break"]="Continue after a break";n["retire"]="Take a device back";n["exit"]="Take everything out"
+   printf "%-34s %-9s %8s %10s %7s %8s\n","Job","With","commands","characters","by eye","seconds"}
+  {v[$1,$2]=$0}
+  END{for(i=1;i<=5;i++) for(j=1;j<=2;j++){w=j==1?"hand":"zonectl"; split(v[o[i],w],f,"\t"); printf "RESULT %-27s %-9s %8d %10d %7d %8.1f\n",n[o[i]],w,f[3],f[4],f[5],f[6]/1000; c[w]+=f[3]; t[w]+=f[4]; l[w]+=f[5]}
+   for(j=1;j<=2;j++){w=j==1?"hand":"zonectl"; printf "RESULT %-27s %-9s %8d %10d %7d\n","All five",w,c[w],t[w],l[w]}}' counts
+ # Private memory of every process, and the shared memory once.
+ memory(){ for d in /proc/[0-9]*; do if [ "$(cat "$d/comm" 2>/dev/null)" = "$1" ]; then cat "$d/status"; fi; done | awk '/^Rss(Anon|File):/{own+=$2} /^RssShmem:/{if($2>shared) shared=$2} END{print int((own+shared)/1024)}'; }
+ size=$(cd / && runuser -u postgres -- psql -qtAX -d zonectl -c "SELECT pg_size_pretty(pg_database_size('zonectl'))")
+ echo "RESULT zonectl uses at most $(memory zonectl) MB of memory and its PostgreSQL $(memory postgres) MB. The database holds $size. The own tools need nothing more"
+ ;;
+*) echo "unknown part $job" >&2; exit 1 ;;
+esac

@@ -14,7 +14,9 @@ web -o "$jar.page" "$start"
 form=$(sed -n 's/.*action="\([^"]*\)".*/\1/p' "$jar.page" | head -1 | sed 's/&amp;/\&/g')
 back=$(web -o /dev/null -w '%{redirect_url}' --data-urlencode "username=$user" --data-urlencode "password=$password" "$form")
 case "$back" in http://127.0.0.1:8771/callback*) ;; *) echo "the sign-in service refused: $back" >&2; exit 1 ;; esac
-code=$(web -o /dev/null -w '%{redirect_url}' "$back" | sed -n 's/.*#login=//p')
-web -H 'Content-Type: application/json' -d "{\"ID\":\"$code\",\"Verifier\":\"$verifier\"}" http://127.0.0.1:8771/v1/session | jq -er .Token
+landed=$(web -o /dev/null -w '%{redirect_url}' "$back")
+case "$landed" in *'#login='*) ;; *) echo "management did not accept the answer: $landed" >&2; exit 1 ;; esac
+answer=$(web -H 'Content-Type: application/json' -d "{\"ID\":\"${landed##*#login=}\",\"Verifier\":\"$verifier\"}" http://127.0.0.1:8771/v1/session)
+printf %s "$answer" | jq -er '.Token?' || { echo "no session: $answer" >&2; exit 1; }
 # Nothing else is open to the pod.
 if curl -s -k --max-time 4 -o /dev/null https://10.96.0.1:443/; then echo 'the pod reached the Kubernetes API' >&2; exit 1; fi

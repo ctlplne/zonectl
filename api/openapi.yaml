@@ -184,6 +184,7 @@ paths:
                   Move: {type: boolean, description: A next provider is configured}
                   Networks: {type: boolean, description: This site looks after the network plan}
                   Signing: {type: boolean, description: 'This site watches domains, so their signatures can be checked'}
+                  Tickets: {type: boolean, description: A ticket system is connected}
                   Policy: {type: string, description: Response policy zone of the resolver or an empty string}
                   Access: {type: boolean, description: zonectl can change who may ask the resolver}
                   Identifier: {type: string, enum: [MAC address, DUID], description: What identifies a device at this site}
@@ -662,6 +663,26 @@ paths:
                   Requests: {type: array, items: {$ref: '#/components/schemas/RecordChange'}}
                   Writes: {type: boolean, description: Record changes are possible at this site}
                   Next: {type: string}
+        default: {$ref: '#/components/responses/Error'}
+  /tickets:
+    get:
+      operationId: tickets
+      summary: The last 1000 tickets for this site and the last 1000 for its network plan
+      responses:
+        '200':
+          description: 'The site first, then its network plan, each newest first. Change is the ID of a device request, that ID with /retirement, or record/ID, key/ID, net/ID or move/NUMBER'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [Change, Key, Link]
+                  properties:
+                    Change: {type: string}
+                    Key: {type: string}
+                    Link: {type: string}
         default: {$ref: '#/components/responses/Error'}
   /explain:
     get:

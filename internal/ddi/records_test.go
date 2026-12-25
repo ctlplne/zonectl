@@ -3,6 +3,7 @@
 package ddi
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -265,6 +266,43 @@ func TestSentence(t *testing.T) {
 	for in, want := range map[string]string{"": "", "no answer": "No answer.", "Done.": "Done.", "ns.lab.test. is needed": "ns.lab.test. is needed.", "web.lab.test. A: x": "web.lab.test. A: x.", "it gave up.": "It gave up."} {
 		if got := Sentence(in); got != want {
 			t.Errorf("%q: %q", in, got)
+		}
+	}
+}
+
+// A change has ended when nobody waits for it any more, whatever ended it.
+func TestEndedRecordChanges(t *testing.T) {
+	until := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+	x := func(id, state string, more func(*RecordChange)) RecordChange {
+		c := RecordChange{ID: id, State: state}
+		if more != nil {
+			more(&c)
+		}
+		return c
+	}
+	temporary := func(c *RecordChange) { c.Until = &until }
+	end := func(state string) RecordChange {
+		return x("a.end", state, func(c *RecordChange) { c.Ends, c.Undoes = "a", "a" })
+	}
+	for name, one := range map[string]struct {
+		list []RecordChange
+		want map[string]string
+	}{
+		"open states":      {[]RecordChange{x("a", "proposed", nil), x("b", "approved", nil), x("c", "publishing", nil), x("d", "refused", nil), x("e", "published", nil)}, map[string]string{}},
+		"finished":         {[]RecordChange{x("a", "verified", nil), x("b", "cancelled", nil)}, map[string]string{"a": "", "b": ""}},
+		"replaced":         {[]RecordChange{x("a", "replaced", func(c *RecordChange) { c.By = "b" }), x("b", "published", nil)}, map[string]string{"a": "Replaced by b."}},
+		"waits for an end": {[]RecordChange{x("a", "verified", temporary)}, map[string]string{}},
+		"cancelled early":  {[]RecordChange{x("a", "cancelled", temporary)}, map[string]string{"a": ""}},
+		"end under way":    {[]RecordChange{x("a", "verified", temporary), end("published")}, map[string]string{}},
+		"end done":         {[]RecordChange{x("a", "verified", temporary), end("verified")}, map[string]string{"a": ""}},
+		"end dropped":      {[]RecordChange{x("a", "verified", temporary), end("cancelled")}, map[string]string{"a": ""}},
+		"prolonged": {[]RecordChange{x("a", "verified", temporary), x("b", "verified", func(c *RecordChange) { c.Until, c.Prolongs = &until, "a" })},
+			map[string]string{"a": "Prolonged by b."}},
+		"not yet prolonged": {[]RecordChange{x("a", "verified", temporary), x("b", "approved", func(c *RecordChange) { c.Until, c.Prolongs = &until, "a" })}, map[string]string{}},
+		"taken back early":  {[]RecordChange{x("a", "verified", temporary), x("b", "published", func(c *RecordChange) { c.Undoes = "a" })}, map[string]string{"a": "Taken back by b."}},
+	} {
+		if got := Ended(one.list); !maps.Equal(got, one.want) {
+			t.Errorf("%s: %v", name, got)
 		}
 	}
 }

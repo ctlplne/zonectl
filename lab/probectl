@@ -1,0 +1,158 @@
+#!/bin/sh
+# A real probectl sensor at the client's desk reports DNS answers, and zonectl
+# does the same work without it. Run after ./lab/run managed, then finish with
+# ./lab/run clean. Needs the released probectl 0.7.11 images. They share the
+# client's network and listen only on its loopback address.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+device=zonectl-ddi-device
+label=org.zonectl.lab=isolated-v1
+control_image=ghcr.io/ctlplne/probectl-control@sha256:bd08770ef66afce18b4252f7ccadfe95a69298781ca61c03346de32aafab3670
+agent_image=ghcr.io/ctlplne/probectl-agent@sha256:0afafc425c0e878decb8b601da13eac3f4845746824a3a2c009080900ceaf736
+cli_image=ghcr.io/ctlplne/probectl@sha256:7a8d7d480f26b0f8881108949cf47d0dbeb646f9ed011823a1bcc26b94340e1e
+pg_image=postgres:16.15-alpine@sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139
+for i in "$control_image" "$agent_image" "$cli_image" "$pg_image"; do docker image inspect "$i" >/dev/null; done
+database=zonectl-ddi-probe-db
+control=zonectl-ddi-probe-control
+sensor=zonectl-ddi-probe-sensor
+certs=zonectl-ddi-probe-certs
+state=zonectl-ddi-probe-state
+for c in "$database" "$control" "$sensor"; do if docker inspect --type container "$c" >/dev/null 2>&1; then echo "$c exists. Remove the earlier run first." >&2; exit 1; fi; done
+work=$(mktemp -d build/probectl-XXXXXX)
+cleanup(){
+ docker rm -f -v "$sensor" "$control" "$database" >/dev/null 2>&1 || true
+ docker volume rm "$certs" "$state" >/dev/null 2>&1 || true
+ rm -r "${work:?}"
+}
+trap cleanup EXIT
+
+docker cp lab/. "$server:/lab/"
+docker cp examples/probectl-sightings.py "$server:/lab/probectl-sightings.py"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+python3 - <<'PY'
+import hashlib,json,secrets
+token=secrets.token_hex(32)
+open('/run/zc/probe','w').write(token)
+c=json.load(open('/run/zc/config'))
+c['Users'].append(dict(ID='front-desk',Role='probe',Digest=hashlib.sha256(token.encode()).hexdigest()))
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/config
+kill "$(cat /run/api.pid)"; sleep 1; sh /lab/api
+for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
+as developer request /lab/request.json | jq '{ID:.Plan.ID,Revision}' >/run/approve
+as reviewer approve /run/approve >/dev/null
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+zonectl device printer-07-001 | tee /run/alone | jq -e '.Complete and .Drift==[] and .Elsewhere==[]' >/dev/null
+echo 'PASS zonectl compared the device with every service on its own, without any outside observer'
+INNER
+
+# probectl as a customer runs it: its own database, sign-in, sensor CA and roles.
+inside(){ docker run --pull never --label "$label" --network "container:$device" "$@"; }
+password=$(openssl rand -hex 24); runtime=$(openssl rand -hex 24)
+printf 'POSTGRES_USER=probectl\nPOSTGRES_DB=probectl\nPOSTGRES_PASSWORD=%s\n' "$password" >"$work/db.env"
+{
+ echo PROBECTL_HTTP_ADDR=127.0.0.1:8443
+ echo PROBECTL_TLS_CERT_FILE=/certs/tls.crt
+ echo PROBECTL_TLS_KEY_FILE=/certs/tls.key
+ echo PROBECTL_MIGRATE_ON_BOOT=false
+ echo "PROBECTL_ENVELOPE_KEY=$(openssl rand -base64 32)"
+ echo "PROBECTL_SESSION_HMAC_KEY=$(openssl rand -hex 32)"
+ echo PROBECTL_EVIDENCE_SIGNING_KEY_FILE=/var/lib/probectl/evidence-signing-ed25519.pem
+ echo PROBECTL_TESTSYNC_SIGNING_KEY_FILE=/var/lib/probectl/testsync-signing-ed25519.pem
+ echo PROBECTL_LOG_FORMAT=json
+} >"$work/common.env"
+{ cat "$work/common.env"; echo "PROBECTL_DATABASE_URL=postgres://probectl:$password@127.0.0.1:5432/probectl?sslmode=disable"; } >"$work/owner.env"
+{
+ cat "$work/common.env"; echo "PROBECTL_DATABASE_URL=postgres://probectl_runtime:$runtime@127.0.0.1:5432/probectl?sslmode=disable"
+ echo PROBECTL_AGENT_GRPC_ADDR=127.0.0.1:9443
+ echo PROBECTL_AGENT_TLS_CERT_FILE=/certs/tls.crt
+ echo PROBECTL_AGENT_TLS_KEY_FILE=/certs/tls.key
+ echo PROBECTL_AGENT_TLS_CA_FILE=/certs/agent-ca.crt
+} >"$work/control.env"
+for v in "$certs" "$state"; do docker volume create --label "$label" "$v" >/dev/null; done
+inside -d --name "$database" --env-file "$work/db.env" "$pg_image" postgres -c listen_addresses=127.0.0.1 >/dev/null
+for i in $(seq 1 60); do if docker exec "$database" pg_isready -q -h 127.0.0.1 -U probectl; then break; fi; sleep 1; done
+step(){ inside --rm --env-file "$work/owner.env" -v "$certs:/certs" -v "$state:/var/lib/probectl" "$@" >"$work/step.log" 2>&1 || { tail -5 "$work/step.log"; exit 1; }; }
+step -e PROBECTL_CERT_HOSTS=localhost,127.0.0.1 "$control_image" gen-cert /certs
+step "$control_image" migrate
+{ printf "CREATE ROLE probectl_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD '%s';\n" "$runtime"
+ echo 'GRANT probectl_app TO probectl_runtime; GRANT probectl_provider TO probectl_runtime WITH INHERIT FALSE, SET TRUE;'; } | docker exec -i "$database" psql -qX -v ON_ERROR_STOP=1 -U probectl -d probectl >/dev/null
+step "$control_image" agent-ca init -if-missing -key-out /var/lib/probectl/agent-ca-root.key
+step "$control_image" agent-ca export /certs/agent-ca.crt
+inside -d --name "$control" --env-file "$work/control.env" -v "$certs:/certs:ro" -v "$state:/var/lib/probectl" "$control_image" >/dev/null
+for i in $(seq 1 90); do if docker exec "$device" curl -skf -o /dev/null https://127.0.0.1:8443/readyz; then break; fi; sleep 1; done
+docker exec "$device" curl -skf -o /dev/null https://127.0.0.1:8443/readyz || { docker logs "$control" 2>&1 | tail -5; exit 1; }
+app(){ docker exec -e PROBECTL_LOG_LEVEL=error "$control" /usr/local/bin/app "$@"; }
+reader=$(app bootstrap-admin -email zonectl@example.test -role viewer | grep -oE '[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' | tail -1)
+{
+ echo PROBECTL_API_URL=https://127.0.0.1:8443
+ echo PROBECTL_CA_FILE=/certs/ca.crt
+ echo PROBECTL_TENANT=00000000-0000-0000-0000-000000000001
+ echo "PROBECTL_API_TOKEN=$(app mcp-token -user "$reader" -name zonectl -scope read -expires-days 1 | tail -1)"
+} >"$work/cli.env"
+echo "PROBECTL_AGENT_JOIN_TOKEN=$(app enroll-token -tenant 00000000-0000-0000-0000-000000000001 -name front-desk | grep -oE 'pjt_[0-9a-f]+' | head -1)" >"$work/sensor.env"
+cat >"$work/agent.yml" <<'END'
+apiVersion: probectl.io/agent/v1
+control_plane: {grpc_addr: "127.0.0.1:9443"}
+tls:
+  cert_file: /var/lib/probectl/identity/cert.pem
+  key_file: /var/lib/probectl/identity/key.pem
+  ca_file: /certs/ca.crt
+  server_name: localhost
+identity: {server: "https://127.0.0.1:8443"}
+buffer: {dir: /var/lib/probectl/buffer}
+agent: {capabilities: ["dns"], labels: {site: front-desk}, heartbeat_interval: 10s}
+canaries:
+  - {type: dns, target: printer-07.lab.test, interval: 5s, timeout: 2s, params: {server: "192.0.2.10:53", type: A, allow_private_targets: "true"}}
+  - {type: dns, target: elsewhere.test, interval: 5s, timeout: 2s, params: {server: "192.0.2.10:53", type: A, allow_private_targets: "true"}}
+  - {type: dns, target: 50.2.0.192.in-addr.arpa, interval: 5s, timeout: 2s, params: {server: "192.0.2.10:53", type: PTR, allow_private_targets: "true"}}
+END
+chmod 644 "$work/agent.yml"
+docker exec "$device" ip address add 192.0.2.200/24 dev ddi0
+docker create --pull never --name "$sensor" --label "$label" --network "container:$device" --env-file "$work/sensor.env" -e SSL_CERT_FILE=/certs/ca.crt -v "$certs:/certs:ro" "$agent_image" -config /agent.yml >/dev/null
+docker cp -q "$work/agent.yml" "$sensor:/agent.yml"
+docker start "$sensor" >/dev/null
+
+results(){ inside --rm --env-file "$work/cli.env" -v "$certs:/certs:ro" "$cli_image" --json result latest; }
+# measured JQ-CONDITION waits until the newest results for this site satisfy it.
+# The test of another site's name must be left out.
+measured(){ for i in $(seq 1 90); do if results >"$work/results" 2>"$work/error" && jq -e "[.items[]|select(.type==\"dns\" and .target!=\"elsewhere.test\")]|length==2 and all(.[];$1)" "$work/results" >/dev/null; then return 0; fi; sleep 1; done; cat "$work/error"; jq . "$work/results"; docker logs "$sensor" 2>&1 | tail -5; return 1; }
+report(){ docker exec -i -e ZONECTL_TOKEN_FILE=/run/zc/probe "$server" python3 /lab/probectl-sightings.py /run/places.json lab.test 2.0.192.in-addr.arpa <"$work/results"; }
+look(){ docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl device printer-07-001 >"$work/device"; jq -e "$1" "$work/device" >/dev/null || { jq . "$work/device"; exit 1; }; }
+measured .success
+jq '{(.items[0].agent_id):"Front desk"}' "$work/results" | docker exec -i "$server" sh -c 'umask 022; cat >/run/places.json'
+report
+look '.Complete and .Drift==[] and (.Elsewhere|length)==2 and all(.Elsewhere[];.Agrees and .Recent and .Location=="Front desk" and .Server=="192.0.2.10:53" and .By=="front-desk")'
+echo "PASS probectl $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$control_image") measured both records at the client's desk with its own sensor, sign-in and database. zonectl shows that they agree"
+
+# The link of that desk fails. The site itself sees nothing of it.
+docker exec "$device" ip link set ddi0 down
+measured '.success==false'
+report
+look '.Complete and .Drift==[] and (.Elsewhere|length)==2 and all(.Elsewhere[];.Agrees==false and .Status=="TIMEOUT")'
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl changes | jq -e '[.[].State]==["awaiting-observation"]' >/dev/null
+docker exec "$device" ip link set ddi0 up
+measured .success
+report
+look '.Complete and all(.Elsewhere[];.Agrees)'
+echo 'PASS a broken link at that desk showed up in the report from there, while the comparison at the site stayed complete. No report changed the state of the device'
+
+# Someone replaces the record behind zonectl. Both see it, each in its own way.
+docker exec "$server" sh /lab/foreign set lab.test printer-07 A 20 192.0.2.99
+measured '.success and (.target!="printer-07.lab.test" or (.attributes["probectl.dns.answer"]|test("192.0.2.99")))'
+report
+look '(.Drift|length)>0 and ([.Elsewhere[]|select(.Type=="A")][0]|.Agrees==false and .Values==["192.0.2.99"]) and ([.Elsewhere[]|select(.Type=="PTR")][0].Agrees)'
+docker exec "$server" sh /lab/foreign set lab.test printer-07 A 20 192.0.2.50
+docker rm -f -v "$sensor" "$control" "$database" >/dev/null
+sleep 21
+look '.Complete and .Drift==[] and (.Elsewhere|length)==2'
+echo 'PASS after probectl was removed, zonectl found the repaired record by itself, and the last reports stay visible with their time'
+docker exec "$device" ip address del 192.0.2.200/24 dev ddi0
+./lab/run verify

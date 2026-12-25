@@ -30,10 +30,37 @@ type Webhook struct {
 	CAFile                string `json:",omitempty"`
 }
 
+// history is one place in which changes happen: a site, or a network plan that
+// several sites share.
+type history struct {
+	DB         store.DB
+	Site, Plan string // one of them
+	// settled tells that every ended change has a closed ticket.
+	settled bool
+}
+
+func (h *history) place() string {
+	if h.Plan != "" {
+		return "network plan " + h.Plan
+	}
+	return h.Site
+}
+
+// histories lists what the receivers of a site follow. Only one site looks
+// after a network plan.
+func (s *Server) histories() []*history {
+	out := []*history{{DB: s.DB, Site: s.Provider.Scope.Site}}
+	if s.Networks != "" {
+		out = append(out, &history{DB: s.DB.NetworkPlan(s.Networks), Plan: s.Networks})
+	}
+	return out
+}
+
 // notice carries no name, address, device or owner. A receiver that needs them
 // reads the change with its own token.
 type notice struct {
 	Site, Tenant string
+	Plan         string `json:",omitempty"` // the network plan, for its changes
 	Seq          int64
 	Kind, Actor  string
 	ID           string `json:",omitempty"`
@@ -101,14 +128,14 @@ func (h Webhook) post(ctx context.Context, client *http.Client, secret []byte, n
 
 // notify sends waiting notices in order. It stores the position after each
 // batch, so a receiver may see a notice twice but never misses one.
-func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client) (sent int, err error) {
+func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client, from *history) (sent int, err error) {
 	secret, err := h.secret()
 	if err != nil {
 		return 0, err
 	}
 	var events []store.Event
 	start := int64(-1)
-	err = s.DB.Do(ctx, true, func(t *store.Tx) error {
+	err = from.DB.Do(ctx, true, func(t *store.Tx) error {
 		at, known, e := t.Delivered(h.Name)
 		if e != nil {
 			return e
@@ -118,7 +145,7 @@ func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client) (se
 			if at, e = t.LastSeq(); e != nil {
 				return e
 			}
-			return t.Append("system", "delivered", rand.Text(), map[string]any{"Webhook": h.Name, "Seq": at})
+			return t.Append("system", "delivered", rand.Text(), delivered(h.Name, at))
 		}
 		start = at
 		events, e = t.After(at, webhookBatch)
@@ -136,7 +163,7 @@ func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client) (se
 			Client           struct{ ID string }
 		}
 		json.Unmarshal(e.Body, &b)
-		n := notice{Site: s.Provider.Scope.Site, Tenant: s.Provider.Scope.Tenant, Seq: e.Seq, Kind: e.Kind, Actor: e.Actor, ID: b.ID, State: b.State, Level: b.Level, Counts: b.Counts, Occurred: e.Occurred}
+		n := notice{Site: from.Site, Plan: from.Plan, Tenant: s.Provider.Scope.Tenant, Seq: e.Seq, Kind: e.Kind, Actor: e.Actor, ID: b.ID, State: b.State, Level: b.Level, Counts: b.Counts, Occurred: e.Occurred}
 		if n.ID == "" {
 			n.ID = b.Plan.ID
 		}
@@ -150,8 +177,8 @@ func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client) (se
 		sent++
 	}
 	if last > start {
-		if e := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			return t.Append("system", "delivered", rand.Text(), map[string]any{"Webhook": h.Name, "Seq": last})
+		if e := from.DB.Do(ctx, true, func(t *store.Tx) error {
+			return t.Append("system", "delivered", rand.Text(), delivered(h.Name, last))
 		}); e != nil {
 			return sent, e
 		}
@@ -163,29 +190,37 @@ func (s *Server) notify(ctx context.Context, h Webhook, client *http.Client) (se
 // delays a change.
 func (s *Server) deliver(ctx context.Context, h Webhook) {
 	client, err := provider.RestrictedClient(h.CAFile)
-	logger := slog.With("site", s.Provider.Scope.Site, "webhook", h.Name)
 	if err != nil {
-		logger.Error("webhook disabled", "problem", err.Error())
+		slog.Error("webhook disabled", "site", s.Provider.Scope.Site, "webhook", h.Name, "problem", err.Error())
 		return
 	}
-	pause, failing := webhookEvery, false
+	for _, from := range s.histories() {
+		go keepTrying(ctx, slog.With("site", from.place(), "webhook", h.Name), "webhook delivery failing", "webhook delivery recovered", func() error {
+			_, err := s.notify(ctx, h, client, from)
+			return err
+		})
+	}
+}
+
+// keepTrying repeats work every few seconds, and less often while it fails.
+func keepTrying(ctx context.Context, log *slog.Logger, failing, recovered string, work func() error) {
+	pause, failed := webhookEvery, false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(pause):
 		}
-		_, err := s.notify(ctx, h, client)
-		if err != nil {
-			if !failing {
-				logger.Warn("webhook delivery failing", "problem", err.Error())
+		if err := work(); err != nil {
+			if !failed {
+				log.Warn(failing, "problem", err.Error())
 			}
-			failing, pause = true, min(pause*2, webhookPause)
+			failed, pause = true, min(pause*2, webhookPause)
 			continue
 		}
-		if failing {
-			logger.Info("webhook delivery recovered")
+		if failed {
+			log.Info(recovered)
 		}
-		failing, pause = false, webhookEvery
+		failed, pause = false, webhookEvery
 	}
 }

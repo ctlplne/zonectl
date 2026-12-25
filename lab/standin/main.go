@@ -139,6 +139,21 @@ func servePlan(product, dir string) {
 	log.Fatal(http.ListenAndServeTLS("127.0.0.1:8443", filepath.Join(dir, "ddi.pem"), filepath.Join(dir, "ddi.key"), http.HandlerFunc(serve)))
 }
 
+// serveDesk imitates a ticket system. The lab reads the tickets at /desk.
+func serveDesk(product string) {
+	d := &standin.Desk{Kind: product}
+	log.Fatal(http.ListenAndServe("127.0.0.1:8092", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/desk" {
+			d.Look(func(d *standin.Desk) { json.NewEncoder(w).Encode(d.Tickets) })
+			return
+		}
+		_, err := os.Stat("/run/desk-down")
+		lose := r.Method == http.MethodPost && take("/run/desk-lose")
+		d.Look(func(d *standin.Desk) { d.Down, d.Lose = err == nil, d.Lose || lose })
+		d.ServeHTTP(w, r)
+	})))
+}
+
 func main() {
 	if len(os.Args) == 4 && os.Args[1] == "plan" {
 		servePlan(os.Args[2], os.Args[3])
@@ -146,8 +161,11 @@ func main() {
 	if len(os.Args) == 3 && os.Args[1] == "windows" {
 		serveWindows(os.Args[2])
 	}
+	if len(os.Args) == 3 && os.Args[1] == "desk" {
+		serveDesk(os.Args[2])
+	}
 	if len(os.Args) != 3 {
-		log.Fatal("usage: standin PROVIDER DIRECTORY standin plan PRODUCT DIRECTORY or standin windows DIRECTORY")
+		log.Fatal("usage: standin PROVIDER DIRECTORY standin plan PRODUCT DIRECTORY standin windows DIRECTORY or standin desk PRODUCT")
 	}
 	provider, dir := os.Args[1], os.Args[2]
 	read := func(name string) map[string]string {

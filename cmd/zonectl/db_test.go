@@ -317,6 +317,37 @@ func (b *bench) values(name string) string {
 }
 func stamp(d time.Duration) string { return time.Now().UTC().Add(d).Format(time.RFC3339) }
 
+func TestDatabaseProblemsNameTheirCause(t *testing.T) {
+	good := postgres(t).Config().ConnConfig
+	base := "host=" + good.Host + " dbname=postgres sslmode=disable connect_timeout=2 password=synthetic-secret "
+	try := func(conn string) string {
+		t.Helper()
+		t.Setenv("ZONECTL_DB", conn)
+		pool, err := openPool(t.Context(), 4)
+		if err == nil {
+			defer pool.Close()
+			db := store.DB{Scope: ddi.Scope{Tenant: "demo", Site: "bench", Domain: "main", View: "internal", Prefix: "192.0.2.0/24", Zone: "lab.test.", Reverse: "2.0.192.in-addr.arpa.", SubnetID: 1}, Pool: pool}
+			if err = db.Do(t.Context(), false, func(*store.Tx) error { return nil }); err == nil {
+				t.Fatal("accepted", conn)
+			}
+			err = databaseProblem(err)
+		}
+		if strings.Contains(err.Error(), "synthetic-secret") {
+			t.Fatal("the password reached the message")
+		}
+		return err.Error()
+	}
+	for conn, want := range map[string]string{
+		"host=127.0.0.1 port=1 user=zonectl_runtime dbname=postgres sslmode=disable password=synthetic-secret": "127.0.0.1:1",
+		base + "user=nobody":   `role "nobody" does not exist`,
+		base + "user=postgres": "too many rights",
+	} {
+		if got := try(conn); !strings.HasPrefix(got, "cannot use the database.") || !strings.Contains(got, want) {
+			t.Errorf("%s: %s", want, got)
+		}
+	}
+}
+
 func TestCancelFreesTheClaim(t *testing.T) {
 	b := newBench(t)
 	w := b.approved("printer-07-001", "07")
@@ -687,9 +718,10 @@ func TestWebhookSurvivesOutages(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "secret")
 	os.WriteFile(file, []byte(secret), 0600)
 	h := Webhook{Name: "tickets-01", URL: srv.URL, SecretFile: file}
+	from := b.histories()[0]
 	send := func(want int, fails bool) {
 		t.Helper()
-		n, err := b.notify(context.Background(), h, http.DefaultClient)
+		n, err := b.notify(context.Background(), h, http.DefaultClient, from)
 		if n != want || (err != nil) != fails {
 			t.Fatal(n, err)
 		}

@@ -88,10 +88,8 @@ files[docs+'build.json'] = encode(meta)
 # Every copy shows its license, also where Debian looks for it.
 files['usr/share/doc/zonectl/copyright'] = (root/'NOTICE').read_bytes() + b'\n' + (root/'LICENSE').read_bytes()
 for dest,src in {'LICENSE':'LICENSE', 'NOTICE':'NOTICE', 'README.md':'README.md', 'zoneproof.md':'cmd/zoneproof/README.md',
-                 'openapi.yaml':'api/openapi.yaml', 'site.json':'examples/site.json', 'site-windows.json':'examples/site-windows.json',
-                 'networks.csv':'examples/networks.csv', 'records.csv':'examples/records.csv',
-                 'prometheus.yml':'examples/prometheus.yml', 'prometheus-alerts.yml':'examples/prometheus-alerts.yml',
-                 'install.md':'packaging/README.md', 'helm/README.md':'packaging/helm/README.md', 'boundaries.md':'lab/BOUNDARIES.md'}.items():
+                 'openapi.yaml':'api/openapi.yaml', 'install.md':'packaging/README.md', 'helm/README.md':'packaging/helm/README.md', 'boundaries.md':'lab/BOUNDARIES.md',
+                 **{p.name:'examples/'+p.name for p in (root/'examples').iterdir() if not p.name.startswith('.')}}.items():
     files[docs+dest] = (root/src).read_bytes()
 files[docs+'SHA256SUMS'] = ''.join(digest(data)+'  '+name+'\n' for name,data in sorted(files.items())).encode()
 archive = out/'zonectl-linux.tar.gz'

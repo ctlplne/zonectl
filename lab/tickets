@@ -1,0 +1,71 @@
+#!/bin/sh
+# One ticket follows each change. The ticket system is an imitation of Jira.
+# Run after ./lab/run managed, then finish with ./lab/run clean.
+set -eu
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=zonectl-ddi-service
+GOCACHE="$PWD/build/cache" GOPROXY=off CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/standin-linux ./lab/standin
+docker cp lab/. "$server:/lab/"
+docker cp build/standin-linux "$server:/usr/local/bin/standin"
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+desk(){ curl -sf http://127.0.0.1:8092/desk; }
+until_desk(){ for i in $(seq 1 90); do if desk | jq -e "$1" >/dev/null; then return 0; fi; sleep 1; done; desk | jq .; tail -5 /run/api.log; return 1; }
+chmod 755 /usr/local/bin/standin
+standin desk jira >/run/desk.log 2>&1 &
+printf 'name,type,ttl,value\nearly,A,20,192.0.2.90\n' >/run/early.csv
+as developer record ask rec-early-01 'Before the ticket system' /run/early.csv >/dev/null
+python3 - <<'PY'
+import json
+open('/run/zc/tickets.json','w').write(json.dumps(dict(User='robot',Token='synthetic-token')))
+c=json.load(open('/run/zc/config'))
+c['Tickets']=dict(Name='tickets-01',Kind='jira',URL='http://127.0.0.1:8092',Project='NET',Done='31',CredentialFile='/run/zc/tickets.json')
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/tickets.json /run/zc/config
+restart
+sleep 7
+# The answer to the first new ticket gets lost.
+touch /run/desk-lose
+as developer request /lab/request.json | jq '{ID:.Plan.ID,Revision}' >/run/approve
+as reviewer approve /run/approve >/dev/null
+until_desk 'length==1 and .[0].Notes==["Asked for by developer. Replace lobby printer","Approved by reviewer."]'
+test ! -e /run/desk-lose
+desk | jq -e '.[0].Title=="Device printer-07.lab.test (bench)" and (.[0].Text|test("Address 192.0.2.50"))' >/dev/null
+echo 'PASS a device request opened one ticket, although the first answer of the ticket system was lost'
+touch /run/desk-down
+begin=$(date +%s%3N)
+zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+test $(( $(date +%s%3N)-begin )) -lt 10000
+printf 'name,type,ttl,value\nwww,CNAME,20,plotter.lab.test\n@,MX,20,10 plotter.lab.test\n' >/run/web.csv
+as developer record ask rec-web-0001 'New web server' /run/web.csv >/run/asked
+as reviewer record approve rec-web-0001 "$(jq -r .Revision /run/asked)" >/dev/null
+zonectl record publish rec-web-0001 "$(jq -r .Revision /run/asked)" >/run/published
+sleep 6
+restart
+rm /run/desk-down
+for i in $(seq 1 60); do zonectl record verify rec-web-0001 "$(jq -r .Revision /run/asked)" >/run/checked; if jq -e '.State=="verified"' /run/checked >/dev/null; then break; fi; sleep 1; done
+until_desk 'length==2 and .[1].State=="transition 31"'
+desk | jq -e '.[0].Notes==["Asked for by developer. Replace lobby printer","Approved by reviewer.","Published by netops. A check from the device is due."] and .[0].State=="open" and
+ .[1].Title=="DNS records: www.lab.test. and 1 more (bench)" and (.[1].Text|test("lab.test. MX: 10 plotter.lab.test.")) and
+ .[1].Notes==["Asked for by developer. New web server","Approved by reviewer.","Published by netops. Caches can still hold older answers.","Every server gives the approved answer."]' >/dev/null || { desk | jq .; exit 1; }
+echo 'PASS while the ticket system was down, two changes went on and management restarted. Every note followed in order, and the finished change closed its ticket'
+zonectl tickets >/run/tickets
+jq -e '[.[]|[.Change,.Key]]==[["record/rec-web-0001","NET-2"],["printer-07-001","NET-1"]]' /run/tickets >/dev/null
+if grep -q synthetic-token /run/api.log; then echo 'the credential reached the log'; exit 1; fi
+echo 'PASS a change from before the connection got no ticket, and the credential stayed out of the log'
+echo done >/run/tickets-phase
+INNER
+test "$(docker exec "$server" cat /run/tickets-phase)" = done
+docker exec "$server" cat /run/tickets | ruby api/response.rb tickets
+browser=$(docker run -d --pull never --rm --name zonectl-tickets-$$ --network "container:$server" mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c4061a290d5c27766d67dc1dcbc19b321 sleep 300)
+trap 'docker rm -f -v "$browser" >/dev/null 2>&1' EXIT
+docker cp web/node_modules/playwright-core "$browser:/tmp/playwright-core"
+docker cp lab/tickets.cjs "$browser:/tmp/tickets.cjs"
+docker exec "$server" cat /run/zc/client | docker exec -i "$browser" sh -c 'umask 077; cat >/tmp/client'
+docker exec "$browser" node /tmp/tickets.cjs
+./lab/run verify

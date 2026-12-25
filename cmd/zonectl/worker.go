@@ -42,6 +42,11 @@ const (
 	leaseMargin = 6 * time.Second
 )
 
+// notAtSite is what a worker answers to an operation that it does not know.
+// Workers of every release use these words, so management can recognize an older
+// one. Do not change them.
+const notAtSite = `"This operation does not run at the site."` + "\n"
+
 // forward queues one operation for the site's worker and waits for its answer.
 func (s *Server) forward(ctx context.Context, w http.ResponseWriter, r *http.Request, u User) {
 	body, err := io.ReadAll(r.Body)
@@ -78,6 +83,10 @@ func (s *Server) forward(ctx context.Context, w http.ResponseWriter, r *http.Req
 		var reply []byte
 		if err := s.DB.Do(ctx, false, func(t *store.Tx) (e error) { code, reply, _, e = t.Outcome(job.ID); return e }); err == nil && code != 0 {
 			s.DB.Do(ctx, true, func(t *store.Tx) error { return t.Forget(job.ID) })
+			if code == 400 && string(reply) == notAtSite {
+				send(w, 409, "The worker of this site is older than management and does not know this operation. Nothing was changed. Update the worker.")
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(code)
 			w.Write(reply)
@@ -131,7 +140,7 @@ func (s *Server) perform(ctx context.Context, j store.Job) (int, []byte) {
 	defer cancel()
 	target, err := url.ParseRequestURI(j.Target)
 	if err != nil || !slices.Contains(needsSite, j.Method+" "+target.Path) {
-		return 400, []byte(`"This operation does not run at the site."` + "\n")
+		return 400, []byte(notAtSite)
 	}
 	r, err := http.NewRequestWithContext(ctx, j.Method, "http://"+endpoint+j.Target, bytes.NewReader(j.Body))
 	if err != nil {
@@ -285,7 +294,7 @@ func runWorker(paths []string) error {
 	for _, s := range servers {
 		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool}
 		if err := s.DB.Do(ctx, false, func(t *store.Tx) error { _, e := t.Worker(); return e }); err != nil {
-			return fmt.Errorf("site %s: check the database, the worker login and zonectl update-sql", s.Provider.Scope.Site)
+			return fmt.Errorf("site %s: %w", s.Provider.Scope.Site, databaseProblem(err))
 		}
 		all.Go(func() { s.keep(ctx, holder, time.Second) })
 	}

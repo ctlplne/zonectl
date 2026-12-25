@@ -1,49 +1,102 @@
-# Disconnected Helm evaluation
+# zonectl on Kubernetes
 
-The chart installs one zonectl management Deployment and a NetworkPolicy. Its operator API binds only to pod loopback. The chart creates no Service, Ingress, service account, role binding, database, DNS or DHCP server. Start with an empty, read-only site. This is a local evaluation recipe. Live cluster qualification and release provenance are pending.
+The chart runs zonectl management in your cluster: one Deployment with one pod, and a NetworkPolicy. DNS and DHCP servers stay where they are. They keep working while management is upgraded, moved or removed.
 
-## Build without a cluster
+- The API and the console listen only inside the pod. The chart creates no Service, Ingress, service account or role binding. People reach zonectl through `kubectl exec`, so protect that right like the operator role itself.
+- The pod runs without root, without added rights and with a read-only file system.
+- The NetworkPolicy lets the pod reach its database and the exact addresses that you list. Everything else stays closed, including DNS and the Kubernetes API. It only works with a network plugin that enforces policies.
+- The database and all credentials are yours. The chart neither creates nor removes them.
 
-Use Helm, Ruby with YAML support and Python 3. Run `make chart` and verify `(cd build/chart && sha256sum -c SHA256SUMS)` against a separately trusted manifest. Check the archive named in SHA256SUMS. The builder sets KUBECONFIG to the null device, lints, renders and tests both the staged chart and packaged archive. The test uses an invalid-for-deployment placeholder digest. The version includes the source revision. Keep the previously installed chart, image and checksum manifest for recovery.
+## What was tested
 
-## Prerequisites for an isolated exercise
+`./lab/helm-live` runs the following on Kubernetes 1.37.0 with one control plane node and two worker nodes, without any route to the internet:
 
-Use a dedicated, disconnected Kubernetes environment with a policy-enforcing network plugin. Verify its isolation, local execution channel and the absence of other policies granting unwanted access. No default context, port forwarding, host mounts, shared networks or customer data. Copy the verified image to each eligible node using the environment's approved offline importer. Confirm that the runtime resolves its exact repository and OCI manifest digest. A Docker configuration ID may differ. Pulling is disabled.
+- PostgreSQL 16 with TLS in the same namespace, sign-in through Keycloak over TLS, and a branch with real PowerDNS, Kea and a real DHCP client. The branch is outside the cluster and has [a worker](../../README.md#manage-remote-sites).
+- Installing an earlier release, publishing a device with three people, upgrading, moving management to another node, rolling back, removing and installing again.
+- The client's name and lease are watched the whole time.
 
-Prepare PostgreSQL separately with the zonectl schema and a protected runtime login. Its pod must be in the same private namespace with labels `app.kubernetes.io/name=postgresql` and `app.kubernetes.io/instance` equal to the chosen postgresInstance. Only TCP 5432 to matching pods is allowed by this chart. Verify routing and TLS for the actual CNI and database endpoint. Use a numeric address with a matching certificate IP SAN since this policy omits DNS egress.
+`./lab/helm` covers one node, a changed database schema, an upgrade that fails, a database restart, and connections that the policy must block.
 
-Create the site with `zonectl init` using the blank evaluation profile. Retain private role files separately. With an approved secret manager, provision one existing Secret in the namespace. It has three required keys.
+Not tested: other network plugins, managed cloud clusters, several replicas (the chart runs one), and Pod Security admission beyond the settings above.
 
-- `server.json` contains the generated read-only configuration and role digests.
-- `db-ca.crt` is the public CA for the database endpoint.
-- `database` is the protected connection string for zonectl_runtime with `sslmode=verify-full` and `sslrootcert=/etc/zonectl/db-ca.crt`.
+## Build the chart
 
-Do not put credentials in Helm values. Make a private values file outside the checkout with the non-sensitive fields `image.repository`, `image.digest` (sha256 plus its colon and 64 lower-case hex digits), `siteSecret` and `postgresInstance`. The image reference must omit a tag. The schema rejects missing values and unknown options.
+Run `make image` and `make chart`. They need Docker, Helm, Ruby and Python 3, and no cluster. Then check the files:
 
-Three optional lists cover organization sign-in and webhooks. `files` names further keys of the Secret to place in `/etc/zonectl`, such as `login-secret`. `destinations` names single addresses and ports that management may reach. `hosts` gives them names, because the pod cannot ask a DNS server. Everything not listed stays blocked:
+```sh
+(cd build/chart && sha256sum -c SHA256SUMS)
+```
+
+The chart never pulls an image. Copy the image to every node that may run the pod, with your own registry mirror or importer, and note its manifest digest there. It can differ from the image ID that Docker shows. Keep the previous image, chart and checksums for a rollback.
+
+## Prepare the namespace
+
+1. **Database.** Apply `zonectl schema` to an empty PostgreSQL database and give the login `zonectl_runtime` a password. The database pod needs the labels `app.kubernetes.io/name=postgresql` and `app.kubernetes.io/instance=NAME`, and it must be in the same namespace. Use TLS. The pod cannot ask a DNS server, so its certificate needs the numeric address that you connect to.
+2. **Site configuration.** Create it with `zonectl init`, and keep the token files for people and programs outside the cluster.
+3. **Secret.** Create one Secret with your secret manager. It needs three keys:
+   - `server.json`: the site configuration.
+   - `database`: the connection string for `zonectl_runtime`, with `sslmode=verify-full` and `sslrootcert=/etc/zonectl/db-ca.crt`.
+   - `db-ca.crt`: the certificate authority of the database.
+4. **Values.** Never put a credential in this file.
 
 ```yaml
-files: [login-secret]
+image: {repository: registry.example/zonectl, digest: "sha256:..."}
+siteSecret: zonectl-site-v1
+postgresInstance: NAME
+```
+
+For organization sign-in, webhooks or a ticket system, name the further keys of the Secret, the addresses that management may reach, and their host names:
+
+```yaml
+files: [login-secret, login-ca.crt]
 destinations: [{cidr: 192.0.2.80/32, port: 443}]
 hosts: [{name: id.example.com, address: 192.0.2.80}]
 ```
 
-For sites in other places, run management here with `"Remote": true` for each site and a worker beside each site's servers. The chart itself does not run workers.
+Management in a cluster usually cannot reach the sites' servers, and it does not need to. Set `"Remote": true` for each site and run a worker beside its servers. The workers need a way to the database, and nothing else in the cluster.
 
-## Exercise and removal
-
-Only inside the verified guest, set CONTEXT and NS to its dedicated context and namespace, CHART to the verified archive path and VALUES to the settings file. Inspect the rendered resources and confirm that writes are fenced before installation.
+## Install and use
 
 ```sh
-helm template bench "$CHART" -f "$VALUES"
-helm install bench "$CHART" --kube-context "$CONTEXT" -n "$NS" -f "$VALUES" --wait
-kubectl --context "$CONTEXT" -n "$NS" exec deployment/bench-zonectl -- /usr/bin/zonectl ready
-kubectl --context "$CONTEXT" -n "$NS" exec -i deployment/bench-zonectl -- /usr/bin/zonectl --token-stdin inventory < private/operator.token
-cat private/operator.token plan.csv | kubectl --context "$CONTEXT" -n "$NS" exec -i deployment/bench-zonectl -- /usr/bin/zonectl --token-stdin preview -
+helm template bench "$CHART" -f values.yaml
+helm install bench "$CHART" -n "$NS" -f values.yaml --wait
+kubectl -n "$NS" exec -i deployment/bench-zonectl -- /usr/bin/zonectl --token-stdin overview < operator.token
+cat operator.token plan.csv | kubectl -n "$NS" exec -i deployment/bench-zonectl -- /usr/bin/zonectl --token-stdin preview -
 ```
 
-Use a trusted non-recording input channel without a TTY. Restrict pod execution to trusted administrators. The preview should show unavailable serving sources in this standalone evaluation. Readiness tests only the management database. The operator API does not expose a console outside the pod.
+The token goes through standard input, so it does not appear in a process list. Do not use a terminal (`-t`) that records its input.
 
-Before a change save history, the database and site configuration, and rehearse the schema transition in isolation. Preload the new digest and update the settings. Use `helm upgrade bench "$CHART" --kube-context "$CONTEXT" -n "$NS" -f "$VALUES" --wait`. Recheck readiness and history. A changed Secret needs a new versioned name to replace the pod. The single replica is stopped during replacement.
+If the pod does not become ready, read its log with `kubectl logs`. It names the cause, for example a wrong address or login of the database.
 
-For a compatible database, verify the prior image is still preloaded and the original Secret is available. Use `helm rollback bench "$REVISION" --kube-context "$CONTEXT" -n "$NS" --wait` with the recorded earlier release revision. For an incompatible migration, first restore the matching backup under a write fence and reconcile intervening activity. Verify history and ownership before continuing. Remove only the release with `helm uninstall bench --kube-context "$CONTEXT" -n "$NS" --wait`. Check that the independent PostgreSQL database and separately owned Secret remain. Leave credentials, backups and serving state under site control.
+## Upgrade
+
+1. Save the database and the site configuration.
+2. Bring the database up to date with `zonectl update-sql` of the new version. The running version continues to work.
+3. Upgrade management:
+
+```sh
+helm upgrade bench "$CHART" -n "$NS" -f values.yaml --wait
+```
+
+4. Update the workers, one site after the other. Management works with workers of the earlier version meanwhile. If a worker is too old for a new function, zonectl says so and changes nothing.
+
+Management is away for the time that the new pod needs to start. Clients notice nothing. A changed Secret needs a new name in `siteSecret`, or the pod keeps the old one.
+
+## Go back
+
+Roll back management first and the workers later. An earlier version of management works with newer workers and with the updated database:
+
+```sh
+helm history bench -n "$NS"
+helm rollback bench REVISION -n "$NS" --wait
+```
+
+If the earlier version cannot use the updated database, restore the backup from before the upgrade, and follow [Restore zonectl from a backup](../../README.md#restore-zonectl-from-a-backup) to compare it with the live servers.
+
+## Remove
+
+```sh
+helm uninstall bench -n "$NS" --wait
+```
+
+The database, the Secret and everything at the sites stay. Install the chart again with the same database, and management continues with its full history.

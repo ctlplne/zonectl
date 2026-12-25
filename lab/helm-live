@@ -34,6 +34,7 @@ work=$(mktemp -d build/helm-live-XXXXXX)
 relay=
 cleanup(){
  if [ -n "$relay" ]; then kill "$relay" 2>/dev/null || true; fi
+ if [ -n "${KEEP:-}" ] && [ ! -e "$work/passed" ]; then echo "KEEP is set, so $first, $data, $other, $idp, $net and $work stay for inspection."; return; fi
  docker rm -f -v "$idp" "$first" "$data" "$other" >/dev/null 2>&1 || true
  if [ "$(docker network inspect --format '{{index .Labels "org.zonectl.lab"}}' "$net" 2>/dev/null)" = helm-v1 ]; then docker network rm "$net" >/dev/null; fi
  docker image rm zonectl-helm-postgres:lab >/dev/null 2>&1 || true
@@ -42,7 +43,10 @@ cleanup(){
 trap cleanup EXIT
 export KUBECONFIG="$PWD/$work/kubeconfig" KIND_EXPERIMENTAL_DOCKER_NETWORK="$net" HELM_CACHE_HOME="$PWD/$work/cache" HELM_CONFIG_HOME="$PWD/$work/config" HELM_DATA_HOME="$PWD/$work/data"
 : >"$KUBECONFIG"
-docker network create --internal --label org.zonectl.lab=helm-v1 "$net" >/dev/null
+# On an internal network, Docker drops every packet from or to an address outside
+# the network's own range. The range therefore holds the pods too, or pods on
+# different nodes could not talk to each other.
+docker network create --internal --label org.zonectl.lab=helm-v1 --subnet 10.213.0.0/16 --ip-range 10.213.0.0/24 --gateway 10.213.0.1 "$net" >/dev/null
 real=$(command -v docker)
 bridge=$(docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$net")
 mkdir "$work/bin"
@@ -52,7 +56,7 @@ if [ "\$1" = run ]; then shift; exec "$real" run --add-host "host.docker.interna
 exec "$real" "\$@"
 END
 chmod +x "$work/bin/docker"
-printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes: [{role: control-plane}, {role: worker}, {role: worker}]\n' >"$work/cluster.yaml"
+printf 'kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnetworking: {podSubnet: 10.213.128.0/17}\nnodes: [{role: control-plane}, {role: worker}, {role: worker}]\n' >"$work/cluster.yaml"
 PATH="$PWD/$work/bin:$PATH" kind create cluster --name "$name" --image "$node_image" --config "$work/cluster.yaml" --retain --wait 600s >"$work/kind.log" 2>&1 || true
 for n in "$first" "$data" "$other"; do
  test "$(docker inspect --format '{{len .NetworkSettings.Networks}} {{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$n")" = "1 $net" || { tail -20 "$work/kind.log"; exit 1; }
@@ -104,7 +108,7 @@ realm=dict(realm='example',enabled=True,sslRequired='all',groups=[dict(name=g) f
   attributes={'pkce.code.challenge.method':'S256'},defaultClientScopes=['profile','email','basic'],
   protocolMappers=[dict(name='groups',protocol='openid-connect',protocolMapper='oidc-group-membership-mapper',config={'claim.name':'groups','full.path':'false','id.token.claim':'true'})])])
 json.dump(realm,open(sys.argv[1]+'/realm.json','w'))
-open(sys.argv[1]+'/client','w').write(client)
+open(sys.argv[1]+'/login-client','w').write(client)
 open(sys.argv[1]+'/password','w').write(password)
 PY
 docker create --pull never --name "$idp" --label org.zonectl.lab=helm-v1 --network "$net" --cap-drop ALL "$idp_image" \
@@ -186,7 +190,7 @@ worker(){ # old or new
 
 secret(){ # NAME
  { printf 'host=%s user=zonectl_runtime dbname=zonectl sslmode=verify-full sslrootcert=/etc/zonectl/db-ca.crt password=' "$db"; cat "$work/runtime"; } >"$work/database"
- k create secret generic "$1" --from-file=server.json="$work/server.json" --from-file=db-ca.crt="$work/ca.crt" --from-file=login-ca.crt="$work/ca.crt" --from-file=login-secret="$work/client" --from-file=database="$work/database" >/dev/null
+ k create secret generic "$1" --from-file=server.json="$work/server.json" --from-file=db-ca.crt="$work/ca.crt" --from-file=login-ca.crt="$work/ca.crt" --from-file=login-secret="$work/login-client" --from-file=database="$work/database" >/dev/null
 }
 values(){ printf 'image: {repository: docker.io/library/zonectl, digest: "%s"}\nsiteSecret: %s\npostgresInstance: bench-db\nfiles: [login-ca.crt, login-secret]\ndestinations: [{cidr: %s/32, port: 8443}]\nhosts: [{name: id.example.test, address: %s}]\n' "$1" "$2" "$address" "$address" >"$work/values.yaml"; }
 labels=app.kubernetes.io/name=zonectl,app.kubernetes.io/instance=bench
@@ -215,7 +219,7 @@ INNER
 
 secret site-v1
 values "$old" site-v1
-helm install bench "$old_chart" -n zonectl -f "$work/values.yaml" --wait --timeout 5m >/dev/null || { k describe pods -l "$labels" | tail -25; k logs deployment/bench-zonectl | tail; exit 1; }
+helm install bench "$old_chart" -n zonectl -f "$work/values.yaml" --wait --timeout 5m >/dev/null || { k describe pods -l "$labels" | tail -25; k get pods -o wide; k logs deployment/bench-zonectl | tail; docker exec "$other" timeout 5 bash -c "exec 3<>/dev/tcp/$db/5432" && echo 'the other node reaches the database'; exit 1; }
 test "$(running)" = "docker.io/library/zonectl@$old"
 z netops overview | jq -e '.[0].Worker=="absent"' >/dev/null
 worker old
@@ -223,7 +227,7 @@ await
 z netops "<" lab/plan.csv refresh - | jq -e '(.Snapshot.Sources|length)==4 and all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
 echo "PASS the earlier release runs in the cluster and reads the branch's DNS and DHCP servers through a worker, over verified TLS"
 for i in $(seq 1 120); do if docker exec "$data" curl -sfk -o /dev/null "https://$address:8443/realms/example/.well-known/openid-configuration"; then break; fi; sleep 2; done
-for p in ana ben cleo; do signin "$p" >"$work/$p" || { echo "$p cannot sign in"; cat "$work/$p"; exit 1; }; done
+for p in ana ben cleo; do signin "$p" >"$work/$p" || { echo "$p cannot sign in"; k logs deployment/bench-zonectl | tail -3; exit 1; }; done
 z ana identity | jq -e '.Role=="requester" and (.ID|startswith("ana#"))' >/dev/null
 z ana "<" lab/request.json request - >"$work/r1"
 jq '{ID:.Plan.ID,Revision}' "$work/r1" >"$work/a1"
@@ -261,7 +265,9 @@ test "$(running)" = "docker.io/library/zonectl@$new"
 await
 same $kept
 z netops device printer-07-001 | jq -e '.Complete and (.Drift|length)==0' >/dev/null
-echo 'PASS the upgrade kept the history, and the new management works with the worker of the earlier release'
+if z netops explain printer-07.lab.test >"$work/early" 2>&1; then echo 'an earlier worker cannot explain a name'; exit 1; fi
+grep -q 'Update the worker' "$work/early" || { cat "$work/early"; exit 1; }
+echo 'PASS the upgrade kept the history, and the new management works with the worker of the earlier release. It says so when that worker is too old for something'
 worker new
 await
 for p in ana ben cleo; do signin "$p" >"$work/$p"; done
@@ -270,6 +276,7 @@ z ana "<" "$work/r2.json" request - | jq '{ID:.Plan.ID,Revision}' >"$work/a2"
 z ben "<" "$work/a2" approve - >/dev/null
 z cleo "<" "$work/a2" apply - | jq -e '.State=="awaiting-observation"' >/dev/null
 test "$(docker exec "$branch" dig +short @192.0.2.10 -p 5300 printer-08.lab.test A)" = 192.0.2.51
+z netops explain printer-08.lab.test | jq -e . >/dev/null
 echo 'PASS after the worker was updated too, a second device was published'
 kept=$(history)
 
@@ -313,4 +320,5 @@ if docker exec "$device" grep -q '^BOUND' /run/observations && [ "$(docker exec 
 echo "PASS management was removed for longer than a lease and installed again with its history. Through all of this, $(docker exec "$device" cat /run/watched) lookups had no failure and the client renewed $((now-since)) times without losing its lease"
 docker exec "$branch" sh -c 'kill "$(cat /run/worker.pid)"'
 docker network disconnect "$ddi" "$data"
+: >"$work/passed"
 ./lab/run verify

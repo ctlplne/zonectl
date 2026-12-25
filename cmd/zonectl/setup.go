@@ -52,6 +52,7 @@ Use - for an input file to read the body from stdin after any token line.
   windows | freeze FILE.json | unfreeze FILE.json
   schedule FILE.json | unschedule FILE.json
   explain NAME [TYPE] [CLIENT_ADDRESS] (what a client gets for a name, and why)
+  tickets (of the connected ticket system)
   domains | register FILE.csv | delegation
   signing | key sign | roll | unsign ID ZONE REASON
   key approve | next | check ID REVISION

@@ -1203,6 +1203,38 @@ func Temporary(changes []RecordChange) []RecordChange {
 	return out
 }
 
+// Ended lists the changes that need nothing more, neither from a person nor at
+// an approved end. The text names a later change that ended one early.
+func Ended(changes []RecordChange) map[string]string {
+	waits := map[string]bool{}
+	for _, c := range Temporary(changes) {
+		waits[c.ID] = true
+	}
+	for _, c := range changes {
+		if c.Ends != "" && !c.Closed() {
+			waits[c.Ends] = true
+		}
+	}
+	out := map[string]string{}
+	for _, c := range changes {
+		if c.Ends != "" || !c.Closed() || waits[c.ID] {
+			continue
+		}
+		out[c.ID] = ""
+		if c.State == "replaced" {
+			out[c.ID] = "Replaced by " + c.By + "."
+		}
+	}
+	for _, c := range changes {
+		for before, text := range map[string]string{c.Prolongs: "Prolonged by ", c.Undoes: "Taken back by "} {
+			if _, ok := out[before]; ok && c.Ends == "" && c.Live() {
+				out[before] = text + c.ID + "."
+			}
+		}
+	}
+	return out
+}
+
 // Prolonged finds the live temporary change that a sheet without any effect
 // asks to keep for longer.
 func (r RecordRules) Prolonged(steps []RecordStep, changes []RecordChange, now time.Time) (RecordChange, bool) {

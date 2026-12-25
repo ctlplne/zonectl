@@ -152,6 +152,7 @@ function signedIn(text:string){
 }
 function resetSite(){
  session++
+ tickets=[]
  drafts.clear()
  freezes=[]
  resetMove()
@@ -564,6 +565,9 @@ function drawMove(m:MoveReport){
  const rows=m.Rows.filter(r=>r.State!=='same')
  table('move-rows',['Name and type','State','Current provider','New provider','Note'],rows.slice(0,500).map(r=>[r.Name+'\n'+r.Type,words[r.State]??r.State,r.Values.length?r.Values.join('\n')+'\nTTL '+r.TTL:'None',r.Target?.length?r.Target.join('\n')+'\nTTL '+r.TargetTTL:'None',r.Note??'']))
  const {ID,Role}=moveUser,state=m.Move?.State,current=m.Move?.Revision===m.Revision
+ // Tickets come newest first, so the first one belongs to the latest move.
+ const last=tickets.find(t=>t.Change.startsWith('move/'))
+ el('move-ticket').replaceChildren(...(state&&state!=='withdrawn'&&last?ticketLinks(last.Change):[]))
  let action='',label='',revision=m.Revision
  if(Role==='operator'&&state==='approved'&&m.Left){action='copy';label='Copy the approved record sets';revision=m.Move!.Revision}
  else if(Role==='operator'&&m.Left&&!(state==='proposed'&&current)){action='propose';label='Propose copying '+m.Left+' record sets'}
@@ -586,6 +590,21 @@ el('move-read').onclick=async()=>{
  resetMove()
  el('move-next').textContent='Reading both providers.'
  try{drawMove(await api('move') as MoveReport)}catch(e){el('move-next').textContent=(e as Error).message}
+}
+type Ticket={Change:string,Key:string,Link:string}
+let tickets:Ticket[]=[]
+// ticketLinks shows the tickets that follow a change, if a system is connected.
+// A name starts with the kind of the change. Only a device request has none.
+function ticketLinks(id:string){
+ return tickets.filter(t=>(t.Change===id||t.Change===id+'/retirement')&&/^https?:\/\//.test(t.Link)).map(t=>{
+  const p=document.createElement('p'),a=document.createElement('a')
+  a.href=t.Link
+  a.target='_blank'
+  a.rel='noopener noreferrer'
+  a.textContent=(t.Change===id?'Ticket ':'Ticket for the retirement ')+t.Key
+  p.append(a)
+  return p
+ })
 }
 type SetState={TTL:number,Values:string[]}
 type RecordSet={Zone:string,Name:string,Type:string,Before?:SetState,After?:SetState}
@@ -666,7 +685,7 @@ async function drawRecordChanges(role:string){
   about.className='lines'
   rows.id='record-rows:'+c.ID
   result.id='record-result:'+c.ID
-  panel.append(title,about)
+  panel.append(title,about,...ticketLinks('record/'+c.ID.replace(/\.end$/,'')))
   if(c.Notes.length+c.Views.length)panel.append(lines([...c.Notes,...c.Views]))
   panel.append(rows,result)
   ;(closed(c)?group:dest).append(panel)
@@ -881,7 +900,7 @@ async function drawNetworks(query=''){
   title.textContent=c.ID+' · '+c.State+' · '+c.Requester
   about.textContent=c.Reason+'\n'+c.Summary.join('.\n')+'.\nAsked '+c.Proposed+(c.Decided?'\nDecided '+c.Decided+' by '+c.Decider+(c.Answer?'. '+c.Answer:''):c.Current?'':'\nThe plan changed after this request was made. Withdraw it and ask again.')
   rows.id='network-rows:'+c.ID
-  panel.append(title,about)
+  panel.append(title,about,...ticketLinks('net/'+c.ID))
   if(c.Notes.length){
    const list=document.createElement('ul')
    for(const n of c.Notes){const li=document.createElement('li');li.textContent=n;list.append(li)}
@@ -1064,7 +1083,7 @@ async function drawSigning(){
   about.className='lines'
   about.textContent=c.Requester+': '+c.Reason+'\nAsked '+c.Proposed+(c.Approver?'\nApproved by '+c.Approver:'')+(c.Old.length?'\nKey before '+keyTags(c.Old.map(k=>k.DS)):'')+(c.New?'\nNew key '+keyTags([c.New.DS]):'')+(c.Answer?'\n'+c.Answer:'')
   next.textContent=c.Next.Text
-  panel.append(title,about,next)
+  panel.append(title,about,...ticketLinks('key/'+c.ID),next)
   if(c.Sheet)panel.append(dsText(c.Sheet))
   const act=(label:string,Action:string,reason?:HTMLInputElement,into:HTMLElement=panel)=>{
    const b=document.createElement('button')
@@ -1253,6 +1272,7 @@ async function changes(){
  clearCapacity()
  const user=await api('identity')
  signedIn('Signed in as '+user.ID+' ('+user.Role+')')
+ tickets=user.Tickets?await api('tickets').catch(()=>[]) as Ticket[]:[]
  el('live-presets').hidden=user.Role!=='operator'
  el('pd-capacity').hidden=!user.IPv6
  el('import').hidden=user.Role!=='operator'
@@ -1321,7 +1341,7 @@ async function changes(){
   revision.textContent='Revision '+Revision
   const steps=document.createElement('div')
   steps.id='steps-'+p.ID
-  panel.append(heading,info,revision,steps)
+  panel.append(heading,info,...ticketLinks(p.ID),revision,steps)
   dest.append(panel)
   table(steps.id,['Service','Target','Before','After','Recovery'],p.Steps.map(s=>[s.Provider,s.Target,s.Before,s.After,s.Recovery]))
   const evidence=document.createElement('details')

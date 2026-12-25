@@ -1,18 +1,59 @@
 # zonectl
 
-Self-hosted DNS, DHCP and IP address management. Compare an address plan with live PowerDNS and Kea data, review a device request, and check what the client actually received.
+zonectl looks after names and addresses on the DNS and DHCP servers that you already run. It compares your address plan with what the servers and the devices really say. It changes devices, records and networks after a second person has agreed, and checks at the device that it worked. You host it yourself, and DNS and DHCP keep working while zonectl is down, moved or removed.
 
-This is a development preview for isolated labs. Use synthetic devices and disposable networks. The software has no production readiness verdict. A blank database has no assignments, observations or change authority.
+**This is a development preview without a production readiness verdict.** Use it in an isolated lab with made-up devices until you have tested it with your own servers. A new database has no devices and no right to change anything.
 
-## Development
+## What it does
 
-Use Go 1.26, Node with npm and Docker with support for isolated internal bridges. Run `npm --prefix web ci`, `make check lab-bin`, and `./lab/db-test`. The database check has no network. The lab image build uses package repositories. Run `docker build -t zonectl-lab:bookworm lab`, then `./lab/run` on Linux containers of the build machine's architecture. Check isolation with `./lab/run verify`. Remove disposable lab resources with `make clean-lab`. No host ports are published.
+| Task | Read |
+| --- | --- |
+| See where the plan, DNS, DHCP and real leases disagree | [Repair a discrepancy](#repair-a-discrepancy), [Find related records](#find-related-records) |
+| Learn why a client gets a certain answer | [Explain a name](#explain-a-name) |
+| Connect, check and retire a device | [Request and review](#request-and-review), [Several at once](#request-several-devices), [IPv6](#manage-ipv6-devices), [Retire and reuse](#retire-and-reuse) |
+| Change records, resolver rules and signing keys | [DNS records](#change-dns-records), [Blocked names](#block-or-allow-names-of-others), [DNSSEC](#sign-a-zone-and-replace-its-key), [Registered domains](#track-domains-and-delegation) |
+| Plan networks, VLANs and new address ranges | [Networks](#plan-networks-and-vlans), [Capacity](#plan-address-space), [Renumbering](#rehearse-a-new-address-range) |
+| Work with many sites and people | [Several sites](#run-several-sites), [Remote sites](#manage-remote-sites), [Sign-in](#sign-in-with-your-organization), [Freezes and schedules](#freeze-and-schedule-changes) |
+| Connect other systems | [Metrics, notices and tickets](#monitor-zonectl-and-notify-other-systems), [Terraform](terraform/README.md), [Certificates](#validate-certificates-for-trstctl-or-another-acme-tool), [Outside probes](#answers-seen-elsewhere) |
+| Leave, move or recover | [Files for other software](#turn-an-export-into-files-for-other-software), [Another DNS provider](#move-to-another-dns-provider), [Restore](#restore-zonectl-from-a-backup) |
 
-The API listens on 127.0.0.1 port 8771 in the service namespace. Use a protected local token file with `ZONECTL_TOKEN_FILE`. Commands are `zonectl inventory`, `zonectl preview plan.csv`, `zonectl refresh plan.csv` and `zonectl history`. Preview compares a CSV with live providers. Refresh records a snapshot in PostgreSQL. The fixture in lab/plan.csv is synthetic.
+## What it works with
 
-Each site covers one IPv4 subnet from /16 to /30 and a reverse zone that contains it. See [Run several sites](#run-several-sites) for shared Kea servers. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
+| Product | Reads | Changes | How it was tested |
+| --- | --- | --- | --- |
+| PowerDNS Authoritative 4.7, Recursor 4.8 | Yes | Yes | Real servers |
+| Kea DHCP 2.2, for IPv4 and IPv6 | Yes | Reservations | Real servers and clients |
+| BIND 9.18 | Yes | Yes | Real servers |
+| Amazon Route 53, Azure DNS, Google Cloud DNS | Yes | Yes | Imitations, and LocalStack for Route 53 |
+| Cloudflare | Yes | No | Imitation |
+| Windows DNS and DHCP | Yes | No | Imitation. The reading script ran in real PowerShell |
+| NetBox 4.4 as the address plan | Yes | No | Real server |
+| Infoblox, BlueCat, EfficientIP as the address plan | Yes | No | Imitations |
+| Jira, ServiceNow, Redmine | No | Tickets | Imitations |
+| Keycloak 26.8, Prometheus 3.1, OpenTofu 1.12, probectl 0.7.11 | | | Real programs |
 
-For an offline Linux evaluation see the [package and rollback guide](packaging/README.md). Run `make bundle` for the tarball or `make deb` for the Debian package after building the lab image. Test installation and removal with `./lab/package`. The package only contains the management tools and operator materials.
+An imitation follows the public documentation of a product and cannot confirm it. Test with your own system before you rely on one of these.
+
+## What it saves
+
+`./lab/by-hand` does the same five jobs twice on the same PowerDNS and Kea servers, once with their own tools and once with zonectl, and prints every command. Both ways end with the same records and reservations.
+
+| Job | Own tools: commands | compared by eye | zonectl: commands | compared by eye |
+| --- | --- | --- | --- | --- |
+| Find what is wrong with a device | 7 | 6 | 1 | 1 |
+| Connect a device | 15 | 11 | 7 | 3 |
+| Continue after a broken connection | 6 | 5 | 1 | 1 |
+| Take a device back without harming a neighbour's record | 13 | 9 | 6 | 3 |
+| Take everything out | 4 | 0 | 2 | 0 |
+
+This counts work, not thinking time or mistakes. zonectl wants a second person for these changes and a report from the device, which the tools do not. It also adds a small program and a PostgreSQL database that you have to look after. In the lab the two used about 110 MB of memory.
+
+## Where to start
+
+- **Try it.** [The exercise](lab/EXERCISE.md) starts a small site on your machine, with real servers, a client and a browser that you control. It needs Docker, Go, Node and Python, and touches nothing outside its own containers.
+- **Install it.** [Start with a blank database](#start-with-a-blank-database), or use the [package](packaging/README.md), the [files for machines without internet](packaging/OFFLINE.md) or [Kubernetes](packaging/helm/README.md).
+- **Connect your servers.** Begin with read access. Grant writes for one subnet and two zones when the comparison is right.
+- **Work on zonectl.** [Build and test](#build-and-test).
 
 ## Start with a blank database
 
@@ -332,10 +373,10 @@ Open problems appear in the overview of the console and in `zonectl overview`, a
 Add receivers to a site's server configuration.
 
 ```json
-"Webhooks": [{"Name": "tickets-01", "URL": "https://hooks.example/zonectl", "SecretFile": "/run/zonectl/hook-secret"}]
+"Webhooks": [{"Name": "notices-01", "URL": "https://hooks.example/zonectl", "SecretFile": "/run/zonectl/hook-secret"}]
 ```
 
-zonectl sends a small JSON notice when a change is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, when a freeze or schedule changes, when a problem with a registered domain or an alert of the site watch opens or is fixed, for each daily report, and when an emergency token is used. The notice has the site, event number, kind, user ID, change or alert ID, state, level, counts and time, as far as they apply. A receiver that needs names or addresses reads the change with its own token.
+zonectl sends a small JSON notice when a change of devices, records, signing keys or the network plan is proposed, approved, published, verified, retired, stopped by a conflict or left uncertain, when a freeze or schedule changes, when a problem with a registered domain or an alert of the site watch opens or is fixed, for each daily report, and when an emergency token is used. The notice has the site or the network plan, event number, kind, user ID, change or alert ID, state, level, counts and time, as far as they apply. A receiver that needs names or addresses reads the change with its own token.
 
 - Check `Zonectl-Signature: t=TIME,v1=HEX`. The value is the HMAC-SHA256 of `TIME.BODY` with the secret. Refuse old times.
 - Answer with any 2xx status. zonectl tries again after other answers, with pauses of up to five minutes. A slow or failing receiver never delays a change.
@@ -343,6 +384,34 @@ zonectl sends a small JSON notice when a change is proposed, approved, published
 - A new receiver starts with the next event. It does not get older history.
 
 Run `./lab/integrations` after a fresh `./lab/run managed` to rehearse a receiver outage and a management restart.
+
+### Tickets
+
+zonectl can open one ticket for each change in Jira, ServiceNow or Redmine, and keep it up to date. Add the system to the site configuration:
+
+```json
+"Tickets": {"Name": "tickets-01", "Kind": "jira", "URL": "https://jira.example", "Project": "NET", "Type": "Task", "Done": "31", "CredentialFile": "/run/zonectl/tickets.json"}
+```
+
+| Setting | Jira | ServiceNow | Redmine |
+| --- | --- | --- | --- |
+| `Kind` | `jira` for your own server, `jira-cloud` for the hosted one | `servicenow` | `redmine` |
+| `Project` | Project key | Leave it out | Project identifier |
+| `Type` | Issue type, or `Task` | Table, or `change_request` | Tracker number |
+| `Done` | Number of the transition that closes a ticket | Value of `state` | Status number |
+
+`CredentialFile` holds `{"User": "...", "Token": "..."}`. Leave out the user for a personal access token. Give this account the right to create tickets, write notes and close tickets in that project, and nothing else. If it may not write notes, all steps wait, and the log says so. `Fields` adds fixed values that your system demands of a new ticket, such as `{"assignment_group": "Network"}`. `DoneFields` does the same for closing one, such as `{"close_code": "successful", "close_notes": "Done by zonectl"}` in ServiceNow or `{"resolution": {"name": "Done"}}` in Jira.
+
+- A ticket opens when someone asks for a change of a device, DNS records, signing keys or the network plan, for a move to another DNS provider, or to retire a device. Approval, publishing, checks and problems follow as notes.
+- zonectl closes the ticket when the change has ended. That can also mean that another change replaced it, or that a temporary change reached its approved end. Without `Done`, people close it. After a move to another provider they always do, because zonectl does not see the last step. The next move closes a ticket that is still open.
+- Tickets hold names, addresses, owners and reasons, unlike webhooks. Connect only a system in which people may see them.
+- The ticket never decides anything. Approvals stay in zonectl.
+- If the ticket system is down, changes go on and the notes follow later, in order. After a lost answer a note can appear twice. A ticket cannot, because zonectl looks for its own mark first. Jira finds new tickets only after a few seconds, so a crash in exactly that moment can still leave two.
+- If the ticket system refuses the words of a change, the ticket shows only the ID of the change. If it refuses every new ticket, for example because a field is missing, all of them wait until you correct the configuration. The log shows what the ticket system said.
+- If someone closes, locks or deletes a ticket by hand, zonectl writes a warning to its log and goes on with the others.
+- In Jira, new tickets of this type must allow labels, because zonectl marks its tickets with them.
+
+The console shows a link to the ticket beside each change, and `zonectl tickets` lists the newest 1000 of the site and of its network plan. The connections follow the public documentation of these products and were tested against an imitation. Try yours in a test project first.
 
 ## Validate certificates for trstctl or another ACME tool
 
@@ -532,6 +601,12 @@ People use the console and commands at the head office as before. Saved data, hi
 - **The head office is trusted.** A worker accepts the user and role that management recorded, and checks the role again before it acts. Whoever can write to the central database can give orders to every site.
 
 `Worker` in **All sites** and the metric `zonectl_worker_connected` show whether each worker is connected. Run `./lab/workers` after a fresh `./lab/run managed` to rehearse a crash, a cut line and a takeover.
+
+**Upgrade the head office first, then the workers.** Run `zonectl update-sql` of the new version before that. Management works with workers of the earlier version. If a worker is too old for a new function, zonectl says so and changes nothing. To go back, start with the head office too. An earlier version works with newer workers.
+
+## Run management in Kubernetes
+
+[The Helm chart](packaging/helm/README.md) runs management in your cluster, while DNS and DHCP servers and their workers stay at the sites. It opens nothing to the network and reaches only its database and the addresses that you list. Run `./lab/helm-live` after a fresh `./lab/run managed` to rehearse an installation, an upgrade, the loss of a node, a rollback and a removal, with a real client at the branch that must notice none of it.
 
 ## Sign in with your organization
 
@@ -867,6 +942,14 @@ zonectl checks each device itself, from the site and from a real client. If you 
 {"Location": "Lisbon office", "Server": "198.51.100.7:53", "Name": "printer-07.lab.test", "Type": "A", "Status": "NOERROR", "Values": "192.0.2.50", "Observed": "2026-12-24T09:00:00Z"}
 ```
 
+If you run probectl, let it do this. Create a DNS test for each name that matters and give zonectl a read-only probectl token. Then run this every minute, for example from a systemd timer, on a machine that has both command-line programs. Name the zones of this site:
+
+```sh
+probectl --json result latest | ZONECTL_TOKEN_FILE=/run/zonectl/probe-token python3 examples/probectl-sightings.py places.json lab.test 2.0.192.in-addr.arpa
+```
+
+`places.json` gives each probectl agent a name that people know, such as `{"0198c5b2-7a51-7cc0-b2f4-1f7a0c1d9e55": "Lisbon office"}`. The script sends answers for A, AAAA and PTR names that a sensor got from one DNS server during the last 9 minutes. A test without any answer becomes `TIMEOUT`. Run `./lab/probectl` after a fresh `./lab/run managed` to rehearse this with probectl 0.7.11.
+
 The newest report of each place appears under **Compare with live systems** and in `zonectl device`, and says whether it agrees. Reports never verify a change, block one or stand in for a missing source, so everything works the same without any probe.
 
 To request devices from Terraform or OpenTofu, see [the provider](terraform/README.md).
@@ -1133,6 +1216,16 @@ Configure an optional `Views` array in the site profile. Each entry authorizes o
 Use `zonectl views`, GET /v1/views or **DNS views** in the console. Check each authority first. A wrong published address needs a zone review. If only the resolver differs, check its policy and forwarding, and repeat the query after the displayed interval. A previous positive answer can last until its TTL expires. For a negative answer with an SOA, zonectl uses the smaller of the SOA TTL and MINIMUM per [RFC 2308 section 5](https://www.rfc-editor.org/rfc/rfc2308.html#section-5). Local cache limits may shorten that interval. A cache deadline does not guarantee convergence. Reload for a fresh result.
 
 Run `./lab/run views`, `./lab/client discrepancy`, `./lab/views` and `./lab/browser views` on a fresh isolated fixture. Use `make clean-lab` afterward. The fixture uses two source addresses in one client namespace, two separate authorities, two [source-restricted recursors](https://docs.powerdns.com/recursor/settings.html#allow-from) and one synthetic zone. It checks that the views differ, denies cross-view recursion, then demonstrates an old positive answer and a cached NXDOMAIN after publication. The guest recursor uses the record cache with the packet cache disabled. The probes run at the site, with separate dig checks in the client namespace. This read-only profile covers single IPv4 A expectations. It grants no serving policy write access.
+
+## Build and test
+
+Use Go 1.26, Node with npm and Docker with support for isolated internal bridges. Run `npm --prefix web ci`, `make check lab-bin`, and `./lab/db-test`. The database check has no network. The lab image build uses package repositories. Run `docker build -t zonectl-lab:bookworm lab`, then `./lab/run` on Linux containers of the build machine's architecture. Check isolation with `./lab/run verify`. Remove disposable lab resources with `make clean-lab`. No host ports are published.
+
+The API listens on 127.0.0.1 port 8771 in the service namespace. Use a protected local token file with `ZONECTL_TOKEN_FILE`. Commands are `zonectl inventory`, `zonectl preview plan.csv`, `zonectl refresh plan.csv` and `zonectl history`. Preview compares a CSV with live providers. Refresh records a snapshot in PostgreSQL. The fixture in lab/plan.csv is synthetic.
+
+Each site covers one IPv4 subnet from /16 to /30 and a reverse zone that contains it. See [Run several sites](#run-several-sites) for shared Kea servers. Management access to the local Kea socket and PowerDNS API is privileged even when using read-only commands. Only use this build in the isolated lab. The recursor fixture uses an unsigned local test zone and has no DNSSEC qualification.
+
+For an offline Linux evaluation see the [package and rollback guide](packaging/README.md). Run `make bundle` for the tarball or `make deb` for the Debian package after building the lab image. Test installation and removal with `./lab/package`. The package only contains the management tools and operator materials.
 
 ## License
 

@@ -21,6 +21,19 @@ func (t *Tx) Work(id string) (Work, error) {
 	err := t.QueryRow(t.ctx, "SELECT revision,state,plan FROM zonectl.work WHERE id=$1", id).Scan(&w.Revision, &w.State, &w.Plan)
 	return w, err
 }
+
+// States returns the state of each of these changes.
+func (t *Tx) States(ids []string) (map[string]string, error) {
+	out := map[string]string{}
+	rows, err := t.Query(t.ctx, "SELECT id,state FROM zonectl.work WHERE id=ANY($1)", ids)
+	if err != nil {
+		return nil, err
+	}
+	var id, state string
+	_, err = pgx.ForEachRow(rows, []any{&id, &state}, func() error { out[id] = state; return nil })
+	return out, err
+}
+
 func (t *Tx) List() ([]Work, error) {
 	rows, e := t.Query(t.ctx, "SELECT revision,state,plan FROM zonectl.work ORDER BY id")
 	if e != nil {

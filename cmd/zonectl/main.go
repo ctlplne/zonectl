@@ -49,6 +49,7 @@ type Server struct {
 	Delegated   ddi.Range
 	Users       []User
 	Webhooks    []Webhook              `json:",omitempty"`
+	Tickets     *provider.Tickets      `json:",omitempty"`
 	Challenges  []ddi.ChallengeGrant   `json:",omitempty"`
 	Domains     []provider.DomainWatch `json:",omitempty"`
 	Watch       *Watch                 `json:",omitempty"`
@@ -207,6 +208,22 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 	case "GET /v1/records", "GET /v1/recordchanges", "POST /v1/records":
 		s.records(ctx, w, r, u)
 		return
+	case "GET /v1/tickets":
+		if s.Tickets == nil {
+			send(w, 404, "No ticket system is connected.")
+			return
+		}
+		list := []store.TicketRow{}
+		for _, h := range s.histories() {
+			if err == nil {
+				err = h.DB.Do(ctx, false, func(t *store.Tx) error {
+					rows, e := t.Tickets(s.Tickets.Name, 1000)
+					list = append(list, rows...)
+					return e
+				})
+			}
+		}
+		result = list
 	case "GET /v1/explain":
 		s.explain(ctx, w, r)
 		return
@@ -269,7 +286,7 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		result = s.Provider.Collect6(ctx, *s.IPv6).Filter(prefix)
 	case "GET /v1/identity":
-		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Signing": len(s.Domains) > 0, "Policy": s.Provider.Policy, "Access": s.Provider.Access != nil, "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
+		result = map[string]any{"ID": u.ID, "Role": u.Role, "PlanSource": s.Provider.PlanSystem(), "Views": len(s.Provider.Views) > 0, "Move": s.Move != nil, "Networks": s.Networks != "", "Signing": len(s.Domains) > 0, "Tickets": s.Tickets != nil, "Policy": s.Provider.Policy, "Access": s.Provider.Access != nil, "Identifier": identifier(s.Provider.Scope), "Templates": append([]ddi.Template{}, s.Templates...), "IPv6": s.IPv6 != nil, "Validation": s.Validation != nil}
 	case "GET /v1/changes":
 		err = s.DB.Do(ctx, false, func(t *store.Tx) error { var e error; result, e = s.allChanges(t); return e })
 	case "GET /v1/device":
@@ -456,7 +473,7 @@ func run(args []string) error {
 		} else if len(args) != 1 {
 			return errors.New("use " + args[0] + " to read, or add a file to act")
 		}
-	case "ready", "sites", "overview", "metrics", "windows", "signing", "domains", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
+	case "ready", "sites", "overview", "metrics", "windows", "signing", "tickets", "domains", "challenges", "history", "views", "validation", "inventory", "changes", "export", "identity":
 		if len(args) != 1 {
 			return errors.New("unexpected command arguments")
 		}

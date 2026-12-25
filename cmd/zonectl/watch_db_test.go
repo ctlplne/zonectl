@@ -100,7 +100,8 @@ func TestSiteWatchAlertsOnce(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "secret")
 	os.WriteFile(file, []byte(strings.Repeat("s", 32)), 0600)
 	h := Webhook{Name: "tickets-01", URL: srv.URL, SecretFile: file}
-	b.notify(ctx, h, http.DefaultClient)
+	from := b.histories()[0]
+	b.notify(ctx, h, http.DefaultClient, from)
 	b.watched = newWatched()
 	checked := time.Time{}
 	b.zones.Apply("lab.test.", []standin.Set{{Name: "printer-07.lab.test.", Type: "A"}}, nil)
@@ -109,7 +110,7 @@ func TestSiteWatchAlertsOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := b.notify(ctx, h, http.DefaultClient); err != nil || len(got) != 2 {
+	if _, err := b.notify(ctx, h, http.DefaultClient, from); err != nil || len(got) != 2 {
 		t.Fatal(err, raw)
 	}
 	if got[0].Kind != "alert" || got[0].ID != "device/printer-07-001" || got[0].Level != "warning" || got[0].State != "open" {

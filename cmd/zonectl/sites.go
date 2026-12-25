@@ -179,6 +179,19 @@ func loadSite(path string, atSite bool) (*Server, error) {
 			return nil, errors.New("webhook " + h.Name + " has no readable secret")
 		}
 	}
+	if s.Tickets != nil {
+		if err = s.Tickets.Validate(); err != nil {
+			return nil, err
+		}
+		if hooks[s.Tickets.Name] {
+			return nil, errors.New("a webhook and the ticket system have the same name")
+		}
+		if !atSite {
+			if err = secret.Check(s.Tickets.CredentialFile); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return &s, nil
 }
 
@@ -395,6 +408,12 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 	site.Server.ServeHTTP(w, r)
 }
 
+// databaseProblem names the cause of a failed start. The driver's message holds
+// the address, the login and the database, and never the password.
+func databaseProblem(err error) error {
+	return fmt.Errorf("cannot use the database. Check that it answers, that the login is right and that zonectl schema and zonectl update-sql ran: %w", err)
+}
+
 // databaseLimit leaves a fifth of the server's connections to backups,
 // administrators and other programs.
 func databaseLimit(ctx context.Context, conf *pgxpool.Config) (int, error) {
@@ -437,7 +456,7 @@ func openPool(ctx context.Context, want int) (*pgxpool.Pool, error) {
 	if !strings.Contains(os.Getenv("ZONECTL_DB"), "pool_max_conns") {
 		allowed, err := databaseLimit(ctx, conf)
 		if err != nil {
-			return nil, errors.New("check database availability, runtime identity and isolation policies")
+			return nil, databaseProblem(err)
 		}
 		conf.MaxConns = int32(max(4, min(want, allowed)))
 		if allowed < want {
@@ -466,7 +485,7 @@ func serve(paths []string) error {
 	// cross-site reads.
 	hooks := 0
 	for _, s := range servers {
-		hooks += len(s.Webhooks)
+		hooks += (len(s.Webhooks) + btoi(s.Tickets != nil)) * (1 + btoi(s.Networks != ""))
 	}
 	pool, err := openPool(ctx, siteSlots*len(servers)+overviewReads+hooks+1)
 	if err != nil {
@@ -476,7 +495,7 @@ func serve(paths []string) error {
 	for _, s := range servers {
 		s.DB = store.DB{Scope: s.Provider.Scope, Pool: pool, Remote: s.Remote}
 		if err = s.DB.Do(ctx, false, func(*store.Tx) error { return nil }); err != nil {
-			return errors.New("check database availability, runtime identity and isolation policies")
+			return databaseProblem(err)
 		}
 		// One subnet has one writer. A worker and direct management of the same
 		// site would undo each other.
@@ -495,7 +514,10 @@ func serve(paths []string) error {
 	}
 	for _, site := range estate.sites {
 		for _, h := range site.Webhooks {
-			go site.deliver(ctx, h)
+			site.deliver(ctx, h)
+		}
+		if site.Tickets != nil {
+			site.tickets(ctx)
 		}
 		if site.Remote {
 			continue // The worker runs schedules and domain checks.

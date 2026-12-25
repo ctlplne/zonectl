@@ -173,6 +173,29 @@ func TestSiteWorkers(t *testing.T) {
 	})
 	stopC()
 
+	// A worker of an earlier release does not know every operation.
+	earlier := site.DB
+	if earlier.Lease, err = earlier.Acquire(t.Context(), "earlier"); err != nil {
+		t.Fatal(err)
+	}
+	refused := make(chan bool)
+	go func() {
+		for ok := false; !ok && t.Context().Err() == nil; time.Sleep(20 * time.Millisecond) {
+			earlier.Do(t.Context(), true, func(tx *store.Tx) (e error) {
+				var job store.Job
+				if job, ok, e = tx.Take(earlier.Lease.Fence); e == nil && ok {
+					e = tx.Finish(job.ID, earlier.Lease.Fence, 400, []byte("\"This operation does not run at the site.\"\n"))
+				}
+				return e
+			})
+		}
+		close(refused)
+	}()
+	if out := b.do("netops", "explain?name=printer-07.lab.test", nil, 409, nil); !strings.Contains(out, "Update the worker") {
+		t.Fatal(out)
+	}
+	<-refused
+
 	// Work that nobody started disappears, and the queue has a limit.
 	admin(t, pool, "DELETE FROM zonectl.jobs; UPDATE zonectl.site_lease SET until=now()+interval '1 hour'")
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

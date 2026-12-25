@@ -223,7 +223,7 @@ func (s *Server) removal(ctx context.Context, action, id, revision, reason, acto
 			event = "uncertain"
 		}
 		recordErr := s.DB.Do(ctx, true, func(t *store.Tx) error {
-			if err := t.Append(actor, event, rand.Text(), map[string]string{"ID": id, "Action": dispatch}); err != nil {
+			if err := t.Append(actor, event, rand.Text(), map[string]string{"ID": id, "Action": dispatch, "Retirement": "yes"}); err != nil {
 				return err
 			}
 			if dispatch == "persist-removal" && event == "accepted" {
