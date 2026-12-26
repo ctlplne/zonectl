@@ -32,7 +32,8 @@ zonectl looks after names and addresses on the DNS and DHCP servers that you alr
 | Windows DNS and DHCP | Yes | No | Imitation. The reading script ran in real PowerShell |
 | NetBox 4.4 as the address plan | Yes | No | Real server |
 | Infoblox, BlueCat, EfficientIP as the address plan | Yes | No | Imitations |
-| Jira, ServiceNow, Redmine | No | Tickets | Imitations |
+| Jira, ServiceNow | No | Tickets | Imitations |
+| Redmine 6.1.7 | No | Tickets | Private lab project on the official image |
 | Keycloak 26.8, Prometheus 3.1, OpenTofu 1.12, probectl 0.7.11 | | | Real programs |
 
 An imitation follows the public documentation of a product and cannot confirm it. Test with your own system before you rely on one of these.
@@ -537,12 +538,24 @@ zonectl can open one ticket for each change in Jira, ServiceNow or Redmine, and 
 - zonectl closes the ticket when the change has ended. That can also mean that another change replaced it, or that a temporary change reached its approved end. Without `Done`, people close it. After a move to another provider they always do, because zonectl does not see the last step. The next move closes a ticket that is still open.
 - Tickets hold names, addresses, owners and reasons, unlike webhooks. Connect only a system in which people may see them.
 - The ticket never decides anything. Approvals stay in zonectl.
-- If the ticket system is down, changes go on and the notes follow later, in order. After a lost answer a note can appear twice. A ticket cannot, because zonectl looks for its own mark first. Jira finds new tickets only after a few seconds, so a crash in exactly that moment can still leave two.
+- If the ticket system is down, changes go on and the notes follow later, in order. After a lost answer a note can appear twice. Before opening another ticket, zonectl searches for its own mark. A delay before the first ticket appears in a search can still leave duplicates.
 - If the ticket system refuses the words of a change, the ticket shows only the ID of the change. If it refuses every new ticket, for example because a field is missing, all of them wait until you correct the configuration. The log shows what the ticket system said.
 - If someone closes, locks or deletes a ticket by hand, zonectl writes a warning to its log and goes on with the others.
 - In Jira, new tickets of this type must allow labels, because zonectl marks its tickets with them.
 
-The console shows a link to the ticket beside each change, and `zonectl tickets` lists the newest 1000 of the site and of its network plan. The connections follow the public documentation of these products and were tested against an imitation. Try yours in a test project first.
+The console shows a link to the ticket beside each change, and `zonectl tickets` lists the newest 1000 of the site and of its network plan. The Jira and ServiceNow tests use imitations. Try your own setup in a test project first.
+
+To repeat the Redmine 6.1.7 test, download the pinned official image and start a fresh managed lab. The disposable Redmine instance shares only the isolated service guest's network. It has a private project and its own generated credentials. This exercises a lost response, ordered notes, closure, a paused server and deletion of a synthetic ticket. It does not connect to an existing project.
+
+```sh
+docker pull redmine@sha256:be6104b56033fb5b1cabcaf9a4ccf8ee4bd55acb0d8af050abd9edd5667fddea
+make lab-bin
+ZONECTL_LAB=current ./lab/run managed
+./lab/redmine
+./lab/run clean
+```
+
+Build the [arm64 lab image](#try-the-newer-powerdns-and-kea-servers) before this test.
 
 ## Validate certificates for trstctl or another ACME tool
 

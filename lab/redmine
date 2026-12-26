@@ -1,0 +1,156 @@
+#!/bin/sh
+# One ticket follows each change in a real Redmine. Run after ./lab/run managed,
+# then finish with ./lab/run clean. Needs the official Redmine image. Redmine
+# shares the network of the site's server and is reachable only there.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+./lab/run verify
+server=$(docker inspect --type container --format '{{.Id}}' zonectl-ddi-service)
+redmine=zonectl-ddi-redmine
+image=${REDMINE_IMAGE:-redmine@sha256:be6104b56033fb5b1cabcaf9a4ccf8ee4bd55acb0d8af050abd9edd5667fddea}
+docker image inspect "$image" >/dev/null
+if docker inspect --type container "$redmine" >/dev/null 2>&1; then echo "$redmine exists. Remove the earlier run first." >&2; exit 1; fi
+docker cp lab/. "$server:/lab/"
+id=$(docker create --pull never --name "$redmine" --label org.zonectl.lab=isolated-v1 --network "container:$server" -e SECRET_KEY_BASE="$(openssl rand -hex 32)" "$image")
+trap 'docker rm -f -v "$id" >/dev/null 2>&1' EXIT
+test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}}' "$id")" = "container:$server 0"
+docker start "$id" >/dev/null
+redmine=$id
+for i in $(seq 1 180); do
+ if [ "$(docker inspect --format '{{.State.Running}}' "$redmine")" != true ]; then echo "Redmine stopped during startup" >&2; exit 1; fi
+ if docker exec "$server" curl -sf -o /dev/null --max-time 5 http://127.0.0.1:3000/login; then break; fi; sleep 1; done
+docker exec "$server" curl -sf -o /dev/null --max-time 5 http://127.0.0.1:3000/login || { docker logs "$redmine" 2>&1 | tail -5; exit 1; }
+ruby(){ docker exec -i "$redmine" bundle exec rails runner -; }
+# An administrator prepares a project, and an account that may create tickets,
+# write notes and close tickets there. Nothing else.
+ruby <<'RUBY' | docker exec -i "$server" sh -ec 'umask 077; cat >/run/zc/redmine.json; jq -es "length==1 and (.[0].key|length)>0" /run/zc/redmine.json >/dev/null'
+require 'json'
+Redmine::DefaultData::Loader.load('en') if Role.where(builtin: 0).none?
+Setting.rest_api_enabled = '1'
+Setting.text_formatting = 'common_mark'
+robot = User.new(firstname: 'zonectl', lastname: 'robot', mail: 'zonectl@example.test', language: 'en')
+robot.login = 'zonectl'
+robot.password = robot.password_confirmation = SecureRandom.hex(20)
+robot.save!
+role = Role.create!(name: 'zonectl', permissions: %i[view_issues add_issues edit_issues add_issue_notes])
+project = Project.new(name: 'Network', identifier: 'network', is_public: false)
+project.enabled_module_names = ['issue_tracking']
+project.trackers = Tracker.all.to_a
+project.save!
+Member.create!(project: project, principal: robot, roles: [role])
+open, closed = IssueStatus.find_by!(name: 'New'), IssueStatus.find_by!(name: 'Closed')
+Tracker.all.each { |t| WorkflowTransition.create!(tracker: t, role: role, old_status: open, new_status: closed) }
+puts({ version: Redmine::VERSION.to_s, key: robot.api_key, tracker: Tracker.first.id, closed: closed.id }.to_json)
+RUBY
+docker exec -i "$server" sh -es <<'INNER'
+umask 077
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+restart(){ kill "$(cat /run/api.pid)" 2>/dev/null || true; sleep 1; sh /lab/api; for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then return 0; fi; sleep 1; done; return 1; }
+# This proxy loses the answer to one new ticket.
+cat >/run/lossy.py <<'PY'
+import http.client,http.server,os
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*a): pass
+    def forward(self):
+        body=self.rfile.read(int(self.headers.get('Content-Length') or 0))
+        c=http.client.HTTPConnection('127.0.0.1',3000,timeout=60)
+        c.request(self.command,self.path,body,{k:v for k,v in self.headers.items() if k.lower()!='connection'})
+        r=c.getresponse(); data=r.read()
+        if self.command=='POST' and os.path.exists('/run/lose-answer'):
+            os.unlink('/run/lose-answer'); self.close_connection=True; return
+        self.send_response(r.status)
+        for k in ('Content-Type','Location'):
+            if r.getheader(k): self.send_header(k,r.getheader(k))
+        self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+    do_GET=do_POST=do_PUT=forward
+http.server.ThreadingHTTPServer(('127.0.0.1',3001),Proxy).serve_forever()
+PY
+python3 /run/lossy.py >/run/lossy.log 2>&1 &
+python3 - <<'PY'
+import json
+r=json.load(open('/run/zc/redmine.json'))
+json.dump(dict(Token=r['key']),open('/run/zc/tickets.json','w'))
+c=json.load(open('/run/zc/config'))
+c['Tickets']=dict(Name='redmine-01',Kind='redmine',URL='http://127.0.0.1:3001',Project='network',Type=str(r['tracker']),Done=str(r['closed']),CredentialFile='/run/zc/tickets.json')
+json.dump(c,open('/run/zc/config','w'))
+PY
+chown zonectl_runtime /run/zc/tickets.json /run/zc/config
+restart
+sleep 7
+key=$(jq -r .key /run/zc/redmine.json)
+issue(){ curl -sf --max-time 20 -H "X-Redmine-API-Key: $key" "http://127.0.0.1:3000/issues/$1.json?include=journals"; }
+notes(){ issue "$1" | jq -c '[.issue.journals[].notes|select(.!=null and .!="")]'; }
+until_notes(){ for i in $(seq 1 120); do if [ "$(notes "$1" 2>/dev/null)" = "$2" ]; then return 0; fi; sleep 1; done; notes "$1"; tail -5 /run/api.log; return 1; }
+touch /run/lose-answer
+as developer request /lab/request.json | jq '{ID:.Plan.ID,Revision}' >/run/approve
+as reviewer approve /run/approve >/dev/null
+until_notes 1 '["Asked for by developer. Replace lobby printer","Approved by reviewer."]'
+test ! -e /run/lose-answer
+test "$(curl -sf -H "X-Redmine-API-Key: $key" 'http://127.0.0.1:3000/issues.json?project_id=network&status_id=*' | jq .total_count)" = 1
+issue 1 | jq -es 'length==1 and (.[0].issue|(.subject|startswith("Device printer-07.lab.test (bench) [zonectl-")) and (.description|test("Address 192.0.2.50")))' >/dev/null
+echo 'PASS a device request opened one ticket in Redmine, although its first answer was lost'
+printf 'name,type,ttl,value\nwww,CNAME,20,plotter.lab.test\n' >/run/web.csv
+as developer record ask rec-web-0001 'New web server, see {{include(Secret)}} and !http://x.example/a.png!' /run/web.csv >/run/asked
+revision=$(jq -r .Revision /run/asked)
+as reviewer record approve rec-web-0001 "$revision" >/dev/null
+zonectl record publish rec-web-0001 "$revision" >/run/published
+for i in $(seq 1 60); do zonectl record verify rec-web-0001 "$revision" >/run/checked; if jq -e '.State=="verified"' /run/checked >/dev/null; then break; fi; sleep 1; done
+until_notes 2 '["Asked for by developer. New web server, see {{ include(Secret)}} and ! http://x.example/a.png!","Approved by reviewer.","Published by netops. Caches and devices can still hold older values.","Every server gives the approved answer."]'
+for i in $(seq 1 60); do if issue 2 | jq -es 'length==1 and .[0].issue.status.name=="Closed"' >/dev/null; then break; fi; sleep 1; done
+issue 2 | jq -es 'length==1 and .[0].issue.status.name=="Closed" and (.[0].issue.closed_on|length)>0' >/dev/null
+issue 1 | jq -es 'length==1 and .[0].issue.status.name=="New"' >/dev/null
+echo 'PASS every step of a record change became a note in order, and its ticket was closed at the end'
+echo done >/run/redmine-phase
+INNER
+test "$(docker exec "$server" cat /run/redmine-phase)" = done
+# Redmine is away while a change goes on.
+docker pause "$redmine" >/dev/null
+docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" sh -ec 'zonectl apply /run/approve | jq -es "length==1 and .[0].State==\"awaiting-observation\"" >/dev/null; sleep 12'
+docker unpause "$redmine" >/dev/null
+docker exec -i "$server" sh -es <<'INNER'
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+key=$(jq -r .key /run/zc/redmine.json)
+notes(){ curl -sf --max-time 20 -H "X-Redmine-API-Key: $key" "http://127.0.0.1:3000/issues/$1.json?include=journals" | jq -c '[.issue.journals[].notes|select(.!=null and .!="")]'; }
+for i in $(seq 1 330); do if [ "$(notes 1)" = '["Asked for by developer. Replace lobby printer","Approved by reviewer.","Published by netops. A check from the device is due."]' ]; then break; fi; sleep 1; done
+test "$(notes 1)" = '["Asked for by developer. Replace lobby printer","Approved by reviewer.","Published by netops. A check from the device is due."]' || { notes 1; tail -5 /run/api.log; exit 1; }
+echo 'PASS while Redmine did not answer, the device was published, and the note followed later'
+INNER
+# Somebody deletes a ticket by hand while its change goes on.
+part(){ docker exec -i "$server" sh -ec '
+ export ZONECTL_TOKEN_FILE=/run/zc/netops
+ as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
+ key=$(jq -r .key /run/zc/redmine.json)
+ # jq 1.6 -e alone succeeds with no input. Require exactly one response
+ # and wait for the local link as well as the new remote issue.
+ titled(){
+  for i in $(seq 1 90); do
+   if curl -sf --max-time 5 -H "X-Redmine-API-Key: $key" "http://127.0.0.1:3000/issues/$1.json" | jq -es --arg t "$2" "length==1 and (.[0].issue.subject|startswith(\$t))" >/dev/null 2>&1 &&
+      zonectl tickets | jq -es --arg k "#$1" "length==1 and any(.[0][]; .Key==\$k)" >/dev/null; then return 0; fi
+   sleep 1
+  done
+  echo "No confirmed link to issue $1" >&2
+  return 1
+ }
+'"$1"; }
+part '
+ printf "name,type,ttl,value\nmail,A,20,192.0.2.71\n" >/run/mail.csv
+ as developer record ask rec-mail-0001 "Mail server" /run/mail.csv >/run/asked
+ titled 3 "DNS records: mail.lab.test."
+'
+echo 'Issue.find(3).destroy!; raise if Issue.exists?(3)' | ruby
+part '
+ as developer record cancel rec-mail-0001 "$(jq -r .Revision /run/asked)" "Not needed" >/dev/null
+ sed s/mail/news/ /run/mail.csv >/run/news.csv
+ as developer record ask rec-news-0001 "News server" /run/news.csv >/dev/null
+ titled 4 "DNS records: news.lab.test."
+ grep -q "a ticket does not take a change any more" /run/api.log
+ if grep -q "$key" /run/api.log; then echo "the credential reached the log"; exit 1; fi
+ zonectl tickets | jq -es "length==1 and [.[0][].Key]==[\"#4\",\"#3\",\"#2\",\"#1\"]" >/dev/null
+'
+echo 'PASS after somebody deleted a ticket in Redmine, its change ended and the next change still got a ticket'
+echo "PASS all of this ran with Redmine $(docker exec "$server" jq -r .version /run/zc/redmine.json)"
+docker exec "$server" unlink /run/zc/redmine.json
+./lab/run verify
