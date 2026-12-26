@@ -21,7 +21,7 @@ case "${1:-}" in
 start)
  if docker inspect --type container "$bind" >/dev/null 2>&1; then echo "$bind exists. Run ./lab/run clean." >&2; exit 1; fi
  docker exec "$server" sh -ec '
-  jq -e ".Execution.Exclusive==true and .Provider.BIND==null" /run/zc/config >/dev/null
+  jq -es "length==1 and (.[0] | .Execution.Exclusive==true and .Provider.BIND==null)" /run/zc/config >/dev/null
   pid=$(cat /run/authority.pid); test "$(cat /proc/$pid/comm)" = pdns_server; kill "$pid"
   for i in $(seq 1 20); do if ! ss -Hltn "sport = :5300" | grep -q .; then exit; fi; sleep 1; done; exit 1'
  docker run -d --rm --pull never --name "$bind" --label org.zonectl.lab=isolated-v1 \
@@ -90,7 +90,7 @@ grep -q "separate from the transfer key" /run/api.log
 configure ".Execution.UpdateKeyFile=\"/run/zc/internal-update.key\""
 start
 zonectl refresh /lab/plan.csv >/run/bind-ready
-jq -e ".Snapshot.DNS==\"BIND 9\" and .Snapshot.ZoneUpdates==true and all(.Snapshot.Sources[]; .Problem==\"\")" /run/bind-ready >/dev/null
+jq -es "length==1 and (.[0] | .Snapshot.DNS==\"BIND 9\" and .Snapshot.ZoneUpdates==true and ([.Snapshot.Sources[].System]|sort)==[\"BIND 9 2.0.192.in-addr.arpa.\",\"BIND 9 lab.test.\",\"Kea leases\",\"Kea subnet\"] and all(.Snapshot.Sources[]; .Problem==\"\"))" /run/bind-ready >/dev/null
 if ss -Hltn "sport = :8081" | grep -q .; then echo "PowerDNS is still running"; exit 1; fi
 : >/run/read-trace
 echo "PASS BIND 9 is the only authority. The server refused to reuse the transfer key for updates"'
@@ -100,20 +100,20 @@ restart)
  halt
  docker exec -i "$server" sh -es <<'INNER'
 export ZONECTL_TOKEN_FILE=/run/zc/netops
-zonectl refresh /lab/plan.csv | jq -e '[.Snapshot.Sources[0,1].Problem]==["BIND 9 unavailable","BIND 9 unavailable"]' >/dev/null
+zonectl refresh /lab/plan.csv | jq -es 'length==1 and (.[0] | [.Snapshot.Sources[0,1].Problem]==["BIND 9 unavailable","BIND 9 unavailable"])' >/dev/null
 INNER
  named
  answering
  after=$(docker exec "$server" sh -c 'dig +noall +answer @192.0.2.10 -p 5300 lab.test AXFR -k /run/zc/internal-view.key | grep -v SOA | sort | sha256sum')
  test "$before" = "$after"
- docker exec "$server" sh -c 'ZONECTL_TOKEN_FILE=/run/zc/netops zonectl refresh /lab/plan.csv | jq -e "any(.Snapshot.Records[]; .Name==\"printer-07.lab.test.\")" >/dev/null'
+ docker exec "$server" sh -c 'ZONECTL_TOKEN_FILE=/run/zc/netops zonectl refresh /lab/plan.csv | jq -es "length==1 and (.[0] | any(.Snapshot.Records[]; .Name==\"printer-07.lab.test.\"))" >/dev/null'
  echo 'PASS published records survived a BIND restart through its journal'
  ;;
 race)
  docker exec -i "$server" sh -es <<'INNER'
 export ZONECTL_TOKEN_FILE=/run/zc/netops
 ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/proposed
-jq -e '[.Plan.Steps[].Provider]==["IPAM","Kea","BIND 9","BIND 9"]' /run/proposed >/dev/null
+jq -es 'length==1 and (.[0] | [.Plan.Steps[].Provider]==["IPAM","Kea","BIND 9","BIND 9"])' /run/proposed >/dev/null
 jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
 ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/dev/null
 echo ready >/run/race-phase
@@ -123,7 +123,7 @@ INNER
  docker exec -i "$server" sh -es <<'INNER'
 export ZONECTL_TOKEN_FILE=/run/zc/netops
 if zonectl apply /run/approve >/dev/null 2>&1; then exit 1; fi
-zonectl changes | jq -e '.[0].State=="approved"' >/dev/null
+zonectl changes | jq -es 'length==1 and (.[0] | .[0].State=="approved")' >/dev/null
 if grep -q 'config-set\|accepted' /run/read-trace; then echo 'a write was sent during the outage'; exit 1; fi
 echo 'PASS BIND outage before the first write dispatched nothing'
 INNER
@@ -139,7 +139,7 @@ if grep -q 'accepted' /run/read-trace; then exit 1; fi
 if zonectl apply /run/approve >/run/raced 2>&1; then exit 1; fi
 grep -q 'reconcile before continuing' /run/raced
 test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.77
-zonectl evidence printer-07-001 | jq -e 'any(.[]; .Kind=="uncertain" and .Body.Action=="A") and any(.[]; .Kind=="conflict")' >/dev/null
+zonectl evidence printer-07-001 | jq -es 'length==1 and (.[0] | any(.[]; .Kind=="uncertain" and .Body.Action=="A") and any(.[]; .Kind=="conflict"))' >/dev/null
 echo 'PASS a record added between our read and update stopped the change. BIND answered YXDOMAIN and kept the rival value'
 echo raced >/run/race-phase
 INNER
@@ -161,7 +161,7 @@ if grep -q accepted /run/read-trace; then exit 1; fi
 test -z "$(dig +short @192.0.2.10 -p 5300 -k /run/zc/guest-view.key printer-07.lab.test A)"
 test "$(dig +short @192.0.2.10 -p 5300 -k /run/zc/guest-view.key plotter.lab.test A)" = 192.0.2.48
 key internal-update
-zonectl apply /run/approve | jq -e '.State=="awaiting-observation"' >/dev/null
+zonectl apply /run/approve | jq -es 'length==1 and (.[0] | .State=="awaiting-observation")' >/dev/null
 test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.50
 test -z "$(dig +short @192.0.2.10 -p 5300 -k /run/zc/guest-view.key printer-07.lab.test A)"
 echo 'PASS an update key of another view was noticed before the first update. With the right key, the same approval finished'

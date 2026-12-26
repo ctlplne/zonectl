@@ -129,19 +129,8 @@ site(){
  done
  cat /run/api.log; exit 1
 }
-observed(){ dig +short +tries=1 -p 5400 @192.0.2.10 lab.test SOA; dig +short +tries=1 -p 5400 @192.0.2.10 2.0.192.in-addr.arpa SOA; }
-LIB
-. /run/bind-lib.sh
-export ZONECTL_TOKEN_FILE=/run/zc/netops
-site internal
-observed >/run/bind-before
-zonectl history >/run/bind-h0
-zonectl preview /lab/plan.csv >/run/bind-preview
-zonectl history | cmp /run/bind-h0 -
-zonectl refresh /lab/plan.csv >/dev/null
-zonectl inventory >/run/bind-inventory
-first=$(($(date +%s)-START))
-jq -e '
+internal_inventory(){
+jq -es 'length==1 and (.[0] |
  .Snapshot.DNS=="BIND 9" and
  ([.Snapshot.Sources[].System]==["BIND 9 lab.test.","BIND 9 2.0.192.in-addr.arpa.","Kea subnet","Kea leases"]) and
  all(.Snapshot.Sources[]; .Problem=="") and
@@ -156,26 +145,41 @@ jq -e '
  any(.Findings[]; .Source=="BIND 9" and (.Problem|contains("TYPE65280"))) and
  any(.Findings[]; .Problem|contains("Reservation differs")) and
  all(.Findings[]; .Source!="PowerDNS")
-' /run/bind-inventory >/dev/null
+)' "$1" >/dev/null
+}
+observed(){ dig +short +tries=1 -p 5400 @192.0.2.10 lab.test SOA; dig +short +tries=1 -p 5400 @192.0.2.10 2.0.192.in-addr.arpa SOA; }
+LIB
+. /run/bind-lib.sh
+export ZONECTL_TOKEN_FILE=/run/zc/netops
+site internal
+observed >/run/bind-before
+zonectl history >/run/bind-h0
+zonectl preview /lab/plan.csv >/run/bind-preview
+zonectl history | cmp /run/bind-h0 -
+zonectl refresh /lab/plan.csv >/dev/null
+zonectl inventory >/run/bind-inventory
+first=$(($(date +%s)-START))
+internal_inventory /run/bind-inventory
 echo "PASS internal view by signed transfer, shared, alias and unknown records, both lookups and labelled findings. First discrepancy ${first}s from guest start"
-zonectl search plotter | jq -e 'any(.Entries[]; .Kind=="BIND 9")' >/dev/null
-echo '{"Block":"site","Bits":32,"Used":"","Excluded":"","Target":"","TargetUsed":""}' | zonectl capacity - | jq -e '.Mode=="site" and .Blocked!="0"' >/dev/null
+zonectl search plotter | jq -es 'length==1 and (.[0] | any(.Entries[]; .Kind=="BIND 9"))' >/dev/null
+echo '{"Block":"site","Bits":32,"Used":"","Excluded":"","Target":"","TargetUsed":""}' | zonectl capacity - | jq -es 'length==1 and (.[0] | .Mode=="site" and (.Blocked|type=="string" and test("^[1-9][0-9]*$")))' >/dev/null
 zonectl export >/run/bind-export.json
-jq -e '.Inventory.DNS=="BIND 9" and any(.Exceptions[]; contains("BIND 9 view")) and any(.Exceptions[]; contains("TYPE65280"))' /run/bind-export.json >/dev/null
+jq -es 'length==1 and (.[0] | .Inventory.DNS=="BIND 9" and any(.Exceptions[]; contains("BIND 9 view")) and any(.Exceptions[]; contains("TYPE65280")))' /run/bind-export.json >/dev/null
 echo 'PASS search, capacity and export from read-only zones'
-h1=$(zonectl history | jq length)
+zonectl history >/run/bind-history
+jq -es 'length==1 and (.[0]|type=="array" and length>0)' /run/bind-history >/dev/null
 request='{"ID":"bind-printer","Request":{"Name":"printer-07.lab.test","Device":"02:00:00:00:00:07","Owner":"Facilities","Reason":"new device","RetireOn":"2099-01-01"}}'
 if echo "$request" | ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request - >/run/bind-request 2>&1; then echo 'request accepted on BIND zones'; exit 1; fi
 grep -q 'read-only' /run/bind-request
-test "$(zonectl changes | jq length)" = 0
-test "$(zonectl history | jq length)" = "$h1"
+zonectl changes | jq -es 'length==1 and .[0]==[]' >/dev/null
+zonectl history | cmp /run/bind-history -
 echo 'PASS device request refused before any claim on read-only zones'
 # A key with the right name and a different secret must not read the view.
 cp /run/zc/bind-internal.key /run/zc/bind-good.key
 cp /run/zc/bind-forged.key /run/zc/bind-internal.key
 zonectl refresh /lab/plan.csv >/dev/null
 zonectl inventory >/run/bind-forged
-jq -e '[.Snapshot.Sources[0,1].Problem]==["zone transfer signature rejected","zone transfer signature rejected"] and any(.Findings[]; .Problem|startswith("Unavailable"))' /run/bind-forged >/dev/null
+jq -es 'length==1 and (.[0] | [.Snapshot.Sources[0,1].Problem]==["zone transfer signature rejected","zone transfer signature rejected"] and any(.Findings[]; .Problem|startswith("Unavailable")))' /run/bind-forged >/dev/null
 if zonectl export >/dev/null 2>&1; then echo 'export during forged key'; exit 1; fi
 if echo "$request" | ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request - >/dev/null 2>&1; then exit 1; fi
 cp /run/zc/bind-good.key /run/zc/bind-internal.key
@@ -192,7 +196,7 @@ for i in $(seq 1 10); do
  sleep 1
 done
 zonectl refresh /lab/plan.csv >/dev/null
-zonectl inventory | jq -e '[.Snapshot.Sources[0,1].Problem]==["BIND 9 unavailable","BIND 9 unavailable"] and any(.Snapshot.Answers[]; .Source.Problem!="")' >/dev/null
+zonectl inventory | jq -es 'length==1 and (.[0] | [.Snapshot.Sources[0,1].Problem]==["BIND 9 unavailable","BIND 9 unavailable"] and any(.Snapshot.Answers[]; .Source.Problem!=""))' >/dev/null
 if zonectl export >/dev/null 2>&1; then echo 'export during outage'; exit 1; fi
 # Kea and the PowerDNS site's services are untouched.
 test "$(dig +short +tries=1 @192.0.2.10 plotter.lab.test A)" = 192.0.2.46
@@ -208,20 +212,22 @@ for i in $(seq 1 30); do
  sleep 1
 done
 zonectl refresh /lab/plan.csv >/dev/null
-zonectl inventory | jq -e 'all(.Snapshot.Sources[]; .Problem=="")' >/dev/null
-echo "PASS recovered $(($(date +%s)-$(cat /run/bind-outage)))s after the BIND outage began"
 . /run/bind-lib.sh
+zonectl inventory >/run/bind-returned
+internal_inventory /run/bind-returned
+echo "PASS recovered $(($(date +%s)-$(cat /run/bind-outage)))s after the BIND outage began"
 # The guest key selects the other view for both transfer and authority lookups.
 site guest
 zonectl refresh /lab/plan.csv >/dev/null
 zonectl inventory >/run/bind-guest
-jq -e '
+jq -es 'length==1 and (.[0] |
+ ([.Snapshot.Sources[].System]==["BIND 9 lab.test.","BIND 9 2.0.192.in-addr.arpa.","Kea subnet","Kea leases"]) and
  all(.Snapshot.Sources[]; .Problem=="") and
  ([.Snapshot.Records[]|select(.Name=="plotter.lab.test." and .Type=="A")|.Values]==[["192.0.2.48"]]) and
  ([.Snapshot.Records[]|select(.Type=="TXT" or .Type=="TYPE65280")]|length)==0 and
  any(.Snapshot.Answers[]; (.Server|startswith("authority")) and .Type=="A" and .Values==["192.0.2.48"]) and
  any(.Snapshot.Answers[]; (.Server|startswith("resolver")) and .Type=="A" and .Values==["192.0.2.46"])
-' /run/bind-guest >/dev/null
+)' /run/bind-guest >/dev/null
 echo 'PASS guest key reads only the guest view and the resolver still shows the internal answer'
 observed | cmp /run/bind-before -
 touch /run/bind-phase-3

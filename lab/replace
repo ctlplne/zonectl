@@ -34,8 +34,8 @@ stop(){ for p in /proc/[0-9]*; do if [ "$(cat "$p/comm" 2>/dev/null)" = zonectl 
 start(){
  runuser -u zonectl_runtime -- env ZONECTL_DB='host=/var/run/postgresql user=zonectl_runtime dbname=zonectl sslmode=disable' /usr/bin/zonectl serve /run/zc/config >/run/api.log 2>&1 &
  for i in $(seq 1 10); do if /usr/bin/zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
- /usr/bin/zonectl device printer-07-001 | jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
- /usr/bin/zonectl changes | jq -e '.[0].State=="verified"' >/dev/null
+ /usr/bin/zonectl device printer-07-001 | jq -es 'length==1 and (.[0] | .Complete==true and .Expected==true and .Drift==[])' >/dev/null
+ /usr/bin/zonectl changes | jq -es 'length==1 and (.[0] | .[0].State=="verified")' >/dev/null
 }
 dpkg --compare-versions "$(dpkg-deb -f /run/old.deb Version)" lt "$(dpkg-deb -f /run/new.deb Version)"
 stop

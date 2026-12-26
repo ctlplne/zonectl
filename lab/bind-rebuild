@@ -138,10 +138,15 @@ chmod 600 /run/kea/dhcp4.sock
 sh /lab/api
 for i in $(seq 1 15); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
 zonectl refresh /run/leaving/plan.csv >/run/rebuilt
-jq -es '.[0].Inventory as $old | .[1].Snapshot as $new | def set: sort_by(.Name,.Type);
- all($new.Sources[]; .Problem=="") and ($old.Records|set)==($new.Records|set) and ($old.Plan|length)+1==($new.Plan|length) and
- ([$old,$new]|map(.Network|[.Prefix,.Pools,.Options,.Lifetime,.Renew,.Rebind,(.Reservations|sort_by(.Address))])|.[0]==.[1]) and
- ($old.Network.Leases|length)>0 and ($new.Network.Leases|length)==0' /run/rebuild.json /run/rebuilt >/dev/null
+check(){
+ jq -en --slurpfile archive /run/rebuild.json --slurpfile readback "$1" -f /lab/check-bind-rebuild.jq >/dev/null
+}
+check /run/rebuilt
+jq '.Snapshot.Plan[0].Owner="Unrelated"' /run/rebuilt >/run/wrong-owner
+if check /run/wrong-owner; then echo 'accepted a changed owner'; exit 1; fi
+cat /run/rebuilt /run/rebuilt >/run/twice
+if check /run/twice; then echo 'accepted two readbacks'; exit 1; fi
+echo 'PASS rejected a changed plan owner and repeated readback'
 echo 'PASS zonectl reads the same zones, plan and subnet from the rebuilt servers. The lease store is empty'
 INNER
 ./lab/client printer

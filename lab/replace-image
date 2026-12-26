@@ -83,7 +83,7 @@ echo "schema before: $early"
 echo "schema after:  $late"
 start "$new" zonectl
 test "$(events "$n")" = "$first"
-z device printer-07-001 | docker exec -i "$server" jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
+z device printer-07-001 | docker exec -i "$server" jq -es 'length==1 and (.[0] | .Complete==true and .Expected==true and .Drift==[])' >/dev/null
 echo 'PASS upgraded across a schema change. Every earlier event is unchanged'
 # Work goes on between the upgrade and the rollback: another owner edits DNS and
 # the newer version completes part of a change.
@@ -98,21 +98,21 @@ ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/second-approve >/dev/nu
 touch /run/fail-ptr
 if zonectl apply /run/second-approve >/dev/null 2>&1;then exit 1;fi
 rm /run/fail-ptr
-zonectl changes | jq -e 'any(.[]; .Plan.ID=="printer-08-001" and .State=="publishing-PTR")' >/dev/null
+zonectl changes | jq -es 'length==1 and (.[0] | any(.[]; .Plan.ID=="printer-08-001" and .State=="publishing-PTR"))' >/dev/null
 INNER
 m=$(count); second=$(events "$m")
 # Roll back the program only. The newer tables stay.
 stop
 start "$old" zonectl
 test "$(count)" = "$m"; test "$(events "$m")" = "$second"
-z device printer-07-001 | docker exec -i "$server" jq -e '.Complete and .Expected and .Drift==[]' >/dev/null
+z device printer-07-001 | docker exec -i "$server" jq -es 'length==1 and (.[0] | .Complete==true and .Expected==true and .Drift==[])' >/dev/null
 if docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl apply /run/second-approve >"$work/older" 2>&1;then resumed=yes;else resumed=no;fi
 docker exec "$server" sh -c 'test "$(dig +short @192.0.2.10 -p 5300 meanwhile.lab.test A)" = 192.0.2.77'
 echo "PASS rolled back to the older image on the upgraded database with the same history. It continued the newer version's change: $resumed"
 stop
 start "$new" zonectl
 if [ "$resumed" = no ];then docker exec -e ZONECTL_TOKEN_FILE=/run/zc/netops "$server" zonectl apply /run/second-approve >/dev/null;fi
-z changes | docker exec -i "$server" jq -e 'any(.[]; .Plan.ID=="printer-08-001" and .State=="awaiting-observation")' >/dev/null
+z changes | docker exec -i "$server" jq -es 'length==1 and (.[0] | any(.[]; .Plan.ID=="printer-08-001" and .State=="awaiting-observation"))' >/dev/null
 test "$(docker exec "$server" sh -c 'grep -c "^accepted PTR" /run/read-trace')" = 2
 echo 'PASS upgraded again and the interrupted change is complete, with one write for each record'
 # Now the worse case: the database itself goes back to an earlier backup.
@@ -135,10 +135,10 @@ if zonectl apply /run/approve9 >/run/x 2>&1;then echo 'wrote from an old databas
 grep -q 'restored from a backup' /run/x
 if tail -n +"$((wrote+1))" /run/read-trace | grep -E '^(accepted|config-set|config-write)';then exit 1;fi
 zonectl restore >/run/restore
-jq -e '.Older and any(.Unknown[]; .Device=="02:00:00:00:00:08")' /run/restore >/dev/null
+jq -es 'length==1 and (.[0] | .Older==true and any(.Unknown[]; .Device=="02:00:00:00:00:08"))' /run/restore >/dev/null
 jq '{Revision,Reason:"Compared with the live services"}' /run/restore >/run/accept
 ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl restore /run/accept >/dev/null
-zonectl apply /run/approve9 | jq -e '.State=="awaiting-observation"' >/dev/null
+zonectl apply /run/approve9 | jq -es 'length==1 and (.[0] | .State=="awaiting-observation")' >/dev/null
 test "$(dig +short @192.0.2.10 -p 5300 printer-08.lab.test A)" = 192.0.2.51
 test "$(dig +short @192.0.2.10 -p 5300 meanwhile.lab.test A)" = 192.0.2.77
 INNER
