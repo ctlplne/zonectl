@@ -15,7 +15,7 @@ docker pull mcr.microsoft.com/playwright@sha256:824f1a789072e648c62541c2cfa4479c
 ./lab/desk
 ```
 
-The site names are fixed. If they already exist, stop and check which exercise is active. The desk refuses a site created for a different lab. It writes a separate private directory under `build/desk-*` for each session. The desk guest expires after two hours. You can quit and reopen the desk on the same site. An interrupted action may have reached a provider. Check that change's state and history before you retry.
+The exercise reserves the network `zonectl-ddi-v1` and the containers `zonectl-ddi-service`, `zonectl-ddi-device` and `zonectl-ddi-desk`. Check `docker ps -a --filter name=zonectl-ddi` and `docker network ls --filter name=zonectl-ddi` before startup. If these names already exist, stop and check which exercise is active. The desk refuses a site created for a different lab. It writes a separate private directory under `build/desk-*` for each session. The desk guest expires after two hours. You can quit and reopen the desk on the same site. An interrupted action may have reached a provider. Check that change's state and history before you retry.
 
 ## Operate the page
 
@@ -57,6 +57,8 @@ To see whether your export is portable, rebuild the site from it. This starts an
 make clean-lab
 ```
 
-The control history stays in your files. The rebuilt site starts with an empty zonectl database.
+The lab copies your download to `build/exit.json` and writes `build/exit.sha256`. Archive both files before you try a different export. To repeat the same restore, clean the disposable lab first, then run `./lab/restore` without a filename. The checksum can detect changes since the copy. It cannot establish who produced the download. Use only your own synthetic exercise data. For independent signature checks, read the [offline verification guide](../cmd/zoneproof/README.md).
+
+Check the address plan, DNS record count and both SOAs, DHCP settings, empty lease store and replacement client's renewal in the output. Read the export limitations. The control history stays in your files. The rebuilt site starts with an empty zonectl database.
 
 If the terminal closes unexpectedly, verify the site before continuing. Do not publish ports or join this lab to an existing network.

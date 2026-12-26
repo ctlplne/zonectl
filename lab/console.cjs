@@ -79,6 +79,28 @@ async function run(){
  }
  const twice=control=>control.evaluate(b=>{b.click();b.click()})
  try{
+  const client={Device:'02:00:00:00:00:07',Address:'192.0.2.50',Location:'bench/internal',DNS:'192.0.2.10',Domain:'lab.test',Bound:1798268834,Renewed:1798268840,Queried:1798268842,Lifetime:30,Forward:'192.0.2.50',Reverse:'printer-07.lab.test.'}
+  const readback={Network:{Reservations:[{Address:client.Address,Device:client.Device},{Address:'192.0.2.46',Device:'other'}],
+    Leases:[{Address:client.Address,Device:client.Device,End:1798268892,State:0}]},
+   Answers:['authority','resolver'].flatMap(Server=>['A','PTR'].map(Type=>({Server,Type,Status:'NOERROR',TTL:20,
+     Name:Type==='A'?client.Reverse:'50.2.0.192.in-addr.arpa.',Values:[Type==='A'?client.Address:client.Reverse],Source:{System:Server,Problem:''}})))}
+  const observed=Body=>({Kind:'observation',Actor:'observer',Occurred:at(-5),Body})
+  const proof=server('operator',{work:[change('dev-1','on-hold')],answers:{evidence:()=>[
+   observed({Issue:'Resolver unavailable',Client:{...client,Renewed:1e23},Readback:{}}),observed({Issue:'',Client:client,Readback:readback})]}})
+  await test('history names the client, lease and both DNS paths without opening raw data',proof,async page=>{
+   await page.locator('#change-dev-1 > summary').click()
+   await page.getByText('View change history and observations').click()
+   const table=page.locator('#history-dev-1 table')
+   await table.waitFor()
+   const rows=await table.locator('tbody tr').allInnerTexts()
+   assert.match(rows[0],/Resolver unavailable/)
+   assert.doesNotMatch(rows[0],/Invalid Date|undefined|verified/i)
+   for(const word of ['bench/internal','Acquired','Renewed','2026-12-26T07:07:20','30 s','192.0.2.10','lab.test','Reservation','Lease','02:00:00:00:00:07','192.0.2.50','printer-07.lab.test.','authority','resolver','PTR','NOERROR'])assert.ok(rows[1].includes(word),word+' missing in '+rows[1])
+   assert.doesNotMatch(rows[1],/192\.0\.2\.46/)
+   assert.doesNotMatch(await page.locator('body').innerText(),/safeCompare with live systems/)
+   assert.equal(await page.locator('#history-dev-1 details').evaluate(el=>el.open),false)
+  })
+
   const counted=server('operator',{work:[change('dev-3','on-hold')]})
   const checked=counted.answers.inventory()
   checked.Checked='2026-12-26T06:53:22Z'

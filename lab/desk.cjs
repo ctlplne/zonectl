@@ -78,7 +78,12 @@ async function run(){
     return {text:await page.locator('body').innerText()}
    }else if(line==='picture'){
     file='screen.png'
-    await page.screenshot({path:'/tmp/'+file,fullPage:true,mask:[page.locator('#token')],maskColor:'#29444b'})
+    // Full-page capture otherwise paints the sticky status over the table
+    // at the current scroll position. Put the operator back where they were.
+    const pos=await page.evaluate(()=>{const at=[scrollX,scrollY];scrollTo(0,0);return at})
+    try{
+     await page.screenshot({path:'/tmp/'+file,fullPage:true,mask:[page.locator('#token')],maskColor:'#29444b'})
+    }finally{await page.evaluate(([x,y])=>scrollTo(x,y),pos)}
    }else if(op==='click'&&arg){
     const control=page.getByRole('button',{name:arg,exact:true})
      .or(page.getByRole('link',{name:arg,exact:true}))

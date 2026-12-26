@@ -696,6 +696,41 @@ const kinds:Record<string,string>={proposed:'Requested',approved:'Approved',rese
  'retire-proposed':'Retirement requested','retire-approved':'Retirement approved','withdrawing-A':'Started removing the forward record','withdrawing-PTR':'Started removing the reverse record',unreserving:'Started removing the reservation','persisting-retirement':'Reservation removed, saving that permanently',
  removed:'Removed from both services','on-hold':'Address on hold',hold:'Checked for safe release','retirement-readback':'Read both services again','reuse-check':'Looked for other uses of the address',retired:'Released',superseded:'Ended, because it no longer exists at the services',superseding:'Reason it ended','restore-accepted':'Restored database accepted',cancelled:'Cancelled',cancellation:'Reason for the cancellation',scheduled:'Scheduled',unscheduled:'Schedule cancelled','schedule-run':'Schedule started an attempt','schedule-result':'Schedule result'}
 const actions:Record<string,string>={'config-set':'reservation','config-write':'permanent reservation',A:'forward record',PTR:'reverse record','remove-A':'removal of the forward record','remove-PTR':'removal of the reverse record','remove-reservation':'removal of the reservation','persist-removal':'permanent removal'}
+// Keep the observer's report distinct from what the services returned. These
+// values describe that one check, even if the address has since been reused.
+type ClientCheck={
+ Issue?:string
+ Client?:{Device:string,Location:string,Address:string,Bound:number,Renewed:number,Lifetime:number,
+  DNS:string,Domain:string,Queried:number,Forward:string,Reverse:string}
+ Readback?:{Network?:{Reservations?:Assignment[],Leases?:Lease[]},Answers?:Answer[]}
+}
+function observationDetails(b:ClientCheck){
+ const info:string[]=[]
+ const reported=b.Client,seen=b.Readback
+ const stamp=(n:number)=>Number.isSafeInteger(n)&&n>0&&n<=8640000000000?new Date(n*1000).toISOString():'unknown time'
+ if(b.Issue)info.push('Verification failed. '+b.Issue)
+ if(!reported)return lines([...info,'No client report in this event.'])
+ const field=(value:unknown)=>typeof value==='string'&&value?value:'unknown'
+ info.push('Client '+field(reported.Device)+' at '+field(reported.Location)+' received '+field(reported.Address),
+  'Acquired '+stamp(reported.Bound)+' · Renewed '+stamp(reported.Renewed)+' · Lifetime '+(reported.Lifetime>0?reported.Lifetime+' s':'unknown'),
+  'DNS servers '+field(reported.DNS)+' · Domain '+field(reported.Domain),
+  'Client lookup '+stamp(reported.Queried)+' · Forward '+field(reported.Forward)+' · Reverse '+field(reported.Reverse))
+ const related=(a:Assignment|Lease)=>(reported.Device&&a.Device===reported.Device)||(reported.Address&&a.Address===reported.Address)
+ const reservations:Assignment[]=(seen?.Network?.Reservations??[]).filter(related)
+ const leases:Lease[]=(seen?.Network?.Leases??[]).filter(related)
+ for(const a of reservations)info.push('Reservation '+field(a.Address)+' for '+field(a.Device))
+ if(!reservations.length)info.push('No matching reservation in the readback.')
+ for(const l of leases)info.push('Lease '+field(l.Address)+' for '+field(l.Device)+' · Ends '+stamp(l.End)+' · State '+(l.State??'unknown'))
+ if(!leases.length)info.push('No matching lease in the readback.')
+ const answers:Answer[]=seen?.Answers??[]
+ for(const a of answers){
+  const ttl=a.NegativeTTL??a.TTL
+  info.push(field(a.Server)+' · '+field(a.Name)+' '+field(a.Type)+' · '+
+   (a.Source?.Problem||[field(a.Status),a.Values?.join(', '),ttl==null?'TTL unknown':'TTL '+ttl+' s'].filter(Boolean).join(' · ')))
+ }
+ if(!answers.length)info.push('No DNS answers in the readback.')
+ return lines(info)
+}
 function drawHistory(place:HTMLElement,events:HistoryEvent[]){
  const t=document.createElement('table'),wide=document.createElement('div')
  wide.append(t)
@@ -708,6 +743,7 @@ function drawHistory(place:HTMLElement,events:HistoryEvent[]){
   const step=b.Action?(actions[b.Action]??b.Action)+(b.Server?' at '+b.Server:'')+(b.Together?', together with '+(b.Together-1)+' other devices':''):''
   const detail=[step,b.Reason??'',b.Result??'',...(Array.isArray(b.Reasons)?b.Reasons:[]),...(Array.isArray(b.Notes)?b.Notes:[])].filter(Boolean).map(x=>String(x).replace(/\.$/,'')).join('. ')
   for(const v of [e.Occurred,e.Actor,kinds[e.Kind]??e.Kind,detail])r.insertCell().textContent=v
+  if(e.Kind==='observation')r.cells[3].append(observationDetails(b))
  }
  const raw=document.createElement('details'),title=document.createElement('summary'),pre=document.createElement('pre')
  title.textContent='Raw history'
@@ -1735,7 +1771,7 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
  const offer=(label:string,path:string,done:(state:string)=>string,reason?:[string,string])=>{
   const {field,wrap}=reason?textField(reason[0],reason[1]+'/'+p.ID):{field:undefined,wrap:undefined}
   if(wrap)panel.append(wrap)
-  panel.append(button(label,title,b=>{
+  panel.append(' ',button(label,title,b=>{
    if(field&&!field.reportValidity())return
    return act(b,async()=>{
     const result=await api(path,JSON.stringify({ID:p.ID,Revision,...(field?{Reason:field.value}:{})}))
@@ -1779,7 +1815,7 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
  if(!['proposed','approved',...closedStates].includes(state)){
   const result=document.createElement('p')
   result.setAttribute('role','status')
-  panel.append(button('Compare with live systems',title,b=>once(b,async()=>{
+  panel.append(' ',button('Compare with live systems',title,b=>once(b,async()=>{
    result.textContent='Checking.'
    try{
     const c=await api('device?id='+encodeURIComponent(p.ID)) as {Complete:boolean,Expected:boolean,Checked:string,Drift:string[],Elsewhere:{Location:string,Server:string,Type:string,Status:string,Values:string[],Observed:string,Recent:boolean,Agrees:boolean}[]}

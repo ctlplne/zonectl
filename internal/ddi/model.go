@@ -334,7 +334,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	}
 	for _, src := range s.Sources {
 		if !src.Fresh(now) {
-			add(Assignment{}, src.System, "Unavailable or expired. "+src.Problem, "Refresh before making a change.")
+			add(Assignment{}, src.System, "Unavailable or expired. "+src.Problem, "Refresh to review current evidence. Device changes check live services again.")
 		}
 	}
 	s.IPAM.findings(now, add)

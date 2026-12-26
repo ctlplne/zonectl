@@ -5,25 +5,64 @@ set -eu
 if [ -n "${1:-}" ]; then from=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); fi
 cd "$(dirname "$0")/.."
 if [ -n "${from:-}" ]; then
- python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); assert b["Format"]=="zonectl.local/v1" and b["Inventory"]["Records"]' "$from" || { echo 'This is not a configuration export. Use the file from Export configuration.' >&2; exit 1; }
- (umask 077; mkdir -p build; cp "$from" build/exit.json; shasum -a 256 build/exit.json >build/exit.sha256)
+ umask 077
+ python3 - "$from" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+data=Path(sys.argv[1]).read_bytes()
+try:
+ b=json.loads(data)
+ if b['Format']!='zonectl.local/v1' or not b['Inventory']['Records']:
+  raise ValueError()
+except (ValueError,KeyError,TypeError):
+ raise SystemExit('This is not a configuration export. Use the file from Export configuration.')
+export=Path('build/exit.json')
+receipt=Path('build/exit.sha256')
+export.parent.mkdir(exist_ok=True)
+try:
+ with export.open('xb') as out:
+  try:
+   check=receipt.open('x')
+  except OSError:
+   export.unlink()
+   raise
+  with check:
+   out.write(data)
+   out.flush()
+   check.write(hashlib.sha256(data).hexdigest()+'  build/exit.json\n')
+except FileExistsError:
+ raise SystemExit('Archive build/exit.json and build/exit.sha256 before copying a new export. Run ./lab/restore without arguments to reuse the saved pair.')
+PY
 fi
 shasum -a 256 -c build/exit.sha256
 ./lab/run restore
+./lab/run verify
 docker exec -i zonectl-ddi-service python3 - <<'PY'
 import json
-old=json.load(open('/run/exit.json'))['Inventory']
+bundle=json.load(open('/run/exit.json'))
+old=bundle['Inventory']
 new=json.load(open('/run/current'))['Snapshot']
-assert old['Plan']==new['Plan']
+if not old['Plan'] or old['Plan']!=new['Plan']:
+ raise SystemExit('Restored address plan missing or different')
+print('PASS address plan matched', len(new['Plan']), 'entries')
 def records(s):
- return sorted(s['Records'],key=lambda r:(r['Name'],r['Type']))
+ return sorted(s['Records'],key=lambda r:(r['Zone'],r['Name'],r['Type']))
 if records(old)!=records(new):
  changed={(r['Zone'],r['Name'],r['Type']) for a,b in [(old,new),(new,old)]
           for r in a['Records'] if r not in b['Records']}
  raise SystemExit(f'Restored RRsets differ from export: {sorted(changed)}')
+soa=[r['Zone'] for r in new['Records'] if r['Type']=='SOA']
+if len(set(soa))<2:
+ raise SystemExit('Expected a forward and reverse SOA in the restored lab')
+print('PASS',len(new['Records']),'RRsets matched including SOA serials for',', '.join(sorted(soa)))
 for k in ['Prefix','Pools','Options','Reservations','Lifetime','Renew','Rebind']:
- assert old['Network'][k]==new['Network'][k],k
-assert not new['Network']['Leases']
+ if old['Network'][k]!=new['Network'][k]:
+  raise SystemExit('Restored DHCP setting differs from export: '+k)
+ print('PASS DHCP',k,'matched')
+if new['Network']['Leases']!=[]:
+ raise SystemExit('Expected an empty lease store before connecting printer-08')
+for note in bundle['Exceptions']:
+ print('Export limitation:',note)
 print('PASS fresh provider state matches supported export and lease store starts empty')
 PY
 ./lab/client reuse

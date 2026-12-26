@@ -69,6 +69,8 @@ report
 click Verify observations
 role requester
 click printer-07.lab.test.
+click View change history and observations
+text
 fill Retirement reason=Replace device
 click Request retirement
 role approver
@@ -79,14 +81,21 @@ click printer-07.lab.test.
 click Withdraw approved values
 text
 click Check and release if safe
+picture
 station off
 """, checks+['No plan yet.', 'PTR differs', 'Lease conflict at 192.0.2.46',
              'The trace lacks a complete set of reads.', 'Only reads recorded.',
              'PowerDNS PATCH attempts: 2. Kea config-set: 1.',
-             'Uncertain PTR', 'Earliest release', 'printer-07.lab.test. · on-hold'])
-shot, = first.glob('*-screen.png')
-if shot.read_bytes()[:8]!=b'\x89PNG\r\n\x1a\n' or shot.stat().st_mode & 0o077:
-    raise SystemExit('Private screen capture failed')
+             'Uncertain PTR', 'Earliest release', 'printer-07.lab.test. · on-hold', 'Address still held.',
+             'Acquired ', 'Renewed ', 'Lifetime 30 s', 'DNS servers 192.0.2.10',
+             'Forward 192.0.2.50 · Reverse printer-07.lab.test',
+             'Reservation 192.0.2.50 for 02:00:00:00:00:07', 'Lease 192.0.2.50 for 02:00:00:00:00:07',
+             'authority ', 'resolver ', 'printer-07.lab.test. A · NOERROR', '50.2.0.192.in-addr.arpa. PTR · NOERROR'])
+before, after = sorted(first.glob('*-screen.png'))
+for shot in (before, after):
+    if shot.read_bytes()[:8]!=b'\x89PNG\r\n\x1a\n' or shot.stat().st_mode & 0o077:
+        raise SystemExit('Private screen capture failed')
+print('PASS visible client, renewal, lease, reservation and DNS history, early release refused, two private screenshots')
 # Allow the last lease and caches to expire before checking the actual hold.
 time.sleep(40)
 second = drive("""role operator
