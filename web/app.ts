@@ -1771,6 +1771,36 @@ function openChange(id:string){
  panel.scrollIntoView({block:'start'})
  return true
 }
+// Each hold has its own readback in the same transaction. Never use an
+// older attempt, the client verification, or the current inventory as proof.
+function releaseDNS(check:HistoryEvent,read:HistoryEvent|undefined,plan:Work['Plan']){
+ const result=document.createElement('div')
+ result.className='release-dns'
+ result.textContent='DNS answers unavailable for this release check. The cache deadline allows time for earlier replies.'
+ const site=current?.Snapshot.Scope
+ const snap=read?.Body?.Snapshot as InventoryReport['Snapshot']|undefined
+ if(!site||!snap?.Scope||!read||!['retirement-readback','reuse-check'].includes(read.Kind)||
+   check.Body.ID!==plan.ID||read.Body.ID!==plan.ID||read.Actor!==check.Actor||
+   !['Tenant','Site','View'].every(k=>site[k]&&snap.Scope[k]===site[k])||
+   !Array.isArray(snap.Answers)||snap.Answers.length!==4)return result
+ const when=Date.parse(check.Occurred)
+ const claim=plan.Claim,forward=claim.Address.includes(':')?'AAAA':'A',ptr=reverseName(claim.Address)
+ const rows:string[]=[]
+ for(const system of ['authority','resolver']){
+  for(const type of [forward,'PTR']){
+   const answer=snap.Answers.find(a=>a.Source?.System===system&&a.Type===type&&a.Name===(type==='PTR'?ptr:claim.Name))
+   if(!answer)return result
+   const src=answer.Source
+   if(src.Location!==site.Site+'/'+site.View||src.Problem||!src.Observed||src.Observed.startsWith('0001-')||
+      !(Date.parse(src.Observed)<=when&&when<Date.parse(src.Expires))||!answer.Status)return result
+   const values=answer.Values?.join(', ')
+   rows.push([system,type,answer.Status,values,src.Observed].filter(Boolean).join(' · '))
+  }
+ }
+ result.textContent='DNS at this release check. The cache deadline allows time for earlier replies.'
+ result.append(lines(rows))
+ return result
+}
 async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:state,Revision}:Work,place:(d:HTMLDetailsElement)=>void){
  const info=document.createElement('p'),revision=document.createElement('code'),steps=document.createElement('div')
  info.textContent=p.Requester+' requested '+p.Claim.Device+' for '+p.Claim.Owner+' until '+p.RetireOn+'. '+(p.Retirement?'Reason for the retirement: ':'')+p.Reason
@@ -1823,7 +1853,7 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
    const summary=document.createElement('p')
    summary.textContent='Lease expiry '+stamp(h.LeaseUntil)+' · Cache deadline '+stamp(h.CacheUntil)+' · Earliest release '+stamp(h.HoldUntil)
    const why=[...(h.Reasons??[]),...(h.Notes??[])]
-   times.append(summary,...(why.length?[lines(why)]:[]))
+   times.append(summary,...(why.length?[lines(why)]:[]),releaseDNS(check,history[history.indexOf(check)+1],p))
   }).catch(e=>{if(!(e instanceof Stale))times.textContent='The times of the hold cannot be read. '+words(e)})
   if(actionRole==='operator')offer('Check and release if safe','release',next=>{
    if(next==='retired')return moved(next)+'. Address released. Reuse requires a new request.'
@@ -1847,7 +1877,7 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
    result.textContent='Checking.'
    try{
     const c=await api('device?id='+encodeURIComponent(p.ID)) as {Complete:boolean,Expected:boolean,Checked:string,Drift:string[],Elsewhere:{Location:string,Server:string,Type:string,Status:string,Values:string[],Observed:string,Recent:boolean,Agrees:boolean}[]}
-    result.textContent=c.Checked+'\n'+(!c.Complete?'A source did not answer. This check proves nothing.':!c.Expected?'This change is in progress, so there is no finished state to compare. Use Check live state and retry to continue it.':c.Drift.length?'Differences: '+c.Drift.join('. ')+'.':'The reservation, both records and all answers match.')+c.Elsewhere.map(x=>'\n'+x.Location+' saw '+(x.Values.join(', ')||x.Status)+' for '+x.Type+' at '+x.Server+', '+x.Observed+(x.Recent?'':' (old)')+(x.Agrees?'':'. This differs.')).join('')
+    result.textContent=c.Checked+'\n'+(!c.Complete?'A source did not answer. This check proves nothing.':state==='on-hold'?'This comparison does not release the address. Review the recorded DNS answers and deadlines before using Check and release if safe.':!c.Expected?'This change is in progress, so there is no finished state to compare. Use Check live state and retry to continue it.':c.Drift.length?'Differences: '+c.Drift.join('. ')+'.':'The reservation, both records and all answers match.')+c.Elsewhere.map(x=>'\n'+x.Location+' saw '+(x.Values.join(', ')||x.Status)+' for '+x.Type+' at '+x.Server+', '+x.Observed+(x.Recent?'':' (old)')+(x.Agrees?'':'. This differs.')).join('')
    }catch(e){if(!(e instanceof Stale))result.textContent=words(e)}
   })),result)
  }

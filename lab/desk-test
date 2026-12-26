@@ -25,7 +25,7 @@ def drive(commands, expected):
     if len(actions)!=len(commands.strip().splitlines()) or not all(a['control_ok'] for a in actions):
         raise SystemExit('Incomplete action log')
     print('PASS',folder,len(actions),'controls',actions[-1]['elapsed'],'seconds',flush=True)
-    return folder
+    return folder, output
 
 def printer(num):
     return f"""role requester
@@ -46,7 +46,7 @@ click printer-{num}.lab.test.
 
 checks = ['Claim held. A different person with the approver role must approve this revision.', 'Approved. Provider execution', 'Published. Waiting for acquisition',
           'Verified the client, lease and DNS observations.', 'PASS stock client acquisition']
-first = drive("""role operator
+first, initial = drive("""role operator
 key Tab
 look
 station trace
@@ -81,12 +81,15 @@ click printer-07.lab.test.
 click Withdraw approved values
 text
 click Check and release if safe
+text
 picture
 station off
 """, checks+['No plan yet.', 'PTR differs', 'Lease conflict at 192.0.2.46',
              'The trace lacks a complete set of reads.', 'Only reads recorded.',
              'PowerDNS PATCH attempts: 2. Kea config-set: 1.',
-             'Uncertain PTR', 'Release checked ', 'Earliest release', 'printer-07.lab.test. · on-hold', 'Address still held.',
+             'Uncertain PTR', 'Release checked ', 'Earliest release',
+             'DNS at this release check', 'authority · A · NXDOMAIN', 'authority · PTR · NXDOMAIN',
+             'resolver · A · ', 'resolver · PTR · ', 'printer-07.lab.test. · on-hold', 'Address still held.',
              'Acquired ', 'Renewed ', 'Lifetime 30 s', 'DNS servers 192.0.2.10',
              'Forward 192.0.2.50 · Reverse printer-07.lab.test',
              'Reservation 192.0.2.50 for 02:00:00:00:00:07', 'Lease 192.0.2.50 for 02:00:00:00:00:07',
@@ -98,7 +101,7 @@ for shot in (before, after):
 print('PASS visible client, renewal, lease, reservation and DNS history, early release refused, two private screenshots')
 # Allow the last lease and caches to expire before checking the actual hold.
 time.sleep(40)
-second = drive("""role operator
+second, _ = drive("""role operator
 click printer-07.lab.test.
 click Check and release if safe
 text
@@ -119,6 +122,25 @@ if data['History']!=json.loads(history.read_text()) or len(data['Inventory']['Ne
     raise SystemExit('Browser downloads differ or missing reservation')
 if sorted((w['State'], w['Plan']['Claim']['Address']) for w in data['Ownership'])!=[('retired','192.0.2.50'),('verified','192.0.2.50')]:
     raise SystemExit('Expected retired and verified clients at the same address')
+# The resolver may have changed its answer between withdrawal and the
+# refused attempt. Match each screen to the corresponding recorded lookup.
+checks_made = [event for event in data['History'] if event['Kind']=='hold']
+if len(checks_made)!=3:
+    raise SystemExit('Expected withdrawal, refused release and successful release')
+for event in checks_made[:2]:
+    read = data['History'][data['History'].index(event)+1]
+    if read['Kind'] not in ('retirement-readback','reuse-check') or read['Body']['ID']!=event['Body']['ID']:
+        raise SystemExit('Release readback is not paired with the hold')
+    answers = read['Body']['Snapshot']['Answers']
+    _, marker, section = initial.partition('Release checked '+event['Occurred'])
+    section = section.split('Release checked ',1)[0]
+    if len(answers)!=4 or not marker:
+        raise SystemExit('Missing check time or incomplete DNS readback')
+    for a in answers:
+        parts = [a['Source']['System'], a['Type'], a['Status'], ', '.join(a['Values'] or []), a['Source']['Observed']]
+        if ' · '.join(part for part in parts if part) not in section:
+            raise SystemExit('Browser omitted a DNS reply or observation time from the release check')
+print('PASS both release checks display all four DNS replies with the recorded times')
 print('PASS isolated browser exercise, interrupted reverse update, hold, replacement client and downloads')
 # A list takes one of its entries, and names them if another one is asked for.
 drive('''role observer

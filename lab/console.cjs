@@ -101,6 +101,45 @@ async function run(){
    assert.equal(await page.locator('#history-dev-1 details').evaluate(el=>el.open),false)
   })
 
+  const held=change('dev-7','on-hold')
+  const checkAt='2026-12-26T07:07:30Z'
+  const hold={Seq:85,Kind:'hold',Actor:'netops',Occurred:checkAt,Body:{ID:held.Plan.ID,CacheUntil:1798268870}}
+  const scope={Tenant:'org',Site:'bench',View:'internal'}
+  const lookups=['authority','resolver'].flatMap(System=>['A','PTR'].map(Type=>({
+   Name:Type==='A'?held.Plan.Claim.Name:'57.2.0.192.in-addr.arpa.',Type,Server:System+' 192.0.2.10',
+   Source:{System,Location:'bench/internal',Observed:'2026-12-26T07:07:28Z',Expires:'2026-12-26T07:07:58Z'},
+   Status:System==='authority'?'NXDOMAIN':'NOERROR',
+   Values:System==='authority'?null:[Type==='A'?held.Plan.Claim.Address:held.Plan.Claim.Name]
+  })))
+  const reply={...hold,Seq:86,Kind:'reuse-check',Body:{ID:held.Plan.ID,Snapshot:{Scope:scope,Answers:lookups}}}
+  const checkPage=history=>server('operator',{work:[held],answers:{evidence:()=>history,device:()=>({Checked:at(),Complete:true,Expected:false,State:'on-hold',Elsewhere:[]})}})
+  await test('a hold distinguishes recorded resolver replies from the deadline',checkPage([hold,reply]),async page=>{
+   const panel=page.locator('#change-dev-7')
+   await panel.locator(':scope > summary').first().click()
+   const answers=panel.locator('.release-dns')
+   await answers.waitFor({timeout:4000})
+   const text=await answers.innerText()
+   for(const part of ['DNS at this release check','2026-12-26T07:07:28Z','authority · A · NXDOMAIN','authority · PTR · NXDOMAIN',
+     'resolver · A · NOERROR · 192.0.2.57','resolver · PTR · NOERROR · printer-dev-7.lab.test.'])assert.ok(text.includes(part),part)
+   await page.getByRole('button',{name:'Compare with live systems',exact:true}).click()
+   await panel.getByText(/does not release/).waitFor()
+   assert.doesNotMatch(await panel.innerText(),/Use Check live state and retry/)
+  })
+  for(const [what,bad] of [
+   ['absent',null],['another device',{...reply,Body:{...reply.Body,ID:'dev-8'}}],
+   ['wrong view',{...reply,Body:{...reply.Body,Snapshot:{Scope:{...scope,View:'outside'},Answers:lookups}}}],
+   ['expired at check',{...reply,Occurred:at(),Body:{...reply.Body,Snapshot:{Scope:scope,Answers:lookups.map(a=>({...a,Source:{...a.Source,Expires:checkAt}}))}}}],
+   ['duplicate path',{...reply,Body:{...reply.Body,Snapshot:{Scope:scope,Answers:[...lookups.slice(0,3),lookups[0]]}}}]
+  ]){
+   const last={...hold,Seq:90}
+   await test('no earlier release answers when the last set is '+what,checkPage([hold,reply,last,...(bad?[{...bad,Seq:91}]:[])]),async page=>{
+    await page.locator('#change-dev-7 > summary').click()
+    const text=await page.locator('#change-dev-7 .release-dns').innerText()
+    assert.match(text,/DNS answers unavailable for this release check/)
+    assert.doesNotMatch(text,/NOERROR|NXDOMAIN/)
+   })
+  }
+
   const counted=server('operator',{work:[change('dev-3','on-hold')]})
   const checked=counted.answers.inventory()
   checked.Checked='2026-12-26T06:53:22Z'
