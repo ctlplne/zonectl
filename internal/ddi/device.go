@@ -225,7 +225,7 @@ func (l DeviceLook) Explain(typed string, now time.Time) (Explained, error) {
 	}
 	switch {
 	case lease != nil:
-		step("Lease", "The device got or renewed it at %s, for %s.", time.Unix(lease.Start, 0).UTC().Format(time.RFC3339), seconds(lease.End-lease.Start))
+		step("Lease", "The server recorded this lease at %s for %s. An early renewal can keep the same expiry.", time.Unix(lease.Start, 0).UTC().Format(time.RFC3339), seconds(lease.End-lease.Start))
 		for _, c := range slices.Backward(l.Changes) {
 			if c.Live() && c.Published != nil && c.Published.Unix() > lease.Start && slices.ContainsFunc(c.Sets, isDHCP) {
 				step("Lease", "%s changed the DHCP settings at %s, after that. Until the device renews, it can still have the earlier ones.", c.ID, c.Published.UTC().Format(time.RFC3339))
@@ -274,7 +274,11 @@ func (l DeviceLook) times(step func(string, string, ...any)) {
 		name string
 		n    int
 		what string
-	}{{"lease-time", d.Lifetime, "A device loses its address %s after it last renewed it."}, {"renew-time", d.Renew, "It renews after %s."}, {"rebind-time", d.Rebind, "If that fails, it asks any server after %s."}} {
+	}{
+		{"lease-time", d.Lifetime, "The configured lease duration is %s."},
+		{"renew-time", d.Renew, "The configured renewal timer is %s."},
+		{"rebind-time", d.Rebind, "The configured rebinding timer is %s."},
+	} {
 		if x.n == 0 {
 			continue
 		}

@@ -413,6 +413,13 @@ func TestExplainDeviceThroughTheService(t *testing.T) {
 	b.leases = []any{map[string]any{"ip-address": "192.0.2.50", "hw-address": "02:00:00:00:00:07", "cltt": time.Now().Unix() - 5, "valid-lft": 28800, "state": 0, "subnet-id": 7}}
 	b.mu.Unlock()
 	ask("name=printer-07&type=dhcp", "02:00:00:00:00:07 has 192.0.2.50 until ", "domain-name-servers: 192.0.2.10, from the subnet.")
+	// A cached ACK can leave the original expiry in place. The explanation
+	// must keep that observation separate from the configured timers.
+	start := time.Now().Unix() - 7
+	b.mu.Lock()
+	b.leases = []any{map[string]any{"ip-address": "192.0.2.50", "hw-address": "02:00:00:00:00:07", "cltt": start, "valid-lft": 30, "state": 0, "subnet-id": 7}}
+	b.mu.Unlock()
+	ask("name=printer-07&type=dhcp", "until "+time.Unix(start+30, 0).UTC().Format(time.RFC3339), "An early renewal can keep the same expiry.")
 	ask("name=192.0.2.120&type=DHCP", "No device has 192.0.2.120 now", "belongs to the pool")
 	b.do("client", "explain?name=nobody&type=DHCP", nil, 404, nil)
 	b.do("client", "explain?name=printer-07&type=DHCP&from=192.0.2.9", nil, 400, nil)

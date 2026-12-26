@@ -1018,7 +1018,7 @@ delete,ntp-servers,DHCP,,
 | Name | Value |
 | --- | --- |
 | `pool` | A range from which any device can get an address, one in each line |
-| `lease-time`, `renew-time`, `rebind-time` | When a device loses its address, renews it, and asks any server instead, in seconds |
+| `lease-time`, `renew-time`, `rebind-time` | Configured lease duration, renewal and rebinding timers in seconds |
 | `preferred-time`, `prefix-pool` | Only for IPv6. A prefix pool is a block for routers and the size of each part, such as `2001:db8:80::/44 in parts of /56` |
 | Any other name | The option with this name in Kea, such as `routers`, `ntp-servers` or `boot-file-name` |
 
@@ -1462,6 +1462,8 @@ make lab-bin
   ./lab/run clean
 )
 ```
+
+Kea can acknowledge an early renewal with the time left on the existing lease. For example, a device seven seconds into a 30-second lease may receive 23 seconds. The expiry stays the same. Compare the recorded expiry with the client report before assuming that the lease was extended. See [Kea lease caching](https://kea.readthedocs.io/en/kea-3.2.1/arm/dhcp4-srv.html#lease-caching).
 
 The restore imports the IPv4 lab plan, reservation settings and records into empty servers. PowerDNS 5 sets a serial update policy on new zones. The restore fixture clears it before import so both SOA serials must match the export exactly. Keep the original history and review the exclusions printed by the restore. This exercise covers one host, one site and a stock ISC client. It does not qualify a production migration.
 

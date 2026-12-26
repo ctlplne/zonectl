@@ -120,7 +120,7 @@ phase "$server" why <<'INNER'
 as client explain 02:00:00:00:00:99 >/run/why
 jq -e '(.Result|test("^02:00:00:00:00:99 has 192.0.2.1[234][0-9] until .* No address is reserved for it, so it got a free one of the pool 192.0.2.120"))
  and any(.Steps[]; .Text|test("^routers: 192.0.2.1, from the subnet. developer asked for it and reviewer approved it: More room for devices."))
- and any(.Steps[]; .Text|test("It renews after 8 seconds. This comes from the general settings."))' /run/why >/dev/null || { jq . /run/why; exit 1; }
+ and any(.Steps[]; .Text|test("The configured renewal timer is 8 seconds. This comes from the general settings."))' /run/why >/dev/null || { jq . /run/why; exit 1; }
 as client explain 02:00:00:00:00:07 | jq -e '.Result|test("has no address in this subnet, and none is reserved for it")' >/dev/null
 echo 'PASS an explanation named the pool, the options with the person who asked for them, and the general times'
 zonectl export >/run/export.json
