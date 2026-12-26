@@ -10,12 +10,50 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"zonectl/internal/store"
 )
+
+func TestExportRequiresMatchingHistory(t *testing.T) {
+	b := newBench(t)
+	var bundle Bundle
+	b.do("netops", "export?history=no", nil, 200, &bundle)
+	if bundle.Last < 2 {
+		t.Fatal("missing export event")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]json.RawMessage)
+	}{
+		{"missing history", func(p map[string]json.RawMessage) { delete(p, "History") }},
+		{"missing sequence", func(p map[string]json.RawMessage) { delete(p, "Last") }},
+		{"zero sequence", func(p map[string]json.RawMessage) { p["Last"] = json.RawMessage("0") }},
+		{"unknown sequence", func(p map[string]json.RawMessage) {
+			p["Last"] = json.RawMessage(strconv.FormatInt(bundle.Last+1, 10))
+		}},
+		{"different event", func(p map[string]json.RawMessage) {
+			p["Last"] = json.RawMessage(strconv.FormatInt(bundle.Last-1, 10))
+		}},
+		{"different inventory", func(p map[string]json.RawMessage) { p["Inventory"] = json.RawMessage("{}") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts, err := bundle.parts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(parts)
+			w := httptest.NewRecorder()
+			b.sendExport(w, httptest.NewRequest("GET", "/v1/export", nil), parts)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Errorf("incomplete export returned HTTP %d", w.Code)
+			}
+		})
+	}
+}
 
 // A history can take minutes on a slow line. Meanwhile the site has to work for
 // everybody else, and one person must not load it many times.

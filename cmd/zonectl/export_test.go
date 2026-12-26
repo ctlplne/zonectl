@@ -77,7 +77,7 @@ func TestLongAnswerBreaksOff(t *testing.T) {
 // An older worker sends the events itself, and a newer one can send parts that this
 // version does not know. Both stay as they are.
 func TestExportOfAnotherVersionStaysWhole(t *testing.T) {
-	const sent = `{"Format":"zonectl.local/v1","History":[{"Seq":7,"Kind":"export"}],"Later <b>":{"x":[1,2]}}`
+	const sent = `{"Format":"zonectl.local/v1","Inventory":{},"History":[{"Seq":7,"Kind":"export","Body":{"InventorySHA256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}}],"Later <b>":{"x":[1,2]}}`
 	var parts map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(sent), &parts); err != nil {
 		t.Fatal(err)
@@ -91,5 +91,13 @@ func TestExportOfAnotherVersionStaysWhole(t *testing.T) {
 	json.Unmarshal([]byte(sent), &want)
 	if !reflect.DeepEqual(got, want) {
 		t.Error(w.Body)
+	}
+	for _, invalid := range []string{`null`, `[]`, `[{"Seq":7,"Kind":"export"}]`, `[{"Seq":7,"Kind":"export","Body":{"InventorySHA256":"different"}}]`} {
+		parts["History"] = json.RawMessage(invalid)
+		w := httptest.NewRecorder()
+		(&Server{}).sendExport(w, httptest.NewRequest("GET", "/v1/export", nil), parts)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("accepted incomplete history %s", invalid)
+		}
 	}
 }

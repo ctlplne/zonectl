@@ -307,6 +307,17 @@ func (t *Tx) EventBody(seq int64, v any) error {
 	return json.Unmarshal(b, v)
 }
 
+// CheckExport binds a worker's inventory to the final event visible at this site.
+func (t *Tx) CheckExport(seq int64, fingerprint string) error {
+	var ok bool
+	err := t.QueryRow(t.ctx, `SELECT EXISTS(SELECT FROM zonectl.events
+ WHERE seq=$1 AND kind='export' AND body->>'InventorySHA256'=$2)`, seq, fingerprint).Scan(&ok)
+	if err == nil && !ok {
+		return errors.New("the export event is missing or names a different inventory")
+	}
+	return err
+}
+
 // DomainAlerts rebuilds the problems of registered domains.
 func (t *Tx) DomainAlerts() ([]ddi.DomainAlert, error) {
 	rows, err := t.Query(t.ctx, byKind, []string{"domain-alert"})

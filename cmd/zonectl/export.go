@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -218,14 +219,50 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 	return bundle, nil
 }
 
+// exportEnd checks the boundary before any part of a download can leave.
+// An older worker supplies a finished history. A newer one supplies an empty
+// array and the number of the export event in the shared database.
+func (s *Server) exportEnd(ctx context.Context, parts map[string]json.RawMessage) (int64, error) {
+	bad := errors.New("incomplete export")
+	history := parts["History"]
+	inventory := parts["Inventory"]
+	if len(inventory) == 0 || inventory[0] != '{' || len(history) < 2 || history[0] != '[' {
+		return 0, bad
+	}
+	fingerprint := ddi.Fingerprint(inventory)
+	if parts["Last"] == nil {
+		// Decode one event at a time, preserving unfamiliar fields in the original.
+		dec := json.NewDecoder(bytes.NewReader(history))
+		if _, err := dec.Token(); err != nil {
+			return 0, bad
+		}
+		var end store.Event
+		for dec.More() {
+			var event store.Event
+			if err := dec.Decode(&event); err != nil || event.Seq <= end.Seq {
+				return 0, bad
+			}
+			end = event
+		}
+		var note struct{ InventorySHA256 string }
+		if end.Kind != "export" || json.Unmarshal(end.Body, &note) != nil || note.InventorySHA256 != fingerprint {
+			return 0, bad
+		}
+		return 0, nil
+	}
+	var last int64
+	if json.Unmarshal(parts["Last"], &last) != nil || last <= 0 || len(bytes.TrimSpace(history[1:len(history)-1])) != 0 {
+		return 0, bad
+	}
+	return last, s.DB.Do(ctx, false, func(t *store.Tx) error {
+		return t.CheckExport(last, fingerprint)
+	})
+}
+
 // sendExport sends the parts of a bundle with its events. A part that this version
 // does not know comes from a newer worker and stays.
 func (s *Server) sendExport(w http.ResponseWriter, r *http.Request, parts map[string]json.RawMessage) {
-	var last int64
-	err := json.Unmarshal(parts["Last"], &last)
-	if parts["Last"] == nil {
-		err = nil // An older worker sends the events itself.
-	}
+	last, err := s.exportEnd(r.Context(), parts)
 	delete(parts, "Last")
 	if err == nil {
 		err = s.long(w, r, func(out io.Writer) error {
@@ -288,6 +325,9 @@ func (s *Server) events(ctx context.Context, w io.Writer, last int64) error {
 			return err
 		}
 		if len(page) == 0 {
+			if after != last {
+				return errors.New("the history ended before the requested event")
+			}
 			break
 		}
 		for _, e := range page {
