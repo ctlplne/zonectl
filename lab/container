@@ -16,6 +16,7 @@ instance=0
 api=
 db=
 socket=
+probe=
 site=
 stop_owned(){
  docker stop -t 3 "$1" >/dev/null || true
@@ -28,6 +29,7 @@ stop_owned(){
 }
 cleanup(){
  failed=0
+ if [ -n "$probe" ];then docker rm -v "$probe" >/dev/null || failed=1;fi
  for id in "$api" "$db";do
   if [ -n "$id" ];then stop_owned "$id" || failed=1;fi
  done
@@ -56,8 +58,18 @@ docker run --pull never --rm --network none --entrypoint sh -v "$site:/site" -i 
  chmod 700 /site
 ' <lab/plan.csv
 docker run --pull never --rm --read-only --network none --cap-drop ALL "$initial" schema | docker exec -i "$db" psql -Xq -v ON_ERROR_STOP=1 -U postgres
-create(){ docker run --pull never --rm --network none --read-only --cap-drop ALL -v "$site:/site" "$initial" init "/usr/share/zonectl/$1" /site/identity; }
-create examples/site.json 2>/dev/null || create site.json # where an earlier release has it
+# Locate the example on the unstarted image. An init failure can follow
+# creation of the identity, so it must never trigger another init.
+probe=$(docker create --pull never --network none --read-only --cap-drop ALL "$initial" help)
+example=/usr/share/zonectl/examples/site.json
+if ! docker cp "$probe:$example" - >/dev/null 2>&1; then
+ example=/usr/share/zonectl/site.json
+ docker cp "$probe:$example" - >/dev/null
+fi
+docker rm -v "$probe" >/dev/null
+probe=
+echo "Initializing from $example"
+docker run --pull never --rm --network none --read-only --cap-drop ALL -v "$site:/site" "$initial" init "$example" /site/identity
 start(){
  instance=$((instance+1))
  api=$(docker run --pull never --rm -d --name zonectl-install-api-$$-$instance --network none --read-only --cap-drop ALL \
