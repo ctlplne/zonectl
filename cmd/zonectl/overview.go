@@ -212,12 +212,8 @@ func across[T any](ctx context.Context, e *Estate, sites []*estateSite, read fun
 	ctx, cancel := context.WithTimeout(ctx, overviewBudget)
 	defer cancel()
 	// Ask once which sites changed. If that fails, each site is read on its own.
-	dbs := make([]store.DB, len(sites))
-	for i, s := range sites {
-		dbs[i] = s.DB
-	}
 	short, stop := context.WithTimeout(ctx, overviewTimeout)
-	heads, err := store.Heads(short, dbs)
+	heads, err := e.heads.read(short, sites, store.Heads)
 	stop()
 	for i, s := range sites {
 		var head *store.Head
@@ -254,9 +250,8 @@ func (e *Estate) crossSite(w http.ResponseWriter, r *http.Request, allowed []*es
 		entries[x.ID] = x
 	}
 	if r.URL.Path == "/v1/overview" {
-		now := time.Now()
 		send(w, 200, across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite, h *store.Head) siteSummary {
-			return s.summary(ctx, entries[s.id], now, h)
+			return s.summary(ctx, entries[s.id], time.Now(), h)
 		}))
 		return
 	}

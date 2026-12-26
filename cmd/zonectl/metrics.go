@@ -108,14 +108,13 @@ func (s siteSummary) samples() []sample {
 }
 
 func (e *Estate) metrics(w http.ResponseWriter, r *http.Request, allowed []*estateSite, list []siteEntry) {
-	now := time.Now()
 	entries := map[string]siteEntry{}
 	for _, x := range list {
 		entries[x.ID] = x
 	}
 	var all []sample
 	for _, s := range across(r.Context(), e, allowed, func(ctx context.Context, s *estateSite, h *store.Head) siteSummary {
-		return s.summary(ctx, entries[s.id], now, h)
+		return s.summary(ctx, entries[s.id], time.Now(), h)
 	}) {
 		all = append(all, s.samples()...)
 	}

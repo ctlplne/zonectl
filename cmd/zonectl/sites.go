@@ -45,6 +45,7 @@ const (
 // Estate serves several independent sites on one loopback listener. A token
 // only ever reaches the sites that list its digest.
 type Estate struct {
+	heads   headReads
 	sites   []*estateSite
 	reads   chan struct{}
 	compute chan struct{}
