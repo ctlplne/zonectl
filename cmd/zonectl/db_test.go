@@ -605,6 +605,52 @@ func restoreInto(t *testing.T, pool *pgxpool.Pool, name, dump string) *pgxpool.P
 	return next
 }
 
+func TestRestoreRechecksLeaseHolder(t *testing.T) {
+	b := newBench(t)
+	w := b.approved("printer-07-001", "07")
+	b.do("netops", "apply", obj{"ID": w.Plan.ID, "Revision": w.Revision}, 200, nil)
+	read := func() restoreReport {
+		t.Helper()
+		var report restoreReport
+		b.do("reviewer", "restore", nil, 200, &report)
+		if len(report.Items) != 1 {
+			t.Fatalf("expected one change, got %+v", report)
+		}
+		return report
+	}
+	lease := func(device string, end int64) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.leases = []any{obj{"ip-address": w.Plan.Claim.Address, "hw-address": device, "cltt": end - 600, "valid-lft": 600, "state": 0, "subnet-id": 7}}
+	}
+	before := read()
+	writes, sets := b.cloud.Writes, b.keaSets
+	until := time.Now().Unix() + 300
+	lease("02:00:00:00:00:08", until)
+	conflict := read()
+	if conflict.Items[0].Problem == "" || conflict.Revision == before.Revision {
+		t.Fatalf("a different lease holder went unnoticed: %+v", conflict)
+	}
+	accept := func(r restoreReport, want int) {
+		t.Helper()
+		b.do("reviewer", "restore", obj{"Revision": r.Revision, "Reason": "Restore after disk loss"}, want, nil)
+	}
+	accept(before, 409)
+	accept(conflict, 409)
+	lease(w.Plan.Claim.Device, until)
+	current := read()
+	if current.Items[0].Problem != "" || current.Revision == before.Revision {
+		t.Fatalf("lease evidence missing: %+v", current)
+	}
+	accept(before, 409)
+	// Renewing the same lease changes its end, not who has the address.
+	lease(w.Plan.Claim.Device, until+50)
+	accept(current, 200)
+	if b.cloud.Writes != writes || b.keaSets != sets {
+		t.Fatal("restoring management wrote to a provider")
+	}
+}
+
 func TestRestoredDatabaseIsFenced(t *testing.T) {
 	b := newBench(t)
 	apply := func(w store.Work, want int) string {

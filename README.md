@@ -1224,7 +1224,7 @@ A restored database does not know the changes made after the backup. Writing fro
 
 1. Restore the database and start zonectl.
 2. Open **Restored database** and choose **Compare after a restore**, or run `zonectl restore`. The list shows each open change, the state that fits the live services, and reservations that this history does not know.
-3. If an item says **Repair first**, correct the named record or reservation at its service and compare again. If a change had reached only one server of a [DHCP pair](#look-after-a-redundant-pair-of-dhcp-servers), no list appears. The answer names the reservation. Add it at the other server or take it away, and compare again.
+3. If an item says **Repair first**, check the named record, reservation and lease at their services and compare again. A previous device can still have the address after a new reservation. Resolve a declined address and wait for Kea to reclaim an expired lease. If a change had reached only one server of a [DHCP pair](#look-after-a-redundant-pair-of-dhcp-servers), no list appears. The answer names the reservation. Add it at the other server or take it away, and compare again.
 4. An approver accepts the comparison with a reason. In a terminal, `zonectl restore accept.json` takes the `Revision` and a `Reason`.
 
 Accepting corrects the states only. A change that no longer exists at the services becomes **superseded** and gives up its claim. Unknown reservations stay as they are, and zonectl never gives their addresses to another device. Certificate validation values and provider moves are not compared. Check those yourself.

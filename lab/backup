@@ -45,6 +45,8 @@ test "$serial" = "$(sha256sum /run/kea/kea.conf)"
 if tail -n +"$((wrote+1))" /run/read-trace | grep -E '^(accepted|config-set|config-write)'; then exit 1; fi
 zonectl restore >/run/restore
 jq -es 'length==1 and (.[0] | .Older==true and (.Unknown|length)==1 and (.Unknown[0].Device=="02:00:00:00:00:08") and any(.Items[]; .ID=="printer-07-001" and .Next=="superseded"))' /run/restore >/dev/null || { cat /run/restore; exit 1; }
+jq -e 'any(.Items[]; .ID=="printer-07-001" and (.Why|contains("current lease agrees with the reservation for 02:00:00:00:00:08")))' /run/restore >/dev/null
+echo 'PASS the restore comparison identified the current lease of printer-08 alongside its reservation'
 echo 'PASS the old database was recognised although 15 saves had passed its last number, and nothing was written from it'
 INNER
 docker exec "$server" cat /run/restore | ruby api/response.rb restore

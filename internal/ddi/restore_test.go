@@ -61,4 +61,50 @@ func TestReconcile(t *testing.T) {
 	if p.Reconcile("verified", blind, now).Problem == "" {
 		t.Fatal("judged without leases")
 	}
+	t.Run("current lease conflicts with restored ownership", func(t *testing.T) {
+		const other = "02:00:00:00:00:08"
+		for _, test := range []struct {
+			parts, device string
+			state         int
+			blocked       bool
+		}{
+			{"RAP", other, 0, true}, {"RAP", mac, 1, true},
+			{"RAP", mac, 0, false}, {"", mac, 0, true},
+			{"X", mac, 0, true}, {"X", other, 0, false},
+		} {
+			s := live(test.parts)
+			s.Network.Leases = []Lease{{Address: p.Claim.Address, Device: test.device, State: test.state, Start: now.Unix() - 5, End: now.Unix() + 55}}
+			got := p.Reconcile("verified", s, now)
+			if (got.Problem != "") != test.blocked || test.blocked && got.Next != "verified" {
+				t.Errorf("services %q lease %+v: %+v", test.parts, s.Network.Leases, got)
+			}
+		}
+	})
+	t.Run("the other server knows a recent lease", func(t *testing.T) {
+		s := live("RAP")
+		s.Network.HA = &KeaStatus{Member: "first", Partner: "second", Mode: "hot-standby", Role: "primary", State: "hot-standby", LastState: "hot-standby", InTouch: true}
+		peer := s.Network
+		peer.HA = &KeaStatus{Member: "second", Partner: "first", Mode: "hot-standby", Role: "standby", State: "hot-standby", LastState: "hot-standby", InTouch: true}
+		peer.Leases = []Lease{{Address: p.Claim.Address, Device: "02:00:00:00:00:08", Start: now.Unix() - 1, End: now.Unix() + 59}}
+		s.Peer = &KeaPeer{Source: Source{"Kea peer", "lab/internal", now, now.Add(time.Minute), ""}, Network: peer}
+		if !s.Complete(now) || !strings.Contains(p.Reconcile("verified", s, now).Problem, peer.Leases[0].Device) {
+			t.Fatal("missed a conflict inside the replication grace interval", s.PeerProblem(now))
+		}
+	})
+	t.Run("an expired lease waits for reclamation", func(t *testing.T) {
+		s := live("")
+		s.Network.Leases = []Lease{{Address: p.Claim.Address, Device: mac, Start: now.Unix() - 60, End: now.Unix()}}
+		if got := p.Reconcile("verified", s, now); got.Problem == "" || got.Next != "verified" {
+			t.Fatal(got)
+		}
+		s.Network.Leases[0].State = 2
+		if got := p.Reconcile("verified", s, now); got.Problem != "" || got.Next != Superseded {
+			t.Fatal(got)
+		}
+		s.Network.Leases[0].State = 0
+		s.Network.Leases[0].End = now.Unix() + 20
+		if got := gone.Reconcile("on-hold", s, now); got.Problem != "" || got.Next != "on-hold" || !strings.Contains(got.Why, "lease") {
+			t.Fatal(got)
+		}
+	})
 }

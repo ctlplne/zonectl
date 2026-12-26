@@ -16,6 +16,7 @@ async function run(){
    await page.getByText('Restored database',{exact:true}).click()
    await page.getByRole('button',{name:'Compare after a restore'}).click()
    await page.locator('#restore-state').filter({hasText:/lacks the last change/}).waitFor()
+   await page.locator('#restore-items tr').filter({hasText:'printer-07'}).filter({hasText:'current lease agrees with the reservation for 02:00:00:00:00:08'}).waitFor()
   }
   await login('netops')
   assert.equal(await page.getByRole('button',{name:'Accept this comparison'}).isVisible(),false)
@@ -26,6 +27,7 @@ async function run(){
   await page.locator('#restore-state').filter({hasText:/Accepted\. Changes can be applied again/}).waitFor()
   assert.equal(await page.getByRole('button',{name:'Accept this comparison'}).isVisible(),false)
   assert.deepEqual(errors,[])
+  console.log('PASS operator and approver both saw the current replacement lease before acceptance')
   console.log('PASS Chromium '+browser.version()+' shows the comparison to an operator and lets only the approver accept it')
  }finally{await browser.close()}
 }
