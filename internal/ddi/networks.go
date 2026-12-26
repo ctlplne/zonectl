@@ -376,6 +376,42 @@ type finder struct {
 // maxLooks limits how often one sheet can have all free space worked out again.
 const maxLooks = 200
 
+var errTooManyLooks = errors.New("this sheet looks for free space too often between other changes. Put its lines with next together, or load it in parts")
+
+// Count the searches a valid sheet would require before copying the plan or
+// scanning any addresses. As in step, each non-next line resets the cache.
+// Consecutive requests for one container share a search even if lengths differ.
+func checkSearchCount(steps []NetStep) error {
+	if len(steps) <= maxLooks {
+		return nil
+	}
+	type container struct {
+		domain string
+		prefix netip.Prefix
+	}
+	seen := make(map[container]bool)
+	count := 0
+	for _, s := range steps {
+		if s.Action != "next" {
+			clear(seen)
+			continue
+		}
+		p, err := network(s.Prefix)
+		if err != nil {
+			return nil // Let step report the invalid prefix in context.
+		}
+		key := container{s.Domain, p}
+		if !seen[key] {
+			seen[key] = true
+			count++
+			if count > maxLooks {
+				return fmt.Errorf("line %d: %w", s.Line, errTooManyLooks)
+			}
+		}
+	}
+	return nil
+}
+
 // next picks the smallest free piece that is large enough, so that larger ones
 // stay whole. Among equal ones it takes the lowest. Without a result, nothing is
 // free.
@@ -384,7 +420,7 @@ func (f *finder) next(n Networks, domain string, p netip.Prefix, bits int) (neti
 	list, ok := f.free[key]
 	if !ok {
 		if f.looked++; f.looked > maxLooks {
-			return netip.Prefix{}, errors.New("this sheet looks for free space too often between other changes. Put its lines with next together, or load it in parts")
+			return netip.Prefix{}, errTooManyLooks
 		}
 		list = n.free(domain, p, f.held)
 	}
@@ -482,6 +518,9 @@ func (e NetEffect) After() Networks { return e.after }
 // Change works out what a sheet does to the plan. held are the networks that
 // open requests of other people ask for.
 func (n Networks) Change(steps []NetStep, held []Block) (NetEffect, error) {
+	if err := checkSearchCount(steps); err != nil {
+		return NetEffect{}, err
+	}
 	out := NetEffect{Summary: []string{}, after: n.clone()}
 	count := map[string]int{}
 	room := &finder{held: held}

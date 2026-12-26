@@ -611,3 +611,38 @@ func TestLargeNetworkPlan(t *testing.T) {
 		t.Error("too slow", took)
 	}
 }
+
+func TestTooManyNetworkSearchesRejectWholeSheet(t *testing.T) {
+	plan := planned(t, "domain,prefix,kind\nd,,domain\nd,10.0.0.0/8,container\n")
+	head := "action,domain,prefix,length,name\n"
+	pair := "next,d,10.0.0.0/8,24,\nedit,d,10.0.0.0/8,,x\n"
+	atLimit := head + strings.Repeat(pair, maxLooks)
+	if _, err := plan.Change(steps(t, atLimit), nil); err != nil {
+		t.Fatal(err)
+	}
+	over := steps(t, atLimit+pair)
+	got, err := plan.Change(over, nil)
+	if err == nil || !strings.HasPrefix(err.Error(), fmt.Sprintf("line %d: this sheet looks for free space too often", over[len(over)-2].Line)) {
+		t.Fatal(err)
+	}
+	if len(got.Summary) != 0 || len(got.After().Blocks()) != 0 {
+		t.Fatalf("simulated %d steps and returned a partial plan before rejecting the search count", len(got.Summary))
+	}
+}
+
+func TestSearchCountUsesCanonicalPrefixesAndRoutingDomains(t *testing.T) {
+	var sheet []NetStep
+	for i := range maxLooks {
+		d := fmt.Sprintf("d%d", i)
+		sheet = append(sheet,
+			NetStep{Action: "next", Domain: d, Prefix: "2001:db8::/32", Length: 48},
+			NetStep{Action: "next", Domain: d, Prefix: "2001:0db8:0:0::/32", Length: 64})
+	}
+	if err := checkSearchCount(sheet); err != nil {
+		t.Fatal(err)
+	}
+	sheet = append(sheet, NetStep{Line: 1000, Action: "next", Domain: "d0", Prefix: "2001:db9::/32", Length: 48})
+	if err := checkSearchCount(sheet); err == nil || !strings.Contains(err.Error(), "line 1000:") {
+		t.Fatal(err)
+	}
+}
