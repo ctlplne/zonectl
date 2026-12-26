@@ -31,8 +31,31 @@ cp /tmp/release.pub key.pub; refused ./key.pub 'the key from the bundle'; rm key
 echo x >extra; refused /tmp/release.pub 'an extra file'; rm extra
 echo x >zonectl; refused /tmp/release.pub 'an extra file with the beginning of a known name'; rm zonectl
 if sh ./verify >/tmp/x 2>&1; then exit 1; fi; grep -q '^usage: ' /tmp/x
-# The guides can be read before anything is installed, as OFFLINE.md says.
-(mkdir /tmp/guides && cd /tmp/guides && tar -xzf /tmp/b/*/zonectl-linux.tar.gz usr/share/zonectl && test -s usr/share/zonectl/README.md && test -s usr/share/zonectl/packaging/LINUX.md && test -s usr/share/zonectl/packaging/helm/README.md)
+# Follow OFFLINE.md with a separate preview directory. Any file left inside
+# the bundle by the preview must fail the next verification.
+guides=$(mktemp -d /tmp/zonectl-guides.XXXXXXXX)
+tar -C "$guides" --no-same-owner -xzf zonectl-linux.tar.gz usr/share/zonectl
+for f in README.md LICENSE packaging/LINUX.md packaging/helm/README.md; do
+ test -s "$guides/usr/share/zonectl/$f"
+done
+sh ./verify /tmp/release.pub >/dev/null
+echo 'PASS reading the guides kept the signed bundle intact'
+home=$(mktemp -d)
+chown nobody "$home"
+install -o nobody -m 400 zonectl-linux.tar.gz "$home/zonectl-linux.tar.gz"
+runuser -u nobody -- env HOME="$home" sh -es <<'READER'
+test "$(id -u)" != 0
+cd "$HOME"
+prefix="$HOME/zonectl"
+mkdir -m 700 "$prefix"
+tar -C "$prefix" --no-same-owner -xzf zonectl-linux.tar.gz
+cd "$prefix"
+sha256sum --quiet --strict -c usr/share/zonectl/SHA256SUMS
+usr/bin/zonectl help >/dev/null
+test -x usr/bin/zoneproof
+READER
+test -x "$home/zonectl/usr/bin/zonectl"
+echo 'PASS unprivileged archive install, installed checksums and CLI help'
 cp zonectl.deb /tmp/keep; printf x >>zonectl.deb; refused /tmp/release.pub 'a changed package'; cp /tmp/keep zonectl.deb
 cp SHA256SUMS /tmp/keep; echo "$(sha256sum /etc/hostname | cut -d' ' -f1)  hosts" >>SHA256SUMS; refused /tmp/release.pub 'a changed list'; cp /tmp/keep SHA256SUMS
 mv SHA256SUMS.sig /tmp/sig; refused /tmp/release.pub 'a missing signature'; mv /tmp/sig SHA256SUMS.sig
