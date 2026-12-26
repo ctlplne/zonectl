@@ -21,8 +21,8 @@ function server(role,more={}){
  const s={calls:[],date:0,user:{ID:role,Role:role,PlanSource:'',Views:false,Move:false,Networks:false,Signing:false,Tickets:false,Policy:'',Access:false,Identifier:'MAC address',Templates:[],IPv6:false,Validation:false},
   work:[change('dev-1','proposed'),change('dev-2','approved')],
   sites:[{ID:'one',Tenant:'org',Site:'bench',View:'internal',Prefix:'192.0.2.0/24',Zone:'lab.test.',Role:role}],...more}
- const source=(System,location='bench')=>({System,Location:location,Observed:at(-5),Expires:at(3600),Problem:''})
- const inventory=()=>({Snapshot:{Scope:{Tenant:'org',Site:'bench',View:'internal',Prefix:'192.0.2.0/24'},Plan:[{Address:'192.0.2.45',Name:'plotter.lab.test.',Device:'02:00:00:00:00:45',Owner:'Facilities'}],Sources:[source('Kea subnet'),source('Kea leases'),source('PowerDNS lab.test.')],Network:{Leases:[{Device:'02:00:00:00:00:45',Address:'192.0.2.45',End:Math.floor(Date.now()/1000)+3600,State:0}]},Answers:[]},Findings:[],Repairs:[]})
+ const source=(System,location='bench/internal')=>({System,Location:location,Observed:at(-5),Expires:at(3600),Problem:''})
+ const inventory=()=>({Snapshot:{Scope:{Tenant:'org',Site:'bench',View:'internal',Prefix:'192.0.2.0/24',Zone:'lab.test.',Reverse:'2.0.192.in-addr.arpa.'},Plan:[{Address:'192.0.2.45',Name:'plotter.lab.test.',Device:'02:00:00:00:00:45',Owner:'Facilities'}],Sources:[source('Kea subnet'),source('Kea leases'),source('PowerDNS lab.test.'),source('PowerDNS 2.0.192.in-addr.arpa.')],Network:{Prefix:'192.0.2.0/24',Leases:[{Device:'02:00:00:00:00:45',Address:'192.0.2.45',End:Math.floor(Date.now()/1000)+3600,State:0}]},Answers:[]},Findings:[],Repairs:[]})
  s.source=source
  s.answers={
   logins:()=>[],sites:()=>s.sites,identity:()=>s.user,inventory,changes:()=>s.work,tickets:()=>[],
@@ -378,11 +378,52 @@ async function run(){
 
   const stale=server('operator')
   const seen=stale.answers.inventory
-  stale.answers.inventory=()=>{const s=seen();s.Snapshot.Sources[1].Expires=at(4);return s}
+  stale.answers.inventory=()=>{const s=seen();s.Snapshot.Sources[1].Expires=at(4);s.Findings=[{Source:'Kea',Problem:'Reservation differs at 192.0.2.46',Action:'Check.'}];return s}
   await test('a lease is unconfirmed as soon as its source has expired',stale,async page=>{
    assert.doesNotMatch(await page.locator('#assignments').innerText(),/Unconfirmed/)
    await page.locator('#assignments').filter({hasText:'Unconfirmed · Active'}).waitFor()
+   assert.match(await page.locator('#assignments').innerText(),/Lease status unknown/)
    assert.equal(await page.locator('#sources .bad').count(),1)
+   assert.match(await page.locator('#findings').innerText(),/Unconfirmed · Reservation differs/)
+  },/1 finding at last check/)
+
+  const historical=server('operator')
+  const saved=historical.answers.inventory()
+  saved.Snapshot.Sources[1].Expires=at(-1)
+  const end=Math.floor(Date.now()/1000)-60
+  saved.Snapshot.Network.Leases[0].End=end
+  historical.answers.inventory=()=>saved
+  await test('a saved end time cannot establish that a lease expired',historical,async page=>{
+   const rows=await page.locator('#assignments').innerText()
+   assert.match(rows,/Lease status unknown/)
+   assert.ok(rows.includes('Last recorded end '+new Date(end*1000).toISOString()))
+   assert.doesNotMatch(rows,/Expired|No lease observed/)
+  })
+
+  const undated=server('operator')
+  const prior=undated.answers.inventory()
+  prior.Snapshot.Sources[1].Observed='0001-01-01T00:00:00Z'
+  undated.answers.inventory=()=>prior
+  await test('a future expiry cannot confirm a lease without an observation time',undated,async page=>{
+   assert.match(await page.locator('#assignments').innerText(),/Unconfirmed · Active/)
+   assert.match(await page.locator('#sources .bad').innerText(),/Kea leases/)
+  })
+
+  const past=server('operator')
+  const old=past.answers.inventory()
+  old.Snapshot.Sources[1].Expires=at(-1)
+  old.Snapshot.Network.Leases=[]
+  old.Findings=[{Source:'Kea',Problem:'No current lease observed',Action:'Check connectivity.'},
+               {Source:'PowerDNS',Problem:'A differs: 192.0.2.46',Action:'Compare.'}]
+  old.Snapshot.Sources[2].Expires=at(-1)
+  past.answers.inventory=()=>old
+  await test('expired comparisons do not establish the absence of a lease',past,async page=>{
+   assert.match(await page.locator('#assignments').innerText(),/Lease status unknown/)
+   const rows=await page.locator('#findings').innerText()
+   assert.match(rows,/Lease status unknown/)
+   assert.doesNotMatch(rows,/No current lease observed/)
+   assert.match(rows,/Unconfirmed · A differs/)
+   assert.match(await page.locator('#findings-note').innerText(),/Refresh.*before acting/)
   })
 
   const many=server('operator',{work:[...Array.from({length:3000},(_,i)=>change('old-'+String(i).padStart(4,'0'),'retired')),change('dev-2','approved')]})
@@ -482,8 +523,9 @@ async function run(){
 
   const leaves=change('dev-3','on-hold')
   Object.assign(leaves.Plan,{Reason:'Moved out',Retirement:{}})
+  const heldAt=at(-50)
   const told=server('approver',{work:[change('dev-1','proposed'),change('dev-2','approved'),leaves],answers:{
-   evidence:()=>[{Kind:'retirement-readback',Actor:'ann',Occurred:at(-60),Body:{}},{Kind:'hold',Actor:'ann',Occurred:at(-50),Body:{Reasons:['Wait for the lease.','A cache remembers it.'],Notes:['The device is on.'],LeaseUntil:0,CacheUntil:0,HoldUntil:0}}],
+   evidence:()=>[{Kind:'retirement-readback',Actor:'ann',Occurred:at(-60),Body:{}},{Kind:'hold',Actor:'ann',Occurred:heldAt,Body:{Reasons:['Wait for the lease.','A cache remembers it.'],Notes:['The device is on.'],LeaseUntil:0,CacheUntil:0,HoldUntil:0}}],
    explain:(_,{query})=>({Name:query.get('name'),Type:query.get('type'),Result:'Known.',Checked:at(),Steps:[]})}})
   // The invented plan has the plotter only.
   const beside=server('operator',{work:[change('dev-1','verified'),change('dev-2','proposed'),change('dev-3','retired')]})
@@ -502,6 +544,8 @@ async function run(){
    await page.locator('#change-dev-1').getByRole('button',{name:'Reject this request',exact:true}).waitFor()
    await page.locator('#change-dev-2').getByRole('button',{name:'Cancel this approved request',exact:true}).waitFor()
    await page.locator('#change-dev-3').getByText('Reason for the retirement: Moved out').waitFor()
+   await page.locator('#change-dev-3').getByText('Release checked '+heldAt,{exact:true}).waitFor()
+   assert.match(await page.locator('#change-dev-3').innerText(),/Lease expiry not recorded · Cache deadline not recorded · Earliest release not recorded/)
    await page.locator('#change-dev-3').getByText('View change history and observations').click()
    for(const name of ['Read both services again','Checked for safe release','Wait for the lease. A cache remembers it. The device is on'])await page.locator('#history-dev-3').getByRole('cell',{name,exact:true}).waitFor()
    for(const name of ['02:00:00:00:00:45','plotter.lab.test']){

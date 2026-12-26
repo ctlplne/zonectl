@@ -23,6 +23,17 @@ func TestPropose(t *testing.T) {
 	if err != nil || plan.Claim.Address != "192.0.2.54" || len(plan.Steps) != 4 {
 		t.Fatal(plan, err)
 	}
+	for i := range s.Sources {
+		src := &s.Sources[i]
+		src.Observed = time.Time{}
+		if src.Fresh(now) || s.Complete(now) {
+			t.Errorf("missing observation time on %s counted as current", src.System)
+		}
+		if _, err := try(); err == nil || plan.Revalidate(s, r, existing, now) == nil {
+			t.Errorf("accepted a change without an observation time on %s", src.System)
+		}
+		src.Observed = now
+	}
 	for _, bad := range []Range{{"192.0.2.10", "192.0.2.100"}, {"192.0.2.0", "192.0.2.1"}, {"192.0.2.150", "192.0.2.255"}, {"192.0.2.30", "192.0.2.29"}} {
 		if _, _, e := bad.Addresses(scope, s.Network.Pools); e == nil {
 			t.Fatal(bad)

@@ -31,10 +31,14 @@ func TestPlan(t *testing.T) {
 func TestLeaseAndExpiry(t *testing.T) {
 	now := time.Now()
 	a, _ := scope.CSV(strings.NewReader(header + row))
-	s := Snapshot{Plan: a, Sources: []Source{{System: "test", Observed: now, Expires: now.Add(time.Minute)}}, Records: []Record{
+	s := Snapshot{Scope: scope, Plan: a, Sources: []Source{
+		{System: "PowerDNS " + scope.Zone, Location: "lab/internal", Observed: now, Expires: now.Add(time.Minute)},
+		{System: "Kea subnet", Location: "lab/internal", Observed: now, Expires: now.Add(2 * time.Minute)},
+		{System: "Kea leases", Location: "lab/internal", Observed: now, Expires: now.Add(2 * time.Minute)},
+	}, Records: []Record{
 		{Name: a[0].Name, Type: "A", Values: []string{a[0].Address}, ManagedType: true},
 		{Name: "42.2.0.192.in-addr.arpa.", Type: "PTR", Values: []string{a[0].Name}, ManagedType: true}},
-		Network: DHCP{Leases: []Lease{{Address: a[0].Address, Device: a[0].Device, End: now.Unix() + 100}}}}
+		Network: DHCP{Prefix: scope.Prefix, Leases: []Lease{{Address: a[0].Address, Device: a[0].Device, End: now.Unix() + 100}}}}
 	if f := s.Findings(now); len(f) != 0 {
 		t.Fatal(f)
 	}
@@ -69,4 +73,69 @@ func TestDeclineOutsidePlan(t *testing.T) {
 		}
 	}
 	t.Fatal("declined lease was hidden outside the plan")
+}
+
+func TestLeaseAbsenceRequiresCurrentEvidence(t *testing.T) {
+	now := time.Unix(1000, 0)
+	plan, err := scope.CSV(strings.NewReader(header + row))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		confirmed bool
+	}{
+		{"empty", true}, {"dns expired", true}, {"expired", false}, {"failed", false},
+		{"missing", false}, {"wrong view", false}, {"different prefix", false}, {"no data", false},
+		{"ambiguous", false}, {"future", false}, {"missing peer", false}, {"missing timestamp", false}, {"expired subnet", false}, {"expired source with saved lease", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Snapshot{Scope: scope, Plan: plan, Network: DHCP{Prefix: scope.Prefix, Leases: []Lease{}}}
+			for _, system := range []string{"PowerDNS " + scope.Zone, "PowerDNS " + scope.Reverse, "Kea subnet", "Kea leases"} {
+				s.Sources = append(s.Sources, Source{System: system, Location: scope.Site + "/" + scope.View, Observed: now.Add(-time.Second), Expires: now.Add(time.Minute)})
+			}
+			switch tc.name {
+			case "dns expired":
+				s.Sources[0].Expires = now
+			case "expired":
+				s.Sources[3].Expires = now
+			case "failed":
+				s.Sources[3].Problem = "unreachable"
+			case "missing":
+				s.Sources = s.Sources[:3]
+			case "wrong view":
+				s.Sources[3].Location = scope.Site + "/outside"
+			case "different prefix":
+				s.Network.Prefix = "198.51.100.0/24"
+			case "no data":
+				s.Network.Leases = nil
+			case "ambiguous":
+				s.Sources = append(s.Sources, s.Sources[3])
+			case "future":
+				s.Sources[3].Observed = now.Add(time.Second)
+			case "expired subnet":
+				s.Sources[2].Expires = now
+			case "missing timestamp":
+				s.Sources[3].Observed = time.Time{}
+			case "expired source with saved lease":
+				s.Sources[3].Expires = now
+				s.Network.Leases = []Lease{{Address: plan[0].Address, Device: plan[0].Device, End: now.Unix() + 60}}
+			case "missing peer":
+				s.Network.HA = &KeaStatus{}
+			}
+			var got []string
+			for _, f := range s.Findings(now) {
+				if f.Address == plan[0].Address && f.Source == "Kea" {
+					got = append(got, f.Problem)
+				}
+			}
+			want := "Lease status unknown"
+			if tc.confirmed {
+				want = "No current lease observed"
+			}
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("want %q, got %v", want, got)
+			}
+		})
+	}
 }

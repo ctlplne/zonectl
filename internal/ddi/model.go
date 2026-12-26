@@ -270,7 +270,7 @@ func (s Scope) CSV(reader io.Reader) ([]Assignment, error) {
 	return out, nil
 }
 func (s Source) Fresh(now time.Time) bool {
-	return s.Problem == "" && !now.Before(s.Observed) && now.Before(s.Expires)
+	return s.Problem == "" && !s.Observed.IsZero() && !now.Before(s.Observed) && now.Before(s.Expires)
 }
 
 // reverseOf reports the reverse name of the address a device uses instead of
@@ -328,13 +328,39 @@ func (s Snapshot) DeviceExclusion(r Record) (Finding, bool) {
 		Action: "Retain this record in " + r.Zone}, true
 }
 
+// A lease lookup is independent of DNS. The subnet and lease list must
+// each have one current observation from this site and view.
+func (s Snapshot) currentDHCP(now time.Time) bool {
+	if s.Network.Leases == nil || s.Scope.Prefix == "" || s.Network.Prefix != s.Scope.Prefix {
+		return false
+	}
+	for _, suffix := range []string{" subnet", " leases"} {
+		found := false
+		for _, src := range s.Sources {
+			if src.System != s.DHCPSource()+suffix {
+				continue
+			}
+			if found || src.Location != s.Scope.Site+"/"+s.Scope.View || !src.Fresh(now) {
+				return false
+			}
+			found = true
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
 func (s Snapshot) Findings(now time.Time) []Finding {
 	out := []Finding{}
 	add := func(a Assignment, src, msg, action string) {
 		out = append(out, Finding{a.Address, a.Name, src, msg, action})
 	}
-	if problem := s.PeerProblem(now); problem != "" {
-		add(Assignment{}, "Kea peer", problem, "Check both control sockets and lease stores before reuse.")
+	peerProblem := s.PeerProblem(now)
+	leasesCurrent := peerProblem == "" && s.currentDHCP(now)
+	if peerProblem != "" {
+		add(Assignment{}, "Kea peer", peerProblem, "Check both control sockets and lease stores before reuse.")
 	}
 	if problem := s.ReplicaProblem(now); problem != "" {
 		add(Assignment{}, "PowerDNS secondary", problem, "Check both authorities and the last transfer before any change.")
@@ -437,6 +463,10 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 					continue // Declines are reported once per lease, even outside the plan.
 				}
 				if l.Address != a.Address || l.Device != a.Device || l.State != 0 {
+					if !leasesCurrent {
+						add(a, s.DHCPSource(), "Unconfirmed lease conflict at "+l.Address, "Refresh the subnet and leases before acting.")
+						continue
+					}
 					add(a, s.DHCPSource(), "Lease conflict at "+l.Address, "Confirm the client and wait for lease authority.")
 					if l.Device == a.Device {
 						s.reverseOf(a, l.Address, now, add)
@@ -444,7 +474,9 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 				}
 			}
 		}
-		if !live {
+		if !leasesCurrent {
+			add(a, s.DHCPSource(), "Lease status unknown", "Refresh the subnet and leases. Do not infer availability from missing or expired evidence.")
+		} else if !live {
 			add(a, s.DHCPSource(), "No current lease observed", "Check client connectivity. Absence does not prove availability.")
 		}
 		for _, r := range slices.Concat(x.reservedAt[a.Address], x.kept[a.Device]) {

@@ -8,7 +8,7 @@ type Replication = {Primary:string,Secondary:string,Source:Source,Answers:Answer
 type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
 type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean,Serves?:string[]|null}
-type KeaNetwork={DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[],Restricts?:string[]}
+type KeaNetwork={Prefix?:string,DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[],Restricts?:string[]}
 type InventoryReport = {Checked?:string,Snapshot:{Sampled?:number,DNS?:string,DHCPServer?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Updates?:boolean,Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
@@ -156,7 +156,7 @@ function table(id:string,headers:string[],rows:string[][]){
  el(id).replaceChildren(t)
  scrolls(el(id))
 }
-const fresh=(x:Source)=>!x.Problem&&Date.parse(x.Observed)<=now()&&Date.parse(x.Expires)>now()
+const fresh=(x:Source)=>!x.Problem&&!x.Observed?.startsWith('0001-')&&Date.parse(x.Observed)<=now()&&Date.parse(x.Expires)>now()
 // button makes a button of a list. The same button stands at every entry, so a
 // screen reader also reads the title of its entry.
 function button(label:string,about:HTMLElement|undefined,run:(b:HTMLButtonElement)=>unknown){
@@ -260,13 +260,26 @@ function findingCount(report:InventoryReport){
  const reminder=unavailable?' '+unavailable+(unavailable===1?' concerns an unavailable or expired observation.':' concern unavailable or expired observations.')+' Compare the plan again for current data.':''
  return count+(count===1?' finding':' findings')+' at last check'+checked+'.'+reminder
 }
+function reading(s:InventoryReport['Snapshot'],name:string){
+ const sources=(s.Sources??[]).filter(x=>x.System===name)
+ return sources.length===1&&sources[0].Location===s.Scope.Site+'/'+s.Scope.View&&fresh(sources[0])
+}
+function currentLeases(report:InventoryReport){
+ const s=report.Snapshot,dhcp=s.DHCPServer??'Kea'
+ return Array.isArray(s.Network.Leases)&&!!s.Scope.Prefix&&s.Network.Prefix===s.Scope.Prefix&&
+  reading(s,dhcp+' subnet')&&reading(s,dhcp+' leases')&&
+  (!s.Peer&&!s.Network.HA||!!s.Peer&&fresh(s.Peer.Source)&&!report.Findings.some(x=>x.Source==='Kea peer'))
+}
 function render(){
  if(!current)return
  drawnPhase=phase()
  if(views.length)drawViews()
  const {Snapshot:s,Findings:issues}=current
- put('findings-note',findingCount(current)+' Overview counts findings when observations were saved. An export checks DNS and DHCP again against the saved plan.')
  const site=s.Scope,dhcp=s.DHCPServer??'Kea'
+ const dns=s.DNS??'PowerDNS',leasesKnown=currentLeases(current)
+ const zonesKnown=!!site.Zone&&!!site.Reverse&&[site.Zone,site.Reverse].every(zone=>reading(s,dns+' '+zone))
+ const warning=!leasesKnown||!zonesKnown?' Some readings are unconfirmed. Refresh the affected sources before acting.':''
+ put('findings-note',findingCount(current)+warning+' Overview counts findings when observations were saved. An export checks DNS and DHCP again against the saved plan.')
  el('scope').textContent=[site.Tenant,site.Site,site.View,site.Prefix].join(' / ')
  drawRaw()
  el('sources').replaceChildren(...(s.Sources??[]).map(x=>{
@@ -324,7 +337,13 @@ function render(){
  })
  pages('repairs',['Device','To keep','Service and target','Now','Proposed'],repairs,x=>x)
  el('repair-panel').hidden=!current.Repairs?.length
- pages('findings',['Name or IP','Source','Observation','Next action'],issues,x=>[x.Name||x.Address,x.Source,x.Problem,x.Action])
+ pages('findings',['Name or IP','Source','Observation','Next action'],issues,x=>{
+  // The comparison can expire while the tab remains open.
+  const unconfirmed=x.Source===dhcp&&!leasesKnown||x.Source===dns&&!zonesKnown
+  const missing=unconfirmed&&x.Source===dhcp&&x.Problem==='No current lease observed'
+  const note=unconfirmed&&!x.Problem.startsWith('Unconfirmed')&&x.Problem!=='Lease status unknown'?'Unconfirmed · ':''
+  return [x.Name||x.Address,x.Source,missing?'Lease status unknown':note+x.Problem,missing?'Refresh the subnet and leases before acting.':x.Action]
+ })
 }
 // A plan can hold tens of thousands of devices. What belongs to each is looked up
 // once for each report, so that the filter keeps up with the typing.
@@ -343,7 +362,7 @@ function indexPlan(report:InventoryReport){
 function drawPlan(){
  if(!current)return
  const s=current.Snapshot,dhcp=s.DHCPServer??'Kea',{text,leased,answered}=indexPlan(current),query=input('search').value.toLowerCase()
- const leasesRead=(s.Sources??[]).some(x=>x.System===dhcp+' leases'&&fresh(x))
+ const leasesRead=currentLeases(current)
  pages('assignments',['CSV assignment','Owner and device',dhcp+' lease','Forward lookup','Reverse lookup of the planned address'],(s.Plan??[]).filter((_,i)=>text[i].includes(query)),a=>{
   const leases=[...new Set([...(leased.get(a.Device)??[]),...(leased.get(a.Address)??[])])]
   const answers=(typ:string)=>(answered.get(typ+' '+(typ==='PTR'?reverseName(a.Address):a.Name))??[]).map(r=>{
@@ -352,8 +371,13 @@ function drawPlan(){
    const ttl=r.NegativeTTL===undefined?'TTL '+r.TTL:'Negative TTL '+r.NegativeTTL
    return r.Server+'\n'+value+' · '+ttl+'s at lookup'
   }).join('\n')
-  const leaseState=(l:Lease)=>(leasesRead?'':'Unconfirmed · ')+(l.State===1?'Declined':l.State===2?(s.DHCPServer?'Expired':'Reclaimed'):l.State?'State '+l.State:l.End*1000>now()?'Active':'Expired')
-  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+leaseState(l)).join('\n')||'No lease observed',answers(a.Address.includes(':')?'AAAA':'A'),answers('PTR')]
+  const leaseState=(l:Lease)=>{
+   const state=l.State===1?'Declined':l.State===2?(s.DHCPServer?'Expired':'Reclaimed'):l.State?'State '+l.State:l.End*1000>now()?'Active':'Expired'
+   if(leasesRead)return state
+   const end=l.End>0&&l.End<4294967295?'Last recorded end '+new Date(l.End*1000).toISOString():'No expiry recorded'
+   return 'Lease status unknown\n'+(state==='Expired'?end:'Unconfirmed · '+state)
+  }
+  return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+leaseState(l)).join('\n')||(leasesRead?'No lease observed':'Lease status unknown'),answers(a.Address.includes(':')?'AAAA':'A'),answers('PTR')]
  })
 }
 // drawPublished names the devices that zonectl has published and the plan does not
@@ -1789,9 +1813,13 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
   const times=document.createElement('div')
   panel.append(times)
   hold=events().then(history=>{
-   const h=history.filter(e=>e.Kind==='hold').at(-1)?.Body
-   if(!h)return
-   const stamp=(epoch:number)=>epoch?new Date(epoch*1000).toISOString():'No active lease observed'
+   const check=history.filter(e=>e.Kind==='hold').at(-1)
+   if(!check?.Body)return
+   const h=check.Body
+   const when=document.createElement('p')
+   when.textContent=check.Occurred?'Release checked '+check.Occurred:'Release check time unknown'
+   times.append(when)
+   const stamp=(epoch:number)=>epoch?new Date(epoch*1000).toISOString():'not recorded'
    const summary=document.createElement('p')
    summary.textContent='Lease expiry '+stamp(h.LeaseUntil)+' · Cache deadline '+stamp(h.CacheUntil)+' · Earliest release '+stamp(h.HoldUntil)
    const why=[...(h.Reasons??[]),...(h.Notes??[])]

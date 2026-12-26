@@ -86,7 +86,7 @@ station off
 """, checks+['No plan yet.', 'PTR differs', 'Lease conflict at 192.0.2.46',
              'The trace lacks a complete set of reads.', 'Only reads recorded.',
              'PowerDNS PATCH attempts: 2. Kea config-set: 1.',
-             'Uncertain PTR', 'Earliest release', 'printer-07.lab.test. · on-hold', 'Address still held.',
+             'Uncertain PTR', 'Release checked ', 'Earliest release', 'printer-07.lab.test. · on-hold', 'Address still held.',
              'Acquired ', 'Renewed ', 'Lifetime 30 s', 'DNS servers 192.0.2.10',
              'Forward 192.0.2.50 · Reverse printer-07.lab.test',
              'Reservation 192.0.2.50 for 02:00:00:00:00:07', 'Lease 192.0.2.50 for 02:00:00:00:00:07',

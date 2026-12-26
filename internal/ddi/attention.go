@@ -104,7 +104,7 @@ var nextSteps = map[string][2]string{
 	"unreserving":           {"operator", "The retirement stopped partway. Check live state and retry."},
 	"persisting-retirement": {"operator", "The retirement stopped partway. Check live state and retry."},
 	"removed":               {"operator", "The retirement stopped partway. Check live state and retry."},
-	"on-hold":               {"operator", "Check whether the address can be released."},
+	"on-hold":               {"operator", "Check and release if safe. A successful check releases the address."},
 }
 
 // Next returns the step a plan is waiting for. A verified device needs one
