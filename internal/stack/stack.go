@@ -129,16 +129,28 @@ func Build(p Profile, key string) (files map[string]File, sites []Site, run map[
 			return nil, nil, nil, fmt.Errorf("Pool must lie inside %s and leave out the address of this server", n.prefix)
 		}
 		lo, hi, err := s.Delegated.Addresses(s.Provider.Scope, pools[i])
-		if err != nil || !(n.own.Less(lo) || hi.Less(n.own)) {
-			return nil, nil, nil, fmt.Errorf("Delegated must lie inside %s, outside Pool, and leave out the address of this server", n.prefix)
+		x, y, poolErr := ddi.PoolRange(pools[i][0])
+		if poolErr != nil {
+			return nil, nil, nil, poolErr
+		}
+		if err != nil {
+			// Name the first shared address only for an otherwise valid range.
+			if _, _, rangeErr := s.Delegated.Addresses(s.Provider.Scope, []string{}); rangeErr == nil && !hi.Less(x) && !y.Less(lo) {
+				if x.Less(lo) {
+					x = lo
+				}
+				return nil, nil, nil, fmt.Errorf("Delegated overlaps Pool at %s. Both ranges include their first and last addresses", x)
+			}
+			return nil, nil, nil, fmt.Errorf("Delegated must lie inside %s and outside Pool", n.prefix)
+		}
+		if !(n.own.Less(lo) || hi.Less(n.own)) {
+			return nil, nil, nil, fmt.Errorf("the address of this server %s lies inside Delegated", n.own)
 		}
 		if n.router.IsValid() && !(n.router.Less(lo) || hi.Less(n.router)) {
 			return nil, nil, nil, errors.New("the address of the router lies inside Delegated")
 		}
-		if n.router.IsValid() {
-			if x, y, err := ddi.PoolRange(pools[i][0]); err != nil || !(n.router.Less(x) || y.Less(n.router)) {
-				return nil, nil, nil, errors.New("the address of the router lies inside Pool")
-			}
+		if n.router.IsValid() && !(n.router.Less(x) || y.Less(n.router)) {
+			return nil, nil, nil, errors.New("the address of the router lies inside Pool")
 		}
 	}
 	names, err := p.resolver(nets, key)

@@ -97,6 +97,27 @@ func TestSmallStack(t *testing.T) {
 	}
 }
 
+func TestSharedPoolEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		v6       bool
+		endpoint string
+	}{
+		{false, "192.0.2.100"},
+		{true, "2001:db8:7::1000"},
+	} {
+		p := example(t)
+		if tc.v6 {
+			p.IPv6.Delegated.Last = tc.endpoint
+		} else {
+			p.Delegated.Last = tc.endpoint
+		}
+		_, _, _, err := Build(p, "synthetic-key")
+		if err == nil || !strings.Contains(err.Error(), "Delegated overlaps Pool at "+tc.endpoint) {
+			t.Errorf("expected the shared endpoint %s, got %v", tc.endpoint, err)
+		}
+	}
+}
+
 func TestStackRefuses(t *testing.T) {
 	for name, change := range map[string]func(*Profile){
 		"a command as a site":             func(p *Profile) { p.Site = "x;reboot" },
