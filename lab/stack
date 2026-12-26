@@ -247,13 +247,34 @@ echo 'PASS the resolver and Kea took a forwarded zone, another network and an op
 # Every service is killed once, and each is updated once in turn.
 ask
 docker exec -i "$server" sh -es <<'INNER'
+# The old process can still appear active just after systemctl sends KILL.
+# Read state and invocation together so the old one cannot pass as a restart.
+running(){
+ state=$(systemctl show "$1" -p InvocationID -p ActiveState -p SubState) || return 1
+ echo "$state" | grep -qx ActiveState=active || return 1
+ echo "$state" | grep -qx SubState=running || return 1
+ echo "$state" | sed -n 's/^InvocationID=//p'
+}
 for s in pdns pdns-recursor kea-dhcp4-server kea-dhcp6-server zonectl; do
+ old=$(running "$s")
+ test -n "$old"
  systemctl kill -s KILL "$s"
- for i in $(seq 1 30); do sleep 1; if [ "$(systemctl is-active "$s")" = active ]; then break; fi; done
+ for i in $(seq 1 30); do
+  sleep 1
+  new=$(running "$s" || true)
+  if [ -n "$new" ] && [ "$new" != "$old" ]; then break; fi
+ done
+ if [ -z "$new" ] || [ "$new" = "$old" ]; then systemctl status "$s" --no-pager; exit 1; fi
  test "$(systemctl is-active "$s")" = active || { systemctl status "$s" --no-pager; exit 1; }
+ echo "PASS $s running with a new systemd invocation after KILL"
 done
-for i in $(seq 1 20); do if runuser -u zonectl_runtime -g zonectl_runtime -G _kea -- zonectl check /etc/zonectl/sites >/root/out 2>&1; then break; fi; sleep 1; done
+for i in $(seq 1 20); do
+ if runuser -u zonectl_runtime -g zonectl_runtime -G _kea -- zonectl check /etc/zonectl/sites >/root/out 2>&1; then break; fi
+ if [ "$i" = 20 ]; then cat /root/out; exit 1; fi
+ sleep 1
+done
 if grep FAILED /root/out; then exit 1; fi
+echo 'PASS zonectl check confirmed the recovered site'
 INNER
 killed=$(answer)
 ask
