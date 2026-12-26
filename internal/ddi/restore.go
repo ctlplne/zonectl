@@ -109,6 +109,9 @@ func (p Plan) Reconcile(state string, s Snapshot, now time.Time) Restored {
 	return out
 }
 
+// InService lists the states in which a device has its reservation and its records.
+var InService = []string{"awaiting-observation", "verified", "retire-proposed", "retire-approved"}
+
 func inProgress(state string) bool {
 	return slices.Contains([]string{"approved", "reserving", "persisting", "publishing-A", "publishing-PTR"}, state)
 }

@@ -262,13 +262,22 @@ func (c SetChange) anOption() bool {
 	return c.Type == DHCPType && name != PoolName && name != BlockName && DHCPTimes[name] == ""
 }
 
+// OptionName returns the name of an option among the settings of a subnet. It is
+// empty for a pool, a block, a time and settings of others.
+func OptionName(r Record) string {
+	if !(SetChange{Type: r.Type, Name: r.Name}).anOption() {
+		return ""
+	}
+	return strings.TrimSuffix(r.Name, "."+DHCPZone)
+}
+
 // PlainOptions lists the options that a subnet has of its own and gives to every
-// device.
+// device, if their data is all that belongs to them.
 func PlainOptions(settings []Record) map[string]string {
 	out := map[string]string{}
 	for _, r := range settings {
-		if r.Policy == "" && len(r.Values) == 1 && (SetChange{Type: r.Type, Name: r.Name}).anOption() {
-			out[strings.TrimSuffix(r.Name, "."+DHCPZone)] = r.Values[0]
+		if name := OptionName(r); name != "" && r.Policy == "" && len(r.Values) == 1 {
+			out[name] = r.Values[0]
 		}
 	}
 	return out
@@ -282,6 +291,8 @@ type DHCPServer struct {
 	General map[string]string
 	// Reserved maps the fixed addresses to the names of their devices.
 	Reserved map[string]string
+	// Special says why the data of an option is not all that belongs to it.
+	Special map[string]string
 	// Fixed says why nothing can change here. It is empty if something can.
 	Fixed string
 	// Pair names the two servers of a redundant pair. A change reaches the last

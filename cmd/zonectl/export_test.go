@@ -24,7 +24,7 @@ func TestLongAnswerBreaksOff(t *testing.T) {
 		"/late":  func(w io.Writer) error { io.WriteString(w, strings.Repeat("x", 200<<10)); return lost },
 	}
 	web := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := (&Server{}).long(w, answers[r.URL.Path]); err != nil {
+		if err := (&Server{}).long(w, r, answers[r.URL.Path]); err != nil {
 			send(w, 503, "no")
 		}
 	}))
@@ -45,7 +45,7 @@ func TestLongAnswerBreaksOff(t *testing.T) {
 	}
 	// It may take longer than any other answer, as long as it moves on.
 	slow := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		(&Server{}).long(&recorder{ResponseWriter: w}, func(out io.Writer) error {
+		(&Server{}).long(&recorder{ResponseWriter: w}, r, func(out io.Writer) error {
 			for range 8 {
 				if _, err := io.WriteString(out, strings.Repeat("x", 100<<10)); err != nil {
 					return err
@@ -68,7 +68,8 @@ func TestLongAnswerBreaksOff(t *testing.T) {
 	}
 	// A worker keeps its answer until it is whole.
 	a := &answer{header: http.Header{}}
-	if err := (&Server{}).long(a, answers["/late"]); !errors.Is(err, lost) || a.code != 0 || a.body.Len() != 0 {
+	r := httptest.NewRequest("GET", "/late", nil)
+	if err := (&Server{}).long(a, r, answers["/late"]); !errors.Is(err, lost) || a.code != 0 || a.body.Len() != 0 {
 		t.Error("a worker would send a part", err, a.code, a.body.Len())
 	}
 }
@@ -82,7 +83,7 @@ func TestExportOfAnotherVersionStaysWhole(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	(&Server{}).sendExport(t.Context(), w, parts)
+	(&Server{}).sendExport(w, httptest.NewRequest("GET", "/v1/export", nil), parts)
 	var got, want any
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 {
 		t.Fatal(w.Code, err, w.Body)

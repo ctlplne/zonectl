@@ -160,7 +160,7 @@ backup(){
  (cd / && as postgres pg_dump -Fc zonectl) >"$work/state/zonectl.dump"
  # What cannot be read again is no backup.
  [ "$(sqlite3 "$work/state/zones.sqlite3" 'PRAGMA quick_check; SELECT count(*)>0 FROM domains' | xargs)" = 'ok 1' ] || stop 'The saved zones cannot be read again, so there is no backup.'
- (cd / && as postgres pg_restore -l) <"$work/state/zonectl.dump" >"$work/log" 2>&1 || stop 'The saved history cannot be read again, so there is no backup.'
+ (cd / && as postgres pg_restore -f /dev/null) <"$work/state/zonectl.dump" >"$work/log" 2>&1 || stop 'The saved history cannot be read again, so there is no backup.'
  (cd "$work/state" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + >SHA256SUMS)
  tar -C "$work" -cf "$work/backup.tar" state
  mv "$work/backup.tar" "$out"

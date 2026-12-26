@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -54,6 +55,8 @@ type estateSite struct {
 	*Server
 	id    string
 	slots chan struct{}
+	// loading holds the people who load a long answer of this site now.
+	loading sync.Map
 }
 type siteEntry struct {
 	ID, Tenant, Site, Domain, View, Prefix, Zone, User, Role string
@@ -287,6 +290,31 @@ func (r *recorder) WriteHeader(code int) { r.status = code; r.ResponseWriter.Wri
 // Unwrap lets a long answer extend the time limit of its connection.
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
+// turn is the place of a request among those of its site.
+type turn struct {
+	site *estateSite
+	once sync.Once
+}
+type turnKey struct{}
+
+// leave lets the next request of the site go on.
+func (t *turn) leave() { t.once.Do(func() { <-t.site.slots }) }
+
+// load begins a long answer. It can take minutes, so everyone gets one at a time.
+// Nobody can take it away from others that way.
+func load(r *http.Request, who string) (done func(), ok bool) {
+	t, _ := r.Context().Value(turnKey{}).(*turn)
+	if t == nil {
+		return func() {}, true
+	}
+	if _, busy := t.site.loading.LoadOrStore(who, true); busy {
+		return nil, false
+	}
+	return func() { t.site.loading.Delete(who) }, true
+}
+
+const loadingText = "You are loading an export or a history of this site already. Wait until that has ended."
+
 // ServeHTTP logs one line for each API request. It never logs the query, body,
 // token or any inventory value.
 func (e *Estate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -418,7 +446,9 @@ func (e *Estate) serve(w *recorder, r *http.Request) {
 	defer wait.Stop()
 	select {
 	case site.slots <- struct{}{}:
-		defer func() { <-site.slots }()
+		t := &turn{site: site}
+		defer t.leave()
+		r = r.WithContext(context.WithValue(r.Context(), turnKey{}, t))
 	case <-r.Context().Done():
 		return
 	case <-wait.C:

@@ -168,6 +168,14 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	if route := r.Method + " " + r.URL.Path; route == "GET /v1/export" || route == "GET /v1/history" {
+		done, ok := load(r, u.ID)
+		if !ok {
+			send(w, 503, loadingText)
+			return
+		}
+		defer done()
+	}
 	if s.Remote && r.Method+" "+r.URL.Path == "GET /v1/export" {
 		s.forwardExport(ctx, w, r, u)
 		return
@@ -335,11 +343,11 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, u User) {
 		}
 		var parts map[string]json.RawMessage
 		if parts, err = bundle.parts(); err == nil {
-			s.sendExport(r.Context(), w, parts)
+			s.sendExport(w, r, parts)
 			return
 		}
 	case "GET /v1/history":
-		s.sendHistory(r.Context(), w)
+		s.sendHistory(w, r)
 		return
 	case "GET /v1/search":
 		values, e := url.ParseQuery(r.URL.RawQuery)

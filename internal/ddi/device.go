@@ -51,7 +51,8 @@ type DeviceLook struct {
 	Records []Record
 	Unread  string       // why the zones could not be read
 	Partly  string       // further zones that could not be read
-	Plan    []Assignment // the last saved address plan
+	Plan    []Assignment // the last saved address plan, and its time
+	Saved   time.Time
 }
 
 // Find reads what a person typed: an identifier, an address or a name. Either
@@ -258,11 +259,11 @@ func (l DeviceLook) plan(device, at string, step func(string, string, ...any)) {
 		}
 		switch mine := a.Device == device && device != ""; {
 		case mine && a.Address == at:
-			step("Plan", "The address plan has the same address for it.%s", owner)
+			step("Plan", "%s has the same address for it.%s", planOf(l.Saved), owner)
 		case mine:
-			step("Plan", "The address plan has %s for it, so the plan and the DHCP server disagree. Decide with the owner which one is right.%s", a.Address, owner)
+			step("Plan", "%s has %s for it, so the plan and the DHCP server disagree. Decide with the owner which one is right.%s", planOf(l.Saved), a.Address, owner)
 		case a.Address == at && at != "":
-			step("Plan", "The address plan has %s for another device, %s %s.%s", at, a.Name, a.Device, owner)
+			step("Plan", "%s has %s for another device, %s %s.%s", planOf(l.Saved), at, a.Name, a.Device, owner)
 		}
 	}
 }

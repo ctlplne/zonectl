@@ -215,7 +215,7 @@ func levels(raw map[string]any, scope ddi.Scope) ([]map[string]any, error) {
 // subnetSettings reads what this subnet has of its own, and in general what
 // applies where it has nothing.
 func subnetSettings(raw map[string]any, scope ddi.Scope) ([]ddi.Record, ddi.DHCPServer, error) {
-	server := ddi.DHCPServer{General: map[string]string{}, Reserved: map[string]string{}}
+	server := ddi.DHCPServer{General: map[string]string{}, Reserved: map[string]string{}, Special: map[string]string{}}
 	parts, err := levels(raw, scope)
 	if err != nil {
 		return nil, server, err
@@ -307,8 +307,25 @@ func subnetSettings(raw map[string]any, scope ddi.Scope) ([]ddi.Record, ddi.DHCP
 		}
 		seen[o.name] = len(out)
 		add(o.name, o.rule, o.data)
+		if o.entry["always-send"] == true {
+			server.Special[o.name] = "the server sends it to devices that do not ask for it as well (always-send)"
+		}
+		if defined(cfg, o.name, space) {
+			server.Special[o.name] = "it needs its definition from option-def of the server"
+		}
 	}
 	return out, server, nil
+}
+
+// defined tells whether somebody defined an option in this configuration. Without
+// that, no other server knows its name.
+func defined(cfg map[string]any, name, space string) bool {
+	list, _ := cfg["option-def"].([]any)
+	return slices.ContainsFunc(list, func(x any) bool {
+		m, _ := x.(map[string]any)
+		in, _ := m["space"].(string)
+		return m["name"] == name && (in == "" || in == space)
+	})
 }
 
 // nothing tells whether a setting is present but empty.

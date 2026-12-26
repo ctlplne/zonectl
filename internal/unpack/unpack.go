@@ -45,15 +45,12 @@ type Change struct {
 	State string
 }
 
-// inService lists the states in which a device has its reservation and records.
-var inService = []string{"awaiting-observation", "verified", "retire-proposed", "retire-approved"}
-
 // added returns the devices in service that the saved address plan lacks. The
 // files would otherwise forget everything that zonectl published.
 func added(b Bundle, note func(string, ...any)) (out []ddi.Assignment) {
 	for _, c := range b.Ownership {
 		a := c.Plan.Claim
-		if c.Plan.Scope != b.Inventory.Scope || !slices.Contains(inService, c.State) {
+		if c.Plan.Scope != b.Inventory.Scope || !slices.Contains(ddi.InService, c.State) {
 			continue
 		}
 		if !slices.ContainsFunc(b.Inventory.Plan, func(x ddi.Assignment) bool { return x.Address == a.Address && x.Device == a.Device }) {
@@ -443,6 +440,19 @@ func kea(s ddi.Snapshot, own []ddi.Record, out map[string][]byte, note func(stri
 		reservations = append(reservations, entry)
 	}
 	subnet := map[string]any{"id": s.Scope.SubnetID, "subnet": n.Prefix, "pools": pools, "option-data": options, "reservations": reservations}
+	told := map[string]bool{}
+	for _, r := range own {
+		option := ddi.OptionName(r)
+		if option == "" || r.Policy == "" {
+			continue
+		}
+		if _, there := all[option]; there {
+			note("The option %s stands in %s, but not completely: %s.", option, name, r.Policy)
+			continue
+		}
+		told[option] = true
+		note("The option %s is not in %s: %s. Its data was: %s", option, name, r.Policy, strings.Join(r.Values, " + "))
+	}
 	if len(n.Relays) > 0 {
 		subnet["relay"] = map[string]any{"ip-addresses": n.Relays}
 	}
@@ -462,7 +472,8 @@ func kea(s ddi.Snapshot, own []ddi.Record, out map[string][]byte, note func(stri
 		note("The export has no lease time, so %s uses the default of Kea.", name)
 	}
 	for _, x := range n.Unread {
-		if _, there := all[strings.TrimPrefix(x, "option ")]; !there {
+		option := strings.TrimPrefix(x, "option ")
+		if _, there := all[option]; !there && !told[option] {
 			note("The DHCP server also had this, and it is not in %s: %s", name, x)
 		}
 	}

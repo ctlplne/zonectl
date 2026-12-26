@@ -219,6 +219,12 @@ func TestReadDHCPSettings(t *testing.T) {
 	if got.DHCP.Fixed != "" || !maps.Equal(got.DHCP.Reserved, map[string]string{"192.0.2.45": "plotter"}) {
 		t.Error(got.DHCP)
 	}
+	// The data of an option can be less than another server needs to do the same.
+	socket, _ = keaStub(t, strings.Replace(strings.Replace(settingsKea, `{"Dhcp4":{`, `{"Dhcp4":{"option-def":[{"name":"door-code","code":230,"type":"uint8","space":"dhcp4"},{"name":"log-servers","code":1,"space":"vendor-4491"}],`, 1),
+		`{"name":"url","space":"vendor-4491","data":"x"}`, `{"name":"door-code","code":230,"space":"dhcp4","data":"17"}`, 1))
+	if special := keaSite(socket).Settings(t.Context()).DHCP.Special; len(special) != 2 || !strings.Contains(special["routers"], "always-send") || !strings.Contains(special["door-code"], "option-def") {
+		t.Errorf("%q", special)
+	}
 	for text, x := range map[string][2]string{
 		"as a pair in the mode": {`{"Dhcp4":{`, `{"Dhcp4":{"hooks-libraries":[{"library":"/usr/lib/kea/hooks/libdhcp_ha.so"}],`},
 		"needs PeerSocket":      {`{"Dhcp4":{`, `{"Dhcp4":{"hooks-libraries":[{"library":"/usr/lib/kea/hooks/libdhcp_ha.so","parameters":{"high-availability":[{"mode":"hot-standby","this-server-name":"a","peers":[{"name":"a","role":"primary"},{"name":"b","role":"standby"}]}]}}],`},

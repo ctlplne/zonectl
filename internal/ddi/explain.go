@@ -58,7 +58,8 @@ type Look struct {
 	Resolver   Reply
 	Authority  Reply // only for names in this site's zones
 	Views      []string
-	Plan       []Assignment // the last saved address plan
+	Plan       []Assignment // the last saved address plan, and its time
+	Saved      time.Time
 }
 
 // allowed applies the access list of the resolver. The longest network that
@@ -281,6 +282,12 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 	return out
 }
 
+// planOf names the address plan with its age. It can belong to another product, and
+// nobody reads it for an explanation.
+func planOf(saved time.Time) string {
+	return "The address plan that was saved at " + saved.UTC().Format(time.RFC3339)
+}
+
 // plan compares an answer with the saved address plan, which clients never see.
 func (l Look) plan(name, typ string, step func(string, string, ...any)) {
 	for _, a := range l.Plan {
@@ -296,11 +303,11 @@ func (l Look) plan(name, typ string, step func(string, string, ...any)) {
 		switch {
 		case want == "":
 		case l.Resolver.Problem != "":
-			step("Plan", "The address plan has %s for it.", want)
+			step("Plan", "%s has %s for it.", planOf(l.Saved), want)
 		case slices.Contains(l.Resolver.Values, want):
-			step("Plan", "The address plan says the same.")
+			step("Plan", "%s says the same.", planOf(l.Saved))
 		default:
-			step("Plan", "The address plan has %s for it, so the plan and DNS disagree. Decide with the owner which one is right.", want)
+			step("Plan", "%s has %s for it, so the plan and DNS disagree. Decide with the owner which one is right.", planOf(l.Saved), want)
 		}
 	}
 }

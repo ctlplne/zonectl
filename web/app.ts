@@ -355,7 +355,7 @@ function drawPublished(){
  dest.replaceChildren()
  if(!current)return
  const planned=new Set((current.Snapshot.Plan??[]).map(a=>a.Address))
- const more=work.filter(w=>!['proposed','approved','on-hold',...closedStates].includes(w.State)&&!planned.has(w.Plan.Claim.Address))
+ const more=work.filter(w=>['awaiting-observation','verified','retire-proposed','retire-approved'].includes(w.State)&&!planned.has(w.Plan.Claim.Address))
  if(!more.length)return
  const about=document.createElement('p')
  about.textContent='zonectl looks after '+(more.length===1?'one more device':more.length+' more devices')+' that this plan does not name. Device changes has the state of each one, and compares it with the live systems.'

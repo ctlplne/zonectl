@@ -253,24 +253,22 @@ func (t *Tx) Latest(kind string, v any) error {
 	return json.Unmarshal(b, v)
 }
 
-// Each passes the events of a site on, one after the other, up to the one with the
-// number last. The history of some years does not fit into memory.
-func (t *Tx) Each(last int64, use func(Event) error) error {
-	rows, err := t.Query(t.ctx, "SELECT seq,actor,kind,request,body,occurred FROM zonectl.events WHERE seq<=$1 ORDER BY seq", last)
+// pageSize limits the events of one page by their size in the database, where they
+// are compressed. A page is some megabytes as text.
+const pageSize = 256 << 10
+
+// Page returns the next events after one of them, up to the one with the number
+// last. The history of some years does not fit into memory, and whoever reads it
+// slowly must not hold a connection to the database meanwhile.
+func (t *Tx) Page(after, last int64) ([]Event, error) {
+	rows, err := t.Query(t.ctx, `SELECT seq,actor,kind,request,body,occurred FROM (
+ SELECT *,sum(pg_column_size(body)) OVER (ORDER BY seq)-pg_column_size(body) AS before
+ FROM (SELECT * FROM zonectl.events WHERE seq>$1 AND seq<=$2 ORDER BY seq LIMIT 500) next) page
+ WHERE before<$3 ORDER BY seq`, after, last, pageSize)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		e, err := pgx.RowToStructByPos[Event](rows)
-		if err == nil {
-			err = use(e)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return rows.Err()
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
 }
 
 // Evidence handles mixed event schemas. Inventory plans are arrays, while

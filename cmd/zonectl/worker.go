@@ -143,7 +143,7 @@ func (s *Server) forwardExport(ctx context.Context, w http.ResponseWriter, r *ht
 		send(w, 503, "The worker of this site sent no usable export. Look at its log.")
 		return
 	}
-	s.sendExport(r.Context(), w, parts)
+	s.sendExport(w, r, parts)
 }
 
 // answer keeps a handler's reply so that it can be stored.

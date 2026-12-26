@@ -115,6 +115,11 @@ func TestHoldFailsClosed(t *testing.T) {
 			t.Errorf("no %q in %q", want, late.Reasons)
 		}
 	}
+	// Waiting for a cache does not help as long as the authority says the same.
+	s.Answers[2].Status, s.Answers[2].Values = "NOERROR", []string{p.Claim.Address}
+	if late, _ = p.UpdateHold(h, s, time.Unix(1036, 0)); !slices.Contains(late.Reasons, "The resolver still answers printer.lab.test. A with 192.0.2.50, because the authority does.") {
+		t.Errorf("%q", late.Reasons)
+	}
 	s.Answers[0].Status, s.Answers[0].Values, s.Answers[1].Status = "NXDOMAIN", nil, "NXDOMAIN"
 	s.Answers[2] = cached
 	if _, ok := p.UpdateHold(extended, s, time.Unix(1037, 0)); ok {

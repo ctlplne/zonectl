@@ -430,7 +430,8 @@ func TestRenumberRehearsal(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	b.do("netops", "renumber", obj{"Target": "198.18.96.0/25"}, 200, &r)
-	if r.Ready || !strings.Contains(strings.Join(r.Problems, " "), "Site annex serves 198.18.96.0/24, which shares addresses") {
+	// Its records and settings count all the same.
+	if r.Ready || !strings.Contains(strings.Join(r.Problems, " "), "Site annex serves 198.18.96.0/24, which shares addresses") || !strings.Contains(strings.Join(r.Problems, " "), "Site annex has no complete saved data, so its records and settings could not be searched") {
 		t.Fatalf("%+v", r)
 	}
 	annex.Provider.Socket = filepath.Join(t.TempDir(), "gone")

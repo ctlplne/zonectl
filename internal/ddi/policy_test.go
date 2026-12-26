@@ -231,7 +231,7 @@ func TestExplainName(t *testing.T) {
 	base := func() Look {
 		r := policyRules()
 		r.Records = append(r.Records, setting(ForwardType, "lab.test.", "authority 192.0.2.10:5300"), setting(ForwardType, "2.0.192.in-addr.arpa.", "authority 192.0.2.10:5300"))
-		return Look{Scope: r.Scope, Rules: r, Access: true,
+		return Look{Scope: r.Scope, Rules: r, Access: true, Saved: now.Add(-time.Hour),
 			Changes: []RecordChange{{ID: "rec-0001", State: "verified", Requester: "anna", Approver: "ben", Reason: "Phishing", Until: &until, Sets: []SetChange{{Name: "*.ads.example." + policyZone, Type: PolicyType, After: &SetState{60, []string{"block"}}}}}}}
 	}
 	for name, tc := range map[string]struct {
@@ -276,19 +276,19 @@ func TestExplainName(t *testing.T) {
 		"plan agrees": {"web.lab.test.", "A", "", func(l *Look) {
 			l.Resolver, l.Authority = good("192.0.2.80"), good("192.0.2.80")
 			l.Plan = []Assignment{{Address: "192.0.2.7", Name: "other.lab.test."}, {Address: "192.0.2.80", Name: "web.lab.test."}}
-		}, "get: 192.0.2.80", []string{"The address plan says the same."}},
+		}, "get: 192.0.2.80", []string{"The address plan that was saved at 2026-12-25T07:00:00Z says the same."}},
 		"plan disagrees": {"web.lab.test.", "A", "", func(l *Look) {
 			l.Resolver, l.Authority = good("192.0.2.80"), good("192.0.2.80")
 			l.Plan = []Assignment{{Address: "192.0.2.79", Name: "web.lab.test."}}
-		}, "get: 192.0.2.80", []string{"The address plan has 192.0.2.79 for it, so the plan and DNS disagree. Decide with the owner which one is right."}},
+		}, "get: 192.0.2.80", []string{"The address plan that was saved at 2026-12-25T07:00:00Z has 192.0.2.79 for it, so the plan and DNS disagree. Decide with the owner which one is right."}},
 		"plan of an address": {"79.2.0.192.in-addr.arpa.", "PTR", "", func(l *Look) {
 			l.Resolver, l.Authority = none, none
 			l.Plan = []Assignment{{Address: "192.0.2.79", Name: "web.lab.test."}}
-		}, "get: no such name", []string{"The address plan has web.lab.test. for it, so the plan and DNS disagree."}},
+		}, "get: no such name", []string{"The address plan that was saved at 2026-12-25T07:00:00Z has web.lab.test. for it, so the plan and DNS disagree."}},
 		"plan beside a silent resolver": {"web.lab.test.", "A", "", func(l *Look) {
 			l.Resolver, l.Authority = Reply{Problem: "No answer."}, good("192.0.2.80")
 			l.Plan = []Assignment{{Address: "192.0.2.80", Name: "web.lab.test."}}
-		}, "", []string{"The address plan has 192.0.2.80 for it."}},
+		}, "", []string{"The address plan that was saved at 2026-12-25T07:00:00Z has 192.0.2.80 for it."}},
 		"other type": {"web.lab.test.", "MX", "", func(l *Look) {
 			l.Resolver, l.Authority = Reply{Status: "NOERROR", TTL: 9}, Reply{Status: "NOERROR", TTL: 9}
 		}, "get: no record of this type.", []string{"has this name, but no MX record"}},

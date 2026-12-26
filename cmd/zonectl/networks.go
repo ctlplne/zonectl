@@ -180,7 +180,7 @@ func (s *Server) known(last *savedEntry, work *workEntry) int {
 	count := func() int {
 		var more []ddi.Assignment
 		for _, j := range work.jobs {
-			if !slices.Contains([]string{"proposed", "approved", "on-hold", "retired", "cancelled", ddi.Superseded}, j.State) {
+			if slices.Contains(ddi.InService, j.State) {
 				more = append(more, j.Plan.Claim)
 			}
 		}
@@ -730,6 +730,9 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 				blind("The zone " + zone + " of site " + scope.Site + " could not be searched for the old network. " + sentence(unread[zone]))
 			}
 		}
+		if here && ddi.Overlap(scope.Prefix, in.Target) && (scope.Prefix != in.Target || in.To != nil) {
+			problems = append(problems, "Site "+scope.Site+" serves "+scope.Prefix+", which shares addresses with "+in.Target+".")
+		}
 		switch {
 		case here && scope.Prefix == in.Target && in.To == nil:
 			if !mine {
@@ -742,8 +745,6 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 				continue
 			}
 			in.To = &side
-		case here && ddi.Overlap(scope.Prefix, in.Target):
-			problems = append(problems, "Site "+scope.Site+" serves "+scope.Prefix+", which shares addresses with "+in.Target+".")
 		case !mine:
 			hidden++
 		default:
@@ -763,7 +764,7 @@ func (s *Server) renumber(ctx context.Context, w http.ResponseWriter, r *http.Re
 		if s.Remote {
 			notes = append(notes, "The resolver of a remote site is not asked who may use it. Check that it answers "+in.Target+".")
 		} else if in.Allowed, err = s.Provider.Allowed(ctx); err != nil {
-			problems = append(problems, "The resolver did not tell who may ask it. Check its API and try again.")
+			blind("The resolver did not tell who may ask it. Check its API and try again.")
 		}
 	}
 	if zones := s.Provider.MoreNames(); len(zones) > 0 && s.Remote {

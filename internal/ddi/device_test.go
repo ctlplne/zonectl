@@ -15,7 +15,7 @@ func TestExplainDevice(t *testing.T) {
 	const guest, printer, phone = "02:00:00:00:00:99", "02:00:00:00:00:07", "02:00:00:00:00:12"
 	base := func() DeviceLook {
 		r := recordRules(set("41.2.0.192.in-addr.arpa.", "PTR", 60, "guest.lab.test."))
-		return DeviceLook{Scope: r.Scope, Records: r.Records,
+		return DeviceLook{Scope: r.Scope, Records: r.Records, Saved: now.Add(-time.Hour),
 			Job: &Plan{ID: "printer-07-001", Requester: "anna", Reason: "Lobby", Claim: Assignment{Address: "192.0.2.50", Device: printer}},
 			Changes: []RecordChange{{ID: "dhcp-01", State: "verified", Requester: "carl", Approver: "ben", Reason: "More room", Published: func() *time.Time { x := now.Add(-time.Hour); return &x }(),
 				Sets: []SetChange{{Zone: DHCPZone, Name: "pool.dhcp.", Type: DHCPType, After: &SetState{}}, {Zone: DHCPZone, Name: "routers.dhcp.", Type: DHCPType, After: &SetState{}}}}},
@@ -61,11 +61,11 @@ func TestExplainDevice(t *testing.T) {
 		}, []string{"ntp-servers: 192.0.2.5, from the pool 192.0.2.100-192.0.2.149."}},
 		"plan disagrees": {printer, "has 192.0.2.50 until", func(l *DeviceLook) {
 			l.Plan = []Assignment{{Address: "192.0.2.7", Name: "other.lab.test.", Device: "02:00:00:00:00:aa"}, {Address: "192.0.2.45", Name: "printer-07.lab.test.", Device: printer, Owner: "Facilities"}}
-		}, []string{"The address plan has 192.0.2.45 for it, so the plan and the DHCP server disagree. Decide with the owner which one is right. Its owner there is Facilities."}},
-		"plan agrees": {printer, "has 192.0.2.50 until", func(l *DeviceLook) { l.Plan = []Assignment{{Address: "192.0.2.50", Device: printer}} }, []string{"The address plan has the same address for it."}},
+		}, []string{"The address plan that was saved at 2026-12-25T07:00:00Z has 192.0.2.45 for it, so the plan and the DHCP server disagree. Decide with the owner which one is right. Its owner there is Facilities."}},
+		"plan agrees": {printer, "has 192.0.2.50 until", func(l *DeviceLook) { l.Plan = []Assignment{{Address: "192.0.2.50", Device: printer}} }, []string{"The address plan that was saved at 2026-12-25T07:00:00Z has the same address for it."}},
 		"plan has another device": {phone, "It moves to 192.0.2.60", func(l *DeviceLook) {
 			l.Plan = []Assignment{{Address: "192.0.2.60", Name: "door.lab.test.", Device: "02:00:00:00:00:aa"}}
-		}, []string{"The address plan has 192.0.2.60 for another device, door.lab.test. 02:00:00:00:00:aa."}},
+		}, []string{"The address plan that was saved at 2026-12-25T07:00:00Z has 192.0.2.60 for another device, door.lab.test. 02:00:00:00:00:aa."}},
 		"a zone is silent": {guest, "has 192.0.2.101", func(l *DeviceLook) { l.Partly = "example.com." }, []string{"More names can stand in example.com., which cannot be read now."}},
 	} {
 		l := base()

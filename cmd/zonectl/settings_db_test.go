@@ -129,6 +129,21 @@ func TestDHCPSettingsLifecycle(t *testing.T) {
             "name": "ntp-servers"`) || strings.Contains(out["REVIEW.txt"], "ntp-servers") {
 		t.Error(out["kea-dhcp4.json"], out["REVIEW.txt"])
 	}
+	// An option that every device gets unasked is more than its data.
+	always := func(on bool) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, x := range b.kea["Dhcp4"].(map[string]any)["subnet4"].([]any)[0].(map[string]any)["option-data"].([]any) {
+			if o := x.(map[string]any); o["name"] == "ntp-servers" && on {
+				o["always-send"] = true
+			} else {
+				delete(o, "always-send")
+			}
+		}
+	}
+	always(true)
+	contains(t, b.leaving()["REVIEW.txt"], "The option ntp-servers stands in kea-dhcp4.json, but not completely: the server sends it to devices that do not ask for it as well (always-send).")
+	always(false)
 	if until := time.Until(*c.CacheUntil); until < 7*time.Hour || until > 8*time.Hour+time.Minute {
 		t.Error("devices can keep the older settings for", until)
 	}

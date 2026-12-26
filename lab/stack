@@ -275,7 +275,11 @@ cat >/opt/wrong/leases/cp <<'END'
 case "$1" in */kea-leases4.csv) echo 'No space left on device' >&2; exit 1 ;; esac
 exec /usr/bin/cp "$@"
 END
-printf '#!/bin/sh\necho PGDMP\n' >/opt/wrong/history/pg_dump
+# Only the very end is missing, so the list of contents looks complete.
+cat >/opt/wrong/history/pg_dump <<'END'
+#!/bin/sh
+/usr/bin/pg_dump "$@" >/tmp/whole.dump && head -c "$(( $(stat -c %s /tmp/whole.dump) - 500 ))" /tmp/whole.dump
+END
 cat >/opt/wrong/zones/sqlite3 <<'END'
 #!/bin/sh
 case "$2" in .backup*) f=${2#*"'"}; echo half >"${f%"'"}" ;; *) exec /usr/bin/sqlite3 "$@" ;; esac

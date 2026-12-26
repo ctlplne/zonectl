@@ -12,7 +12,6 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -145,6 +144,12 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		}
 		settings := s.Provider.Settings(ctx)
 		bundle.Settings = settings.Records
+		for i, r := range bundle.Settings {
+			// The data alone would let another server do something else.
+			if why := settings.DHCP.Special[ddi.OptionName(r)]; why != "" && r.Policy == "" {
+				bundle.Settings[i].Policy = why
+			}
+		}
 		for _, typ := range slices.Sorted(maps.Keys(settings.Problems)) {
 			what := map[string]string{ddi.AccessType: "The list of who may ask the resolver", ddi.ForwardType: "The list of servers that the resolver asks", ddi.DHCPType: "The own options of the subnet"}[typ]
 			bundle.Exceptions = append(bundle.Exceptions, what+" could not be read and is missing here. "+sentence(settings.Problems[typ]))
@@ -152,7 +157,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 		if s.Provider.Access == nil {
 			bundle.Exceptions = append(bundle.Exceptions, "This site has no access to the settings of its resolver. Which networks may ask it and which servers it asks is not exported.")
 		}
-		plain := ddi.PlainOptions(settings.Records)
+		plain := ddi.PlainOptions(bundle.Settings)
 		for _, x := range snap.Network.Unread {
 			if _, there := plain[strings.TrimPrefix(x, "option ")]; !there {
 				bundle.Exceptions = append(bundle.Exceptions, snap.DHCPSource()+" has a setting whose value is not exported: "+x)
@@ -215,7 +220,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 
 // sendExport sends the parts of a bundle with its events. A part that this version
 // does not know comes from a newer worker and stays.
-func (s *Server) sendExport(ctx context.Context, w http.ResponseWriter, parts map[string]json.RawMessage) {
+func (s *Server) sendExport(w http.ResponseWriter, r *http.Request, parts map[string]json.RawMessage) {
 	var last int64
 	err := json.Unmarshal(parts["Last"], &last)
 	if parts["Last"] == nil {
@@ -223,7 +228,7 @@ func (s *Server) sendExport(ctx context.Context, w http.ResponseWriter, parts ma
 	}
 	delete(parts, "Last")
 	if err == nil {
-		err = s.long(w, func(out io.Writer) error {
+		err = s.long(w, r, func(out io.Writer) error {
 			between := "{"
 			for _, name := range slices.Sorted(maps.Keys(parts)) {
 				key, err := json.Marshal(name)
@@ -235,7 +240,7 @@ func (s *Server) sendExport(ctx context.Context, w http.ResponseWriter, parts ma
 				}
 				between = ","
 				if name == "History" && last > 0 {
-					if err := s.events(ctx, out, last); err != nil {
+					if err := s.events(r.Context(), out, last); err != nil {
 						return err
 					}
 				} else if _, err := out.Write(parts[name]); err != nil {
@@ -251,9 +256,9 @@ func (s *Server) sendExport(ctx context.Context, w http.ResponseWriter, parts ma
 	}
 }
 
-func (s *Server) sendHistory(ctx context.Context, w http.ResponseWriter) {
-	if err := s.long(w, func(out io.Writer) error {
-		if err := s.events(ctx, out, math.MaxInt64); err != nil {
+func (s *Server) sendHistory(w http.ResponseWriter, r *http.Request) {
+	if err := s.long(w, r, func(out io.Writer) error {
+		if err := s.events(r.Context(), out, 0); err != nil {
 			return err
 		}
 		_, err := io.WriteString(out, "\n")
@@ -263,30 +268,46 @@ func (s *Server) sendHistory(ctx context.Context, w http.ResponseWriter) {
 	}
 }
 
-// events writes the history of a site as a list, up to one event.
+// events writes the history of a site as a list, up to one event, or to the last
+// one if that is 0. Nothing ever changes in a history, so it can be read in parts.
 func (s *Server) events(ctx context.Context, w io.Writer, last int64) error {
 	ctx, cancel := context.WithTimeout(ctx, longTime)
 	defer cancel()
 	between := "["
-	err := s.DB.Do(ctx, false, func(t *store.Tx) error {
-		return t.Each(last, func(e store.Event) error {
+	for after := int64(0); ; {
+		var page []store.Event
+		if err := s.DB.Do(ctx, false, func(t *store.Tx) (err error) {
+			if last == 0 {
+				if last, err = t.LastSeq(); err != nil {
+					return err
+				}
+			}
+			page, err = t.Page(after, last)
+			return err
+		}); err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, e := range page {
 			raw, err := json.Marshal(e)
-			if err == nil {
-				_, err = fmt.Fprintf(w, "%s%s", between, raw)
+			if err != nil {
+				return err
+			}
+			if _, err = fmt.Fprintf(w, "%s%s", between, raw); err != nil {
+				return err
 			}
 			between = ","
-			return err
-		})
-	})
-	if err != nil {
-		return err
+		}
+		after = page[len(page)-1].Seq
 	}
 	if between == "[" {
 		between = "[]"
 	} else {
 		between = "]"
 	}
-	_, err = io.WriteString(w, between)
+	_, err := io.WriteString(w, between)
 	return err
 }
 
@@ -299,8 +320,11 @@ const (
 
 // long sends an answer while it grows. If that fails before anything has left,
 // the caller can still say why. After that the connection breaks off, so that
-// nobody takes a part for the whole.
-func (s *Server) long(w http.ResponseWriter, write func(io.Writer) error) error {
+// nobody takes a part for the whole. Other requests of the site go on meanwhile.
+func (s *Server) long(w http.ResponseWriter, r *http.Request, write func(io.Writer) error) error {
+	if t, _ := r.Context().Value(turnKey{}).(*turn); t != nil {
+		t.leave()
+	}
 	sent := &begun{to: w}
 	out := bufio.NewWriterSize(sent, 64<<10)
 	err := write(out)

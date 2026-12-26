@@ -142,8 +142,10 @@ func TestResolverGetsFiles(t *testing.T) {
 	}
 	special := set(ddi.DHCPType, "time-servers.dhcp.", "192.0.2.7")
 	special.Policy = "only some devices get it"
-	b.Settings = append(b.Settings, special)
-	b.Inventory.Network.Unread = []string{"option ntp-servers", "option time-servers for class phones", "option time-servers"}
+	custom, always, pool := set(ddi.DHCPType, "door-code.dhcp.", "17"), set(ddi.DHCPType, "domain-name-servers.dhcp.", "192.0.2.10"), set(ddi.DHCPType, "pool.dhcp.", "192.0.2.100 - 192.0.2.149")
+	custom.Policy, always.Policy, pool.Policy = "it needs its definition from option-def of the server", "the server sends it to devices that do not ask for it as well (always-send)", "one of them has settings of its own"
+	b.Settings = append(b.Settings, special, custom, always, pool)
+	b.Inventory.Network.Unread = []string{"option ntp-servers", "option time-servers for class phones", "option time-servers", "option door-code"}
 	b.Policy = "policy.test."
 	b.Zones = []ddi.Record{{Zone: b.Policy, Name: b.Policy, Type: "SOA", TTL: 60, Values: []string{"ns.lab.test. h.lab.test. 1 3600 600 86400 20"}}, {Zone: b.Policy, Name: b.Policy, Type: "NS", TTL: 60, Values: []string{"ns.lab.test."}},
 		{Zone: b.Policy, Name: "*.ads.example.policy.test.", Type: "CNAME", TTL: 60, Values: []string{"."}}, {Zone: b.Policy, Name: "32.66.2.0.192.rpz-ip.policy.test.", Type: "CNAME", TTL: 60, Values: []string{"rpz-passthru."}}}
@@ -163,16 +165,19 @@ func TestResolverGetsFiles(t *testing.T) {
 		t.Error(zone)
 	}
 	kea, review := string(out["kea-dhcp4.json"]), string(out["REVIEW.txt"])
-	if !strings.Contains(kea, "192.0.2.5, 192.0.2.6") || strings.Contains(kea, "older.test") || strings.Contains(kea, "3600") || strings.Contains(kea, "192.0.2.7") {
+	if !strings.Contains(kea, "192.0.2.5, 192.0.2.6") || strings.Contains(kea, "older.test") || strings.Contains(kea, "3600") || strings.Contains(kea, "192.0.2.7") || strings.Contains(kea, "door-code") {
 		t.Error(kea)
 	}
-	for _, want := range []string{`The network "192.0.2.0/24\nwebserver=yes" cannot be written`, `The servers for "evil.example.\n+." cannot be written`, `The servers for "odd.example." cannot`, "Load it as a response policy zone (RPZ)", "kea-dhcp4.json: option time-servers for class phones", "kea-dhcp4.json: option time-servers\n"} {
+	for _, want := range []string{`The network "192.0.2.0/24\nwebserver=yes" cannot be written`, `The servers for "evil.example.\n+." cannot be written`, `The servers for "odd.example." cannot`, "Load it as a response policy zone (RPZ)", "kea-dhcp4.json: option time-servers for class phones",
+		"The option time-servers is not in kea-dhcp4.json: only some devices get it. Its data was: 192.0.2.7\n",
+		"The option door-code is not in kea-dhcp4.json: it needs its definition from option-def of the server. Its data was: 17\n",
+		"The option domain-name-servers stands in kea-dhcp4.json, but not completely: the server sends it to devices that do not ask for it as well (always-send).\n"} {
 		if !strings.Contains(review, want) {
 			t.Error("review lacks", want, review)
 		}
 	}
-	if strings.Contains(review, "ntp-servers") {
-		t.Error("an option is called missing, although the file has it")
+	if strings.Contains(review, "ntp-servers") || strings.Contains(review, "The option pool") || strings.Contains(review, "json: option door-code") {
+		t.Error("something is called missing twice, or although the file has it", review)
 	}
 }
 

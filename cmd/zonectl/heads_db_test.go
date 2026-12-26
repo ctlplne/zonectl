@@ -115,4 +115,10 @@ func TestHeadsAndCachesStayInScope(t *testing.T) {
 		}
 		see(0, 5, n+1)
 	}
+	// One that stopped before its records does not.
+	w = propose(0, "red-change-9", "192.0.2.59", "02:00:00:00:00:59")
+	if err := servers[0].DB.Do(ctx, true, func(tx *store.Tx) error { return tx.Transition(&w, "ops", "reserving") }); err != nil {
+		t.Fatal(err)
+	}
+	see(0, 5, 3)
 }
