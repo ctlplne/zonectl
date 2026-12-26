@@ -32,7 +32,7 @@ class LoadReport(unittest.TestCase):
                         data[path].update(answers=seconds*rate, per_second=rate)
                     data.update(dns=dns, dhcp=dhcp, clients=40)
                 else:
-                    data.update(readers=10 if phase=='long' else 20,
+                    data.update(checked_responses=True, elapsed_ns=seconds*10**9, readers=10 if phase=='long' else 20,
                                 pause_ns=500000000 if phase=='long' else 100000000)
                 data.update(begin='2026-01-01T00:00:00Z', seconds=seconds)
                 (self.root / f'{kind}-{phase}.json').write_text(json.dumps(data))
@@ -62,6 +62,9 @@ class LoadReport(unittest.TestCase):
     def test_incomplete_or_failed_measurements(self):
         for phase, change in [
             ('http-busy', lambda d: d.pop('find')),
+            ('http-busy', lambda d: d.pop('checked_responses')),
+            ('http-silent', lambda d: d.update(checked_responses=1)),
+            ('http-long', lambda d: d.update(elapsed_ns=3599999999999)),
             ('http-long', lambda d: d.update(readers=20)),
             ('http-long', lambda d: d.update(pause_ns=100000000)),
             ('wire-long', lambda d: d.update(dns=400)),

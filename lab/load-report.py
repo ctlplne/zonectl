@@ -28,6 +28,10 @@ def read(name):
         expected = dict(dns=100, dhcp=10, clients=40) if phase == 'long' else dict(dns=400, dhcp=40, clients=40)
     else:
         expected = dict(readers=10, pause_ns=500000000) if phase == 'long' else dict(readers=20, pause_ns=100000000)
+        if data.get('checked_responses') is not True:
+            sys.exit(f'{name}: no evidence of checking response contents')
+        if type(data.get('elapsed_ns')) is not int or data['elapsed_ns'] < seconds*10**9:
+            sys.exit(f'{name}: incomplete reader duration')
     if any(type(data.get(k)) is not int or data[k] != v for k, v in expected.items()):
         sys.exit(f'{name}: expected workload {expected}')
     if type(data.get('seconds')) is not int or data['seconds'] != seconds:

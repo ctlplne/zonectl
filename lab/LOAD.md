@@ -65,6 +65,8 @@ During each short phase the generator sends 200 questions per second to each DNS
 
 The client checks the expected A, PTR and TXT values. It checks each offered address against the pool, each acknowledgement against the requested address, and the device and server identifiers in each reply. An incorrect answer fails the run even if it arrived on time. Only unanswered questions count toward the loss allowance. The one-hour phase requires zero errors.
 
+Reader latency includes checking the response body. A successful HTTP status alone cannot establish that a site was readable. Readers check the saved plotter and subnet, matches for the plotter and its actual address, change revisions and states, freeze and schedule lists, site summary and readability metric. These checks use the single-site lab fixture. They allow a saved observation to age. The report requires the response checks and the measured reader duration in each phase. Older runs lack this evidence. Keep them with the version that produced them.
+
 Keep the files under `build/load` for replay before starting another measurement. Run `python3 -B lab/load-report.py build/load 60` to check the full run again. Missing measurements and phase durations that disagree with the requested run fail the check. Shorter runs are rehearsals. The checks for all 64 sites and one long history run separately with `make scale-test`.
 
 ## What this does not show

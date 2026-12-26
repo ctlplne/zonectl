@@ -45,8 +45,11 @@ func main() {
 		result["dns"], result["dhcp"], result["clients"] = x.dns, x.dhcp, x.clients
 	case api:
 		result["readers"], result["pause_ns"] = x.readers, x.pause.Nanoseconds()
+		result["checked_responses"] = true
 	}
-	for name, t := range work.run(begin.Add(time.Duration(seconds) * time.Second)) {
+	timers := work.run(begin.Add(time.Duration(seconds) * time.Second))
+	result["elapsed_ns"] = time.Since(begin).Nanoseconds()
+	for name, t := range timers {
 		result[name] = t.summary(seconds)
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
@@ -432,11 +435,7 @@ func (a api) run(until time.Time) map[string]*timer {
 					time.Sleep(a.pause)
 					continue
 				}
-				_, err = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				if err == nil && resp.StatusCode != 200 {
-					err = fmt.Errorf("HTTP %d", resp.StatusCode)
-				}
+				err = checkResponse(name, resp)
 				out[name].add(time.Since(begin), err)
 				time.Sleep(a.pause)
 			}
@@ -444,4 +443,87 @@ func (a api) run(until time.Time) map[string]*timer {
 	}
 	wait.Wait()
 	return out
+}
+
+// These invariants hold throughout this one-site workload, including before
+// the first publication and after all hundred. A site-level read error may
+// appear inside a successful HTTP response. Never log response bodies.
+func checkResponse(name string, resp *http.Response) error {
+	defer resp.Body.Close()
+	const limit = 8 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return errors.New("incomplete API response")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if len(body) > limit || !expectedAPI(name, body) {
+		return errors.New("unexpected API response")
+	}
+	return nil
+}
+
+func expectedAPI(name string, body []byte) bool {
+	const prefix = "192.0.2.0/24"
+	const plotter = "plotter.lab.test."
+	type entry struct{ Name, Address string }
+	switch name {
+	case "inventory":
+		var r struct {
+			Snapshot struct {
+				Scope struct{ Prefix string }
+				Plan  []entry
+			}
+		}
+		return json.Unmarshal(body, &r) == nil && r.Snapshot.Scope.Prefix == prefix && slices.ContainsFunc(r.Snapshot.Plan, func(e entry) bool { return e.Name == plotter })
+	case "changes":
+		type job struct{ Revision, State string }
+		var jobs []job
+		return json.Unmarshal(body, &jobs) == nil && jobs != nil &&
+			!slices.ContainsFunc(jobs, func(j job) bool { return j.State == "" || j.Revision == "" })
+	case "windows":
+		var r struct {
+			Now                time.Time
+			Active             json.RawMessage
+			Freezes, Schedules []json.RawMessage
+		}
+		return json.Unmarshal(body, &r) == nil && !r.Now.IsZero() && r.Active != nil && r.Freezes != nil && r.Schedules != nil
+	case "search":
+		var r struct {
+			Matches int
+			Entries []entry
+		}
+		return json.Unmarshal(body, &r) == nil && r.Matches > 0 && slices.ContainsFunc(r.Entries, func(e entry) bool { return e.Name == plotter })
+	case "overview", "find":
+		var sites []struct {
+			Prefix           string
+			Problem          *string
+			Devices, Matches int
+			Entries          []entry
+		}
+		if json.Unmarshal(body, &sites) != nil || len(sites) != 1 {
+			return false
+		}
+		s := sites[0]
+		if s.Prefix != prefix || s.Problem == nil || *s.Problem != "" {
+			return false
+		}
+		if name == "overview" {
+			return s.Devices > 0
+		}
+		return s.Matches > 0 && slices.ContainsFunc(s.Entries, func(e entry) bool { return e.Address == "192.0.2.46" })
+	case "metrics":
+		readable := 0
+		for line := range strings.SplitSeq(string(body), "\n") {
+			if strings.HasPrefix(line, "zonectl_site_readable{") {
+				if line != `zonectl_site_readable{tenant="demo",site="bench",view="internal"} 1` {
+					return false
+				}
+				readable++
+			}
+		}
+		return readable == 1
+	}
+	return false
 }
