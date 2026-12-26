@@ -2174,6 +2174,7 @@ components:
             required: [Snapshot, Findings, Repairs]
             properties:
               Snapshot: {$ref: '#/components/schemas/Snapshot'}
+              Checked: {type: string, format: date-time, description: Time the server evaluated these findings. A later check can flag expired observations without refreshing the providers.}
               Repairs:
                 type: array
                 maxItems: 101

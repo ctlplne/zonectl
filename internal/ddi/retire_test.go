@@ -107,6 +107,13 @@ func TestHoldFailsClosed(t *testing.T) {
 	if want := "The resolver still remembers printer.lab.test. A 192.0.2.50. Wait until this ends in its cache."; !slices.Contains(extended.Reasons, want) {
 		t.Errorf("no %q in %q", want, extended.Reasons)
 	}
+	reverse := s.Answers[3]
+	s.Answers[3].Status, s.Answers[3].Values = "NOERROR", []string{p.Claim.Name}
+	reason, ready := p.UpdateHold(h, s, time.Unix(1036, 0))
+	if ready || !slices.Contains(reason.Reasons, "The resolver still remembers 50.2.0.192.in-addr.arpa. PTR printer.lab.test. Wait until this ends in its cache.") {
+		t.Errorf("ambiguous reverse warning: %q", reason.Reasons)
+	}
+	s.Answers[3] = reverse
 	s.Answers[0].Status, s.Answers[0].Values = "NOERROR", []string{p.Claim.Address}
 	s.Answers[1].Status = "SERVFAIL"
 	late, _ := p.UpdateHold(h, s, time.Unix(1036, 0))

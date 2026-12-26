@@ -79,6 +79,23 @@ async function run(){
  }
  const twice=control=>control.evaluate(b=>{b.click();b.click()})
  try{
+  const counted=server('operator',{work:[change('dev-3','on-hold')]})
+  const checked=counted.answers.inventory()
+  checked.Checked='2026-12-26T06:53:22Z'
+  checked.Findings=[{Source:'Kea',Problem:'Unavailable or expired. ',Action:'Refresh.'},{Source:'DNS',Problem:'No PTR observed',Action:'Compare.'}]
+  counted.answers.inventory=()=>checked
+  counted.answers.release=()=>({State:'on-hold'})
+  await test('the overview dates its saved count and the comparison explains expired readings',counted,async(page,{message})=>{
+   assert.match(await page.locator('#estate-sites').textContent(),/Findings when saved/)
+   const note=await page.locator('#findings-note').textContent()
+   assert.match(note,/2 findings at last check/)
+   assert.match(note,/2026-12-26T06:53:22Z/)
+   assert.match(note,/1 .*expired/)
+   await page.locator('#change-dev-3 > summary').click()
+   await page.getByRole('button',{name:'Check and release if safe',exact:true}).click()
+   await message(/on-hold.*still held/)
+  })
+
   const slow=server('approver')
   Object.assign(slow.user,{Views:true,Validation:true,Networks:true,IPv6:true,Signing:true,Tickets:true})
   Object.assign(slow.answers,{views:()=>sleep(4000,[{Name:'office',Owner:'late.lab.test.',Expected:'192.0.2.9',Authority:{Values:['192.0.2.9'],TTL:30,Status:'NOERROR',Source:slow.source('authority')},Resolver:{Values:['192.0.2.9'],TTL:30,Status:'NOERROR',Source:slow.source('resolver')},Explanation:'Both agree.'}]),validation:()=>refuse(503,'The resolver is silent.'),networks:()=>refuse(503,'The network plan cannot be read.'),
@@ -113,6 +130,7 @@ async function run(){
    assert.equal(await page.locator('#message').getAttribute('aria-live'),'polite')
    // A download is what the server sent, to the last digit.
    const [file]=await Promise.all([page.waitForEvent('download'),page.getByRole('button',{name:'Export history'}).click()])
+   await message(/Download started for zonectl-history.json/)
    assert.equal(readFileSync(await file.path(),'utf8'),'[{"Seq":9007199254740993}]')
   })
 

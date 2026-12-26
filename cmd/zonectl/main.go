@@ -74,6 +74,7 @@ type Report struct {
 	Snapshot ddi.Snapshot
 	Findings []ddi.Finding
 	Repairs  []ddi.Repair
+	Checked  time.Time
 }
 
 // identifier names what a request must supply for the device.
@@ -85,8 +86,8 @@ func identifier(s ddi.Scope) string {
 }
 
 func report(s ddi.Snapshot) Report {
-	now := time.Now()
-	return Report{s, s.Findings(now), s.Repairs(now)}
+	now := time.Now().UTC()
+	return Report{Snapshot: s, Findings: s.Findings(now), Repairs: s.Repairs(now), Checked: now}
 }
 func send(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")

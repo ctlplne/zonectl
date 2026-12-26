@@ -9,7 +9,7 @@ type OptionSet = Record<string,string>
 type PolicyClass = {Name:string,Options:OptionSet}
 type KeaStatus={Member:string,Partner:string,Mode:string,Role:string,State:string,LastState:string,InTouch:boolean,Serves?:string[]|null}
 type KeaNetwork={DDNS?:boolean,HA?:KeaStatus,Leases:Lease[]|null,Relays?:string[],Options?:OptionSet,Classes?:PolicyClass[],Restricts?:string[]}
-type InventoryReport = {Snapshot:{Sampled?:number,DNS?:string,DHCPServer?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Updates?:boolean,Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
+type InventoryReport = {Checked?:string,Snapshot:{Sampled?:number,DNS?:string,DHCPServer?:string,ZoneUpdates?:boolean,Replication?:Replication,Scope:Record<string,string>,Plan:Assignment[],Sources:Source[],Network:KeaNetwork,Peer?:{Updates?:boolean,Source:Source,Network:KeaNetwork},Answers:Answer[]},Findings:Finding[],Repairs:Repair[]}
 const el = (id:string)=>document.getElementById(id)!
 const input = (id:string)=>el(id) as HTMLInputElement
 let token = ''
@@ -253,11 +253,19 @@ let drawnPhase=''
 const rawPanel=el('raw').parentElement as HTMLDetailsElement
 function drawRaw(){if(current&&rawPanel.open)put('raw',JSON.stringify(current.Snapshot,null,2))}
 rawPanel.ontoggle=drawRaw
+function findingCount(report:InventoryReport){
+ const count=report.Findings.length
+ const unavailable=report.Findings.filter(f=>f.Problem.startsWith('Unavailable or expired.')||f.Problem==='Answer unavailable or expired').length
+ const checked=report.Checked?' ('+report.Checked+')':''
+ const reminder=unavailable?' '+unavailable+(unavailable===1?' concerns an unavailable or expired observation.':' concern unavailable or expired observations.')+' Compare the plan again for current data.':''
+ return count+(count===1?' finding':' findings')+' at last check'+checked+'.'+reminder
+}
 function render(){
  if(!current)return
  drawnPhase=phase()
  if(views.length)drawViews()
  const {Snapshot:s,Findings:issues}=current
+ put('findings-note',findingCount(current)+' Overview counts findings when observations were saved. An export checks DNS and DHCP again against the saved plan.')
  const site=s.Scope,dhcp=s.DHCPServer??'Kea'
  el('scope').textContent=[site.Tenant,site.Site,site.View,site.Prefix].join(' / ')
  drawRaw()
@@ -407,9 +415,7 @@ async function loadInventoryReport(path='inventory',body?:BodyInit){
    el('mode').textContent=path==='preview'?'Preview only. No changes saved.':'Read-only comparison. Missing observations do not establish availability.'
    // What this person did meanwhile is more important.
    if(said!==before)return
-   // An expired observation is a finding too, so the number grows with time.
-   const old=report.Findings.filter(f=>f.Problem.includes('expired')).length
-   message((path==='refresh'||path==='plan'?'Observations saved. ':'')+(report.Snapshot.Plan?.length?report.Findings.length+' findings at last check.'+(old?' '+old+' of them only say that an observation has expired. Compare the plan again for current ones.':''):'No plan yet. Preview a CSV file to compare it with the connected services.'))
+   message((path==='refresh'||path==='plan'?'Observations saved. ':'')+(report.Snapshot.Plan?.length?findingCount(report):'No plan yet. Preview a CSV file to compare it with the connected services.'))
   })
   return true
  }catch(e){
@@ -514,7 +520,7 @@ async function drawEstate(){
  el('find-form').hidden=one
  el('estate-work').replaceChildren()
  const age=(s:Summary)=>s.Problem||(s.Saved?s.Saved+(s.Current?'\nCurrent':'\nExpired'):'Never saved')
- table('estate-sites',['Site','Your role','Last saved','Devices','Findings','Next step','Open'],
+ table('estate-sites',['Site','Your role','Last saved','Devices','Findings when saved','Next step','Open'],
   list.map(s=>[s.Site+'\n'+s.Prefix+' '+s.View,s.Role,age(s),s.Problem?'Unknown':s.Devices+(s.Held?' and '+s.Held+' held':''),s.Problem?'Unknown':String(s.Findings),(s.Frozen?s.Frozen+'\n':'')+s.Next,'']))
  openButtons('estate-sites',list)
  const work=list.flatMap(s=>s.Attention.map(a=>({s,a})))
@@ -669,7 +675,12 @@ el('netbox-save').onclick=()=>once(el('netbox-save'),async()=>{
 el('reload').onclick=()=>once(el('reload'),()=>loadInventoryReport())
 input('search').oninput=drawPlan
 // The file holds exactly what the server sent, so every number and checksum stays right.
-const download=(path:string)=>once(el(path),async()=>save('zonectl-'+path+'.json','application/json',(await ask(path,undefined,longPatience)).raw))
+const download=(path:string)=>once(el(path),async()=>{
+ const file='zonectl-'+path+'.json',before=said
+ const result=await ask(path,undefined,longPatience)
+ save(file,'application/json',result.raw)
+ if(said===before)message('Download started for '+file+'. Check your browser for the saved file.')
+})
 el('history').onclick=()=>download('history')
 el('export').onclick=()=>download('export')
 el('observer').onsubmit=e=>{
@@ -720,7 +731,7 @@ el('request').onsubmit=e=>{
   await api('request',JSON.stringify({ID:requestID,Request:Object.fromEntries(new FormData(form))}))
   requestID=crypto.randomUUID()
   form.reset()
-  return 'Claim held. A second operator must approve the displayed revision.'
+  return 'Claim held. A different person with the approver role must approve this revision.'
  })
 }
 type BulkReport={Batch:string,Revision:string,Rows:{ID:string,Name:string,Device:string,Address:string,State:string,Revision:string,Problem:string}[],Counts:Record<string,number>,Next:string}
@@ -1750,7 +1761,11 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
    const why=[...(h.Reasons??[]),...(h.Notes??[])]
    times.append(summary,...(why.length?[lines(why)]:[]))
   }).catch(e=>{if(!(e instanceof Stale))times.textContent='The times of the hold cannot be read. '+words(e)})
-  if(actionRole==='operator')offer('Check for safe release','release',moved)
+  if(actionRole==='operator')offer('Check and release if safe','release',next=>{
+   if(next==='retired')return moved(next)+'. Address released. Reuse requires a new request.'
+   if(next==='on-hold')return moved(next)+'. Address still held. Review the deadlines and remaining checks.'
+   return moved(next)
+  })
  }
  const planned=windows?.Schedules.find(s=>s.ID===p.ID&&s.Revision===Revision&&openSchedule(s))
  if(planned&&['operator','approver'].includes(actionRole??''))offer('Cancel schedule','unschedule',()=>'Schedule cancelled.',['Reason to cancel the schedule','unschedule'])

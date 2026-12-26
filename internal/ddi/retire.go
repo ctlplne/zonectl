@@ -295,15 +295,16 @@ func (p Plan) UpdateHold(h Hold, s Snapshot, now time.Time) (Hold, bool) {
 				return a.Source.System == "authority" && a.Name == ans.Name && a.Type == ans.Type && ours(a)
 			})
 			from := "The " + ans.Source.System + " "
+			values := strings.TrimSuffix(strings.Join(ans.Values, ", "), ".")
 			switch {
 			case !valid:
 				block(from + "gave no usable answer for " + ans.Name + " " + ans.Type + ". Check it, and then check again here.")
 			case ans.Source.System == "resolver" && !published:
-				block(from + "still remembers " + ans.Name + " " + ans.Type + " " + strings.Join(ans.Values, ", ") + ". Wait until this ends in its cache.")
+				block(from + "still remembers " + ans.Name + " " + ans.Type + " " + values + ". Wait until this ends in its cache.")
 			case ans.Source.System == "resolver":
 				block(from + "still answers " + ans.Name + " " + ans.Type + " with " + strings.Join(ans.Values, ", ") + ", because the authority does.")
 			default:
-				block(from + "still answers " + ans.Name + " " + ans.Type + " with " + strings.Join(ans.Values, ", ") + ". Check who publishes it.")
+				block(from + "still answers " + ans.Name + " " + ans.Type + " with " + values + ". Check who publishes it.")
 			}
 			if ans.Source.Fresh(now) && ans.Source.System == "resolver" && len(ans.Values) > 0 {
 				h.CacheUntil = max(h.CacheUntil, ans.Source.Observed.Unix()+int64(ans.TTL))

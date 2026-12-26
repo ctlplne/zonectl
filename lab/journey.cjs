@@ -101,7 +101,7 @@ async function run(){
     await msg(/on-hold/)
     const panel=await expand('07','on-hold')
     await panel.filter({hasText:/Cache deadline.*Earliest release[\s\S]*Wait until the earliest release time/}).waitFor()
-    await button('Check for safe release').click()
+    await button('Check and release if safe').click()
     await panel.locator('summary').first().waitFor()
     await panel.locator('p').filter({hasText:/Cache deadline.*Earliest release/}).waitFor({state:'attached'})
     await panel.getByRole('listitem',{includeHidden:true}).filter({hasText:'Wait until the earliest release time'}).waitFor({state:'attached'})
@@ -112,7 +112,7 @@ async function run(){
     for(let i=0;i<30;i++){
      await expand('07','on-hold')
      const response=page.waitForResponse(r=>r.url().endsWith('/v1/release'))
-     await button('Check for safe release').click()
+     await button('Check and release if safe').click()
      const status=(await (await response).json()).State
      if(status==='retired'){await msg(/ · retired/);break}
      assert.equal(status,'on-hold')

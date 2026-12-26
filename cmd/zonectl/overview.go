@@ -163,7 +163,7 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 		return out
 	}
 	snap := last.snap
-	saved := snap.Sources[0].Observed
+	saved := last.observed
 	out.Saved = &saved
 	out.Current = snap.Complete(now)
 	out.Devices = s.known(last, work)
