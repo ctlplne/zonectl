@@ -103,8 +103,21 @@ function Read-Zone($name) {
         }
         $stamp = $r.Timestamp
         if ($null -eq $stamp) { $stamp = '0' } else { $stamp = Moment $stamp }
-        $records.Add('{"Name":' + (Text $r.HostName) + ',"Type":' + (Text $type) + ',"TTL":' + $ttl +
-            ',"Stamp":' + $stamp + ',"Data":' + (Read-Data $type $r.RecordData) + '}')
+        # Most entries in a large zone are addresses. A typed IP address
+        # prints only JSON-safe address characters. Avoid several PowerShell
+        # function calls per entry, keeping the general encoder for strings.
+        if ($type -eq 'A' -and $r.RecordData.IPv4Address -is [Net.IPAddress]) {
+            $kind = '"A"'
+            $data = '["' + $r.RecordData.IPv4Address.ToString() + '"]'
+        } elseif ($type -eq 'AAAA' -and $r.RecordData.IPv6Address -is [Net.IPAddress]) {
+            $kind = '"AAAA"'
+            $data = '["' + $r.RecordData.IPv6Address.ToString() + '"]'
+        } else {
+            $kind = Text $type
+            $data = Read-Data $type $r.RecordData
+        }
+        $records.Add('{"Name":' + (Text $r.HostName) + ',"Type":' + $kind + ',"TTL":' + $ttl +
+            ',"Stamp":' + $stamp + ',"Data":' + $data + '}')
     }
     return '{"Name":' + (Text $name) + ',"Type":' + (Text $zone.ZoneType) + ',"Integrated":' + (Flag $zone.IsDsIntegrated) +
         ',"Signed":' + (Flag $zone.IsSigned) + ',"Paused":' + (Flag $zone.IsPaused) + ',"Shutdown":' + (Flag $zone.IsShutdown) +

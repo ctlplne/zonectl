@@ -10,9 +10,17 @@ script=internal/provider/windows/zonectl-read.ps1
 kept=internal/provider/testdata/windows-answer.json
 work=$(mktemp -d build/powershell-XXXXXX)
 trap 'rm -r "${work:?}"' EXIT
+# Send only the three synthetic test inputs. The guest needs no shared host
+# directory. The PowerShell image includes the .NET tar reader but no tar CLI.
+COPYFILE_DISABLE=1 tar -cf "$work/inputs.tar" -C "$PWD/internal/provider/windows" zonectl-read.ps1 \
+ -C "$PWD/lab/powershell" DhcpServer/DhcpServer.psm1 DnsServer/DnsServer.psm1
 read_as(){ # the arguments that zonectl passes
- docker run --rm --pull never --network none --read-only --tmpfs /tmp --cap-drop ALL --user 65534:65534 -e HOME=/tmp -e POWERSHELL_TELEMETRY_OPTOUT=1 -e PSModulePath=/modules \
-  -v "$PWD/lab/powershell:/modules:ro" -v "$PWD/$script:/zonectl-read.ps1:ro" "$image" pwsh -NoProfile -NonInteractive -File /zonectl-read.ps1 "$@"
+ docker run --rm -i --pull never --network none --read-only --tmpfs /tmp --cap-drop ALL --user 65534:65534 \
+  -e HOME=/tmp -e POWERSHELL_TELEMETRY_OPTOUT=1 -e PSModulePath=/tmp/modules --entrypoint /bin/sh "$image" -ec '
+   mkdir /tmp/modules
+   pwsh -NoProfile -NonInteractive -Command "[System.Formats.Tar.TarFile]::ExtractToDirectory([Console]::OpenStandardInput(), \"/tmp/modules\", \$false)"
+   exec pwsh -NoProfile -NonInteractive -File /tmp/modules/zonectl-read.ps1 "$@"
+  ' sh "$@" <"$work/inputs.tar"
 }
 read_as -Zones lab.test,2.0.192.in-addr.arpa -Scope 192.0.2.0 >"$work/full"
 jq --arg script "$(shasum -a 256 "$script" | cut -d' ' -f1)" '.System="imitation"|{Script:$script,Answer:.}' "$work/full" >"$work/kept"
@@ -30,6 +38,8 @@ jq -e '.Problem=="unexpected zone name"' "$work/refused" >/dev/null
 echo 'PASS an unknown zone and a strange argument fail with a reason'
 start=$(date +%s); read_as -Zones big.test >"$work/big"; took=$(($(date +%s)-start))
 test "$(jq '.Zones[0].Records|length' "$work/big")" = 50002
+jq -e '.Zones[0].Records as $r | $r[0].Type=="SOA" and $r[1].Type=="NS" and
+ all(range(1;50001); . as $i | $r[$i+1]=={Name:("host-"+($i|tostring)),Type:"A",TTL:1200,Stamp:0,Data:["10.0.0.1"]})' "$work/big" >/dev/null
 # Fetching the records on a real server takes time of its own, so this is only a floor.
 if [ "$took" -ge 20 ]; then echo "50000 records took $took s, and zonectl waits 20 s. Repeat on a quiet computer"; exit 1; fi
 echo "PASS 50000 records in $took s, start of PowerShell and the imitation included. zonectl waits 20 s"
