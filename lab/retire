@@ -7,11 +7,11 @@ export ZONECTL_TOKEN_FILE=/run/zc/netops
 sh /lab/foreign add lab.test printer-07 A 20 192.0.2.89
 jq '.Reason="Printer replaced"' /run/approve >/run/retire-request
 ZONECTL_TOKEN_FILE=/run/zc/developer zonectl retire /run/retire-request >/run/retirement || { cat /run/retirement;exit 1; }
-jq -e '.State=="retire-proposed" and .Plan.Retirement.Forward.After==["192.0.2.89"]' /run/retirement
+jq -es 'length==1 and (.[0] | .State=="retire-proposed" and .Plan.Retirement.Forward.After==["192.0.2.89"])' /run/retirement
 jq '{ID:.Plan.ID,Revision}' /run/retirement >/run/removal
 if zonectl withdraw /run/removal >/dev/null 2>&1;then exit 1;fi
 ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl review /run/removal >/run/review
-jq -e '.State=="retire-approved"' /run/review
+jq -es 'length==1 and (.[0] | .State=="retire-approved")' /run/review
 sh /lab/foreign add lab.test printer-07 A 20 192.0.2.90
 if zonectl withdraw /run/removal >/dev/null 2>&1;then exit 1;fi
 test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A | sort | xargs)" = "192.0.2.50 192.0.2.89 192.0.2.90"
@@ -25,11 +25,11 @@ if [ "$CASE" = interrupt ];then
  test ! -f /run/interrupt-after-A
  sh /lab/api
  sleep 1
- zonectl changes | jq -e '.[0].State=="withdrawing-A"'
+ zonectl changes | jq -es 'length==1 and (.[0] | .[0].State=="withdrawing-A")'
  test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.89
  touch /run/fail-ptr
  if zonectl withdraw /run/removal;then exit 1;fi
- zonectl changes | jq -e '.[0].State=="withdrawing-PTR"'
+ zonectl changes | jq -es 'length==1 and (.[0] | .[0].State=="withdrawing-PTR")'
  unlink /run/fail-ptr
  test "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.50)" = printer-07.lab.test.
  echo 'PASS durable withdrawal after accepted A removal and refused PTR removal'
@@ -42,11 +42,11 @@ if [ "$CASE" = interrupt ];then
  echo 'PASS one accepted publication and one withdrawal per provider step'
 fi
 jq '.Hold' /run/hold
-jq -e '.State=="on-hold" and .Hold.LeaseUntil>now and .Hold.HoldUntil>.Hold.LeaseUntil and .Hold.HoldUntil>.Hold.CacheUntil' /run/hold
+jq -es 'length==1 and (.[0] | .State=="on-hold" and (.Hold.LeaseUntil|type=="number" and .>now) and (.Hold.HoldUntil|type=="number") and (.Hold.CacheUntil|type=="number") and .Hold.HoldUntil>.Hold.LeaseUntil and .Hold.HoldUntil>.Hold.CacheUntil)' /run/hold
 test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = "192.0.2.89"
 test -z "$(dig +short @192.0.2.10 -p 5300 -x 192.0.2.50)"
-jq -e '[.Dhcp4|..|objects|select(.id==7 and has("subnet"))][0].reservations|length==1 and .[0]["ip-address"]=="192.0.2.46"' /run/kea/kea.conf
+jq -es 'length==1 and (.[0] | [.Dhcp4|..|objects|select(.id==7 and has("subnet"))][0].reservations|length==1 and .[0]["ip-address"]=="192.0.2.46")' /run/kea/kea.conf
 zonectl release /run/removal >/run/early
-jq -e '.State=="on-hold"' /run/early
+jq -es 'length==1 and (.[0] | .State=="on-hold")' /run/early
 echo 'PASS managed values removed, sibling A and reservation preserved, active lease and cache hold retained'
 INNER

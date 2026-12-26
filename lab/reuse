@@ -12,18 +12,18 @@ export ZONECTL_TOKEN_FILE=/run/zc/netops
 sh /lab/foreign set lab.test printer-07 A 20 192.0.2.91
 for i in $(seq 1 28);do
  zonectl release /run/removal >/run/checkhold
- if jq -e '.State=="retired"' /run/checkhold >/dev/null;then break;fi
+ if jq -es 'length==1 and (.[0] | .State=="retired")' /run/checkhold >/dev/null;then break;fi
  sleep 2
 done
-jq -e '.State=="retired" and .Hold.HoldUntil<=now and any(.Hold.Notes[]; contains("also had the value 192.0.2.89 of someone else"))' /run/checkhold
+jq -es 'length==1 and (.[0] | .State=="retired" and (.Hold.HoldUntil|type=="number" and .>0 and .<=now) and any(.Hold.Notes[]; contains("also had the value 192.0.2.89 of someone else")))' /run/checkhold
 test "$(dig +short @192.0.2.10 -p 5300 printer-07.lab.test A)" = 192.0.2.91
 jq '.ID="printer-08-001"|.Request.Name="printer-08.lab.test"|.Request.Device="02:00:00:00:00:08"' /lab/request.json >/run/next
 ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /run/next >/run/second
-jq -e '.Plan.Claim.Address=="192.0.2.50"' /run/second
+jq -es 'length==1 and (.[0] | .Plan.Claim.Address=="192.0.2.50")' /run/second
 jq '{ID:.Plan.ID,Revision}' /run/second >/run/approve
 ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/run/approved
 zonectl apply /run/approve >/run/reused
-jq -e '.State=="awaiting-observation"' /run/reused
+jq -es 'length==1 and (.[0] | .State=="awaiting-observation")' /run/reused
 echo 'PASS expired lease, cache and hold-down cleared before approved reuse'
 INNER
 ./lab/client reuse

@@ -17,17 +17,17 @@ sleep 2
 if [ "$MODE" = verify ];then
  if ZONECTL_TOKEN_FILE=/run/zc/client zonectl observe /run/client-report >/run/lost-observer 2>/run/lost-error;then exit 1;fi
  grep -q 'request failed (409)' /run/lost-error
- zonectl changes | jq -e '.[0].State=="awaiting-observation"'
- zonectl evidence printer-07-001 | jq -e 'any(.[]; .Kind=="observation" and (.Body.Issue|length)>0 and any(.Body.Readback.Answers[]; .Source.System=="resolver" and .Source.Problem!=""))'
+ zonectl changes | jq -es 'length==1 and (.[0] | .[0].State=="awaiting-observation")'
+ zonectl evidence printer-07-001 | jq -es 'length==1 and (.[0] | any(.[]; .Kind=="observation" and (.Body.Issue|length)>0 and any(.Body.Readback.Answers[]; .Source.System=="resolver" and .Source.Problem!="")))'
  echo 'PASS missing resolver prevents verification despite earlier client report'
 fi
 zonectl refresh /lab/plan.csv >/run/degraded
-jq -e '([.Snapshot.Answers[]|select(.Source.System=="resolver" and .Source.Problem!="")]|length)==2 and ([.Snapshot.Answers[]|select(.Source.System=="authority" and .Source.Problem=="")]|length)==2 and any(.Findings[]; .Problem=="Answer unavailable or expired")' /run/degraded
+jq -es 'length==1 and (.[0] | ([.Snapshot.Answers[]|select(.Source.System=="resolver" and .Source.Problem!="")]|length)==2 and ([.Snapshot.Answers[]|select(.Source.System=="authority" and .Source.Problem=="")]|length)==2 and any(.Findings[]; .Problem=="Answer unavailable or expired"))' /run/degraded
 trap - EXIT
 start
 sleep 2
 zonectl refresh /lab/plan.csv >/run/restored
-jq -e '(.Snapshot.Answers|length)==4 and all(.Snapshot.Answers[]; .Source.Problem=="")' /run/restored
+jq -es 'length==1 and (.[0] | (.Snapshot.Answers|length)==4 and all(.Snapshot.Answers[]; .Source.Problem==""))' /run/restored
 echo 'PASS resolver outage visible independently of authority and recovered on refresh'
 INNER
 if [ "${1:-}" = verify ];then ./lab/attest;fi
