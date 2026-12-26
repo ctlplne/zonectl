@@ -274,10 +274,11 @@ func (t *Tx) Each(last int64, use func(Event) error) error {
 }
 
 // Evidence handles mixed event schemas. Inventory plans are arrays, while
-// work plans and client attestations identify a single change.
+// work plans and client attestations identify a single change. A saved observation
+// belongs to none. It is large, so PostgreSQL must not even unpack it.
 func (t *Tx) Evidence(id string) ([]Event, error) {
 	rows, err := t.Query(t.ctx, `SELECT seq,actor,kind,request,body,occurred FROM zonectl.events
- WHERE body->>'ID'=$1 OR body->'Plan'->>'ID'=$1 OR body->'Client'->>'ID'=$1
+ WHERE kind<>'refresh' AND (body->>'ID'=$1 OR body->'Plan'->>'ID'=$1 OR body->'Client'->>'ID'=$1)
  ORDER BY seq`, id)
 	if err != nil {
 		return nil, err

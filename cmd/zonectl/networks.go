@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"zonectl/internal/ddi"
@@ -167,15 +168,49 @@ type useEntry struct {
 }
 
 func (s *Server) devices(last *savedEntry, work *workEntry) int {
-	if s.cache != nil {
-		if c := s.cache.use.Load(); c != nil && c.saved == last.seq && c.work == work.seq {
-			return c.devices
+	if s.cache == nil {
+		return last.snap.Devices(claimed(work.jobs))
+	}
+	return counted(&s.cache.use, last, work, func() int { return last.snap.Devices(claimed(work.jobs)) })
+}
+
+// known counts the devices that the saved plan names, and those that zonectl has
+// published besides.
+func (s *Server) known(last *savedEntry, work *workEntry) int {
+	count := func() int {
+		var more []ddi.Assignment
+		for _, j := range work.jobs {
+			if !slices.Contains([]string{"proposed", "approved", "on-hold", "retired", "cancelled", ddi.Superseded}, j.State) {
+				more = append(more, j.Plan.Claim)
+			}
 		}
+		n := len(last.snap.Plan) + len(more)
+		if len(more) > 0 {
+			planned := map[string]bool{}
+			for _, a := range last.snap.Plan {
+				planned[a.Address] = true
+			}
+			for _, a := range more {
+				if planned[a.Address] {
+					n--
+				}
+			}
+		}
+		return n
 	}
-	e := &useEntry{last.seq, work.seq, last.snap.Devices(claimed(work.jobs))}
-	if s.cache != nil {
-		s.cache.use.Store(e)
+	if s.cache == nil {
+		return count()
 	}
+	return counted(&s.cache.known, last, work, count)
+}
+
+// counted counts again only after a new observation or change.
+func counted(cache *atomic.Pointer[useEntry], last *savedEntry, work *workEntry, count func() int) int {
+	if c := cache.Load(); c != nil && c.saved == last.seq && c.work == work.seq {
+		return c.devices
+	}
+	e := &useEntry{last.seq, work.seq, count()}
+	cache.Store(e)
 	return e.devices
 }
 

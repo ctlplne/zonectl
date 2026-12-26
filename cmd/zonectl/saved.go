@@ -38,6 +38,7 @@ type siteCache struct {
 	entries atomic.Pointer[entriesEntry]
 	list    atomic.Pointer[listEntry]
 	use     atomic.Pointer[useEntry]
+	known   atomic.Pointer[useEntry]
 	// records holds the open record and key changes.
 	records atomic.Pointer[recordEntry]
 	// networks is set only at the site that looks after the network plan.

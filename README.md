@@ -1346,7 +1346,8 @@ zonectl unpack export.json leaving
 
 | File | Use |
 | --- | --- |
-| `REVIEW.txt` | Read this first. It lists what the files leave out or change. |
+| `REVIEW.txt` | Read this first. It says where the plan and the servers disagree, how to load each file, and what the files leave out or change. |
+| `findings.csv` | What did not fit together at the time of the export, and what to do about it. |
 | `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. The zone with your [blocked names](#block-or-allow-names-of-others) is among them, as a response policy zone (RPZ) for BIND 9, Unbound and PowerDNS Recursor. |
 | `resolver/forward-zones.txt` and `resolver/allow-from.txt` | Only if the site has `Access` to its resolver. Which servers it asks, and which networks may ask it. PowerDNS Recursor reads them with `forward-zones-file` and `allow-from-file`. |
 | `kea-dhcp4.json` or `kea-dhcp6.json` | The subnet with its pools, options, timers and reservations. Add the interfaces, lease database, control socket and hooks. |

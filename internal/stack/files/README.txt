@@ -52,7 +52,9 @@ Look after it
 
      zonectl-server backup /var/backups/zonectl-$(date +%F).tar
 
-  The file holds credentials and signing keys. Copy it to another computer.
+  The file holds credentials and signing keys. Copy it to another computer. The command
+  reads the saved data again, and ends with an error and without a file if a part is
+  missing or unreadable. Make sure that a person learns of such an error at night.
 - Everything that you change through zonectl is saved by the services themselves: names,
   devices, address pools and options, who may ask the resolver, and which servers it asks
   for a zone. If you change a file by hand, restart its service and run "zonectl check".

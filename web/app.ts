@@ -309,6 +309,7 @@ function render(){
  updateV6Status()
  put('sampled',s.Sampled?'The names of '+s.Sampled+' of the '+(s.Plan??[]).length+' planned devices were looked up. The others show no answer.':'')
  drawPlan()
+ drawPublished()
  const repairs=(current.Repairs??[]).flatMap(r=>{
   const who=r.Name+'\n'+r.Device,side=(r.Keep==='plan'?'the plan, ':'what the device uses, ')+r.Address
   return r.Blocked?[[who,side,'Not possible','',r.Blocked+'.']]:(r.Steps??[]).map(x=>[who,side,x.Provider+'\n'+x.Target,x.Before,x.After])
@@ -335,7 +336,7 @@ function drawPlan(){
  if(!current)return
  const s=current.Snapshot,dhcp=s.DHCPServer??'Kea',{text,leased,answered}=indexPlan(current),query=input('search').value.toLowerCase()
  const leasesRead=(s.Sources??[]).some(x=>x.System===dhcp+' leases'&&fresh(x))
- pages('assignments',['CSV assignment','Owner and device',dhcp+' lease','Forward lookup','Reverse lookup'],(s.Plan??[]).filter((_,i)=>text[i].includes(query)),a=>{
+ pages('assignments',['CSV assignment','Owner and device',dhcp+' lease','Forward lookup','Reverse lookup of the planned address'],(s.Plan??[]).filter((_,i)=>text[i].includes(query)),a=>{
   const leases=[...new Set([...(leased.get(a.Device)??[]),...(leased.get(a.Address)??[])])]
   const answers=(typ:string)=>(answered.get(typ+' '+(typ==='PTR'?reverseName(a.Address):a.Name))??[]).map(r=>{
    const value=r.Values?.join(', ')||r.Status||'Unavailable'
@@ -346,6 +347,19 @@ function drawPlan(){
   const leaseState=(l:Lease)=>(leasesRead?'':'Unconfirmed · ')+(l.State===1?'Declined':l.State===2?(s.DHCPServer?'Expired':'Reclaimed'):l.State?'State '+l.State:l.End*1000>now()?'Active':'Expired')
   return [a.Name+'\n'+a.Address,a.Owner+'\n'+a.Device+(a.Tags?'\n'+a.Tags:''),leases.map(l=>l.Address+' · '+l.Device+'\n'+leaseState(l)).join('\n')||'No lease observed',answers(a.Address.includes(':')?'AAAA':'A'),answers('PTR')]
  })
+}
+// drawPublished names the devices that zonectl has published and the plan does not
+// have. The table above compares only what the plan names.
+function drawPublished(){
+ const dest=el('published')
+ dest.replaceChildren()
+ if(!current)return
+ const planned=new Set((current.Snapshot.Plan??[]).map(a=>a.Address))
+ const more=work.filter(w=>!['proposed','approved','on-hold',...closedStates].includes(w.State)&&!planned.has(w.Plan.Claim.Address))
+ if(!more.length)return
+ const about=document.createElement('p')
+ about.textContent='zonectl looks after '+(more.length===1?'one more device':more.length+' more devices')+' that this plan does not name. Device changes has the state of each one, and compares it with the live systems.'
+ dest.append(about,lines([...more.slice(0,10).map(w=>w.Plan.Claim.Name+' · '+w.Plan.Claim.Address+' · '+w.State),...(more.length>10?['and '+(more.length-10)+' more']:[])]))
 }
 // Redrawing takes away what a person has selected, so it happens only when
 // something has changed.
@@ -669,7 +683,7 @@ type HistoryEvent={Kind:string,Actor:string,Occurred:string,Body:Record<string,a
 const kinds:Record<string,string>={proposed:'Requested',approved:'Approved',reserving:'Started the reservation',persisting:'Reservation confirmed, saving it permanently',readback:'Read both services again',dispatch:'Sent to the service',accepted:'The service accepted it',
  uncertain:'The service gave no clear answer',conflict:'Stopped by a difference','publishing-A':'Started the forward record','publishing-PTR':'Started the reverse record','awaiting-observation':'Published, waiting for a client check',verified:'Verified with a real client',observation:'Client report checked',
  'retire-proposed':'Retirement requested','retire-approved':'Retirement approved','withdrawing-A':'Started removing the forward record','withdrawing-PTR':'Started removing the reverse record',unreserving:'Started removing the reservation','persisting-retirement':'Reservation removed, saving that permanently',
- removed:'Removed from both services','on-hold':'Address on hold',hold:'Checked for safe release',retired:'Released',superseded:'Ended, because it no longer exists at the services',superseding:'Reason it ended','restore-accepted':'Restored database accepted',cancelled:'Cancelled',cancellation:'Reason for the cancellation',scheduled:'Scheduled',unscheduled:'Schedule cancelled','schedule-run':'Schedule started an attempt','schedule-result':'Schedule result'}
+ removed:'Removed from both services','on-hold':'Address on hold',hold:'Checked for safe release','retirement-readback':'Read both services again','reuse-check':'Looked for other uses of the address',retired:'Released',superseded:'Ended, because it no longer exists at the services',superseding:'Reason it ended','restore-accepted':'Restored database accepted',cancelled:'Cancelled',cancellation:'Reason for the cancellation',scheduled:'Scheduled',unscheduled:'Schedule cancelled','schedule-run':'Schedule started an attempt','schedule-result':'Schedule result'}
 const actions:Record<string,string>={'config-set':'reservation','config-write':'permanent reservation',A:'forward record',PTR:'reverse record','remove-A':'removal of the forward record','remove-PTR':'removal of the reverse record','remove-reservation':'removal of the reservation','persist-removal':'permanent removal'}
 function drawHistory(place:HTMLElement,events:HistoryEvent[]){
  const t=document.createElement('table'),wide=document.createElement('div')
@@ -681,7 +695,7 @@ function drawHistory(place:HTMLElement,events:HistoryEvent[]){
  for(const e of events){
   const b=e.Body??{},r=body.insertRow()
   const step=b.Action?(actions[b.Action]??b.Action)+(b.Server?' at '+b.Server:'')+(b.Together?', together with '+(b.Together-1)+' other devices':''):''
-  const detail=[step,b.Reason??'',b.Result??'',...(Array.isArray(b.Reasons)?b.Reasons:[]),...(Array.isArray(b.Notes)?b.Notes:[])].filter(Boolean).join('. ')
+  const detail=[step,b.Reason??'',b.Result??'',...(Array.isArray(b.Reasons)?b.Reasons:[]),...(Array.isArray(b.Notes)?b.Notes:[])].filter(Boolean).map(x=>String(x).replace(/\.$/,'')).join('. ')
   for(const v of [e.Occurred,e.Actor,kinds[e.Kind]??e.Kind,detail])r.insertCell().textContent=v
  }
  const raw=document.createElement('details'),title=document.createElement('summary'),pre=document.createElement('pre')
@@ -692,7 +706,7 @@ function drawHistory(place:HTMLElement,events:HistoryEvent[]){
 }
 type Work = {
  State:string, Revision:string,
- Plan:{ID:string,Requester:string,Reason:string,RetireOn:string,Claim:Assignment,
+ Plan:{ID:string,Requester:string,Reason:string,RetireOn:string,Retirement:object|null,Claim:Assignment,
  Steps:{Provider:string,Target:string,Before:string,After:string,Recovery:string}[]}
 }
 // The ID stays the same until the request is stored or changed. So a second click
@@ -942,10 +956,10 @@ type Explained={Name:string,Type:string,Result:string,Checked:string,Steps:{Part
 let explainSequence=0,canForget=false
 el('explain-form').onsubmit=e=>{
  e.preventDefault()
- const form=el('explain-form') as HTMLFormElement,type=form.elements.namedItem('type') as HTMLSelectElement
- // Only a device has such an identifier.
- if(/^([0-9a-f]{2}[:-]){2,}[0-9a-f]{2}$/i.test(String(new FormData(form).get('name')??'').trim()))type.value='DHCP'
- const data=new FormData(form),device=type.value==='DHCP',sequence=++explainSequence,q=new URLSearchParams()
+ const form=el('explain-form') as HTMLFormElement,data=new FormData(form)
+ // Only a device has such an identifier. The chosen type stays for the next name.
+ if(/^([0-9a-f]{2}[:-]){2,}[0-9a-f]{2}$/i.test(String(data.get('name')??'').trim()))data.set('type','DHCP')
+ const device=data.get('type')==='DHCP',sequence=++explainSequence,q=new URLSearchParams()
  for(const k of device?['name','type']:['name','type','from']){const v=String(data.get(k)??'').trim();if(v)q.set(k,v)}
  void once(submitter(e),async()=>{
   el('explain-steps').replaceChildren()
@@ -1652,6 +1666,7 @@ const revealed=new Set<string>() // finished changes that this person asked for
 // drawWork draws the list. A site can have thousands of changes, so an entry gets
 // its content only when it is opened.
 async function drawWork(){
+ drawPublished()
  const dest=el('proposals'),refocus=keepFocus(),place=remember(dest),waiting:Promise<unknown>[]=[]
  const old=[...work.filter(w=>w.State==='verified'),...work.filter(w=>closedStates.includes(w.State))]
  const listed=old.filter((w,i)=>i<finishedShown||revealed.has(w.Plan.ID))
@@ -1687,7 +1702,7 @@ function openChange(id:string){
 }
 async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:state,Revision}:Work,place:(d:HTMLDetailsElement)=>void){
  const info=document.createElement('p'),revision=document.createElement('code'),steps=document.createElement('div')
- info.textContent=p.Requester+' requested '+p.Claim.Device+' for '+p.Claim.Owner+' until '+p.RetireOn+'. '+p.Reason
+ info.textContent=p.Requester+' requested '+p.Claim.Device+' for '+p.Claim.Owner+' until '+p.RetireOn+'. '+(p.Retirement?'Reason for the retirement: ':'')+p.Reason
  revision.textContent='Revision '+Revision
  steps.id='steps-'+p.ID
  panel.append(info,...ticketLinks(p.ID),revision,steps)
@@ -1742,7 +1757,9 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
  // Giving up a claim writes nothing, so it also works at a site that is only read.
  if(['proposed','approved'].includes(state)&&(person.Role==='approver'||person.Role==='requester'&&samePerson(person.ID,p.Requester))){
   const no=person.Role==='approver'
-  offer(no?'Reject this request':'Cancel this request','cancel',()=>p.Claim.Name+' · cancelled. The address is free again.',[no?'Reason to reject':'Reason to cancel the request','cancel'])
+  // After the approval there is nothing left to reject.
+  const reject=no&&state==='proposed'
+  offer(reject?'Reject this request':no?'Cancel this approved request':'Cancel this request','cancel',()=>p.Claim.Name+' · cancelled. The address is free again.',[reject?'Reason to reject':'Reason to cancel the request','cancel'])
  }
  if(!['proposed','approved',...closedStates].includes(state)){
   const result=document.createElement('p')

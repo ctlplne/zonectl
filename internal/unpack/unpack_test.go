@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"zonectl/internal/ddi"
@@ -172,6 +173,38 @@ func TestResolverGetsFiles(t *testing.T) {
 	}
 	if strings.Contains(review, "ntp-servers") {
 		t.Error("an option is called missing, although the file has it")
+	}
+}
+
+// Colleagues who never saw zonectl have to know what to do, and what to decide.
+func TestReviewStandsByItself(t *testing.T) {
+	b := sample()
+	at := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	for _, name := range []string{"PowerDNS lab.test.", "PowerDNS 2.0.192.in-addr.arpa.", "Kea subnet", "Kea leases"} {
+		b.Inventory.Sources = append(b.Inventory.Sources, ddi.Source{System: name, Location: "bench/internal", Observed: at, Expires: at.Add(30 * time.Second)})
+	}
+	b.Inventory.Network.Leases = []ddi.Lease{{Address: "192.0.2.46", Device: "02:00:00:00:00:45", Start: at.Unix(), End: at.Unix() + 60}}
+	apart := b.Inventory.Disagreements(b.Inventory.Read())
+	if len(apart) != 1 {
+		t.Fatal(apart)
+	}
+	b.Exceptions = append(b.Exceptions, apart[0])
+	out := files(t, b)
+	review := string(out["REVIEW.txt"])
+	first, use, rest := strings.Index(review, "Decide first, because the plan and the services disagree"), strings.Index(review, "How to use the files"), strings.Index(review, "Left out or changed")
+	if first < 0 || use < first || rest < use || strings.Count(review, "disagree about plotter.lab.test.") != 1 || strings.Index(review, "disagree about plotter.lab.test.") > use {
+		t.Error(review)
+	}
+	for _, want := range []string{"pdnsutil load-zone lab.test zones/lab.test.zone", "kea-dhcp4 -t FILE", "One lease was seen", "If a number is missing", "findings.csv lists"} {
+		if !strings.Contains(review, want) {
+			t.Error("review lacks", want)
+		}
+	}
+	if list := rows(t, out["findings.csv"]); len(list) != len(b.Inventory.Findings(at))+1 || len(list) < 3 || !slices.Equal(list[0], []string{"address", "name", "source", "problem", "action"}) {
+		t.Error(list)
+	}
+	if strings.Contains(string(files(t, Bundle{Format: b.Format, Inventory: ddi.Snapshot{Scope: b.Inventory.Scope, Records: b.Inventory.Records, Network: ddi.DHCP{Prefix: b.Inventory.Scope.Prefix}}})["REVIEW.txt"]), "Decide first") {
+		t.Error("a disagreement without a plan")
 	}
 }
 

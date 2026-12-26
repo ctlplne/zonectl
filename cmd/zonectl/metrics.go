@@ -21,7 +21,7 @@ var metricHelp = [][3]string{
 	{"zonectl_site_readable", "gauge", "1 if the saved data of the site could be read."},
 	{"zonectl_saved_timestamp_seconds", "gauge", "Time of the last saved observation."},
 	{"zonectl_saved_complete", "gauge", "1 if every source answered when the observation was saved."},
-	{"zonectl_devices", "gauge", "Devices in the saved address plan."},
+	{"zonectl_devices", "gauge", "Devices in the saved address plan, and those that zonectl published besides."},
 	{"zonectl_held", "gauge", "Records of an external plan that hold addresses."},
 	{"zonectl_findings", "gauge", "Findings in the saved observation."},
 	{"zonectl_changes", "gauge", "Device changes in each state."},

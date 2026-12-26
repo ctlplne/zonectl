@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // An explanation tells what a client of this site gets for a name, and which of
@@ -56,6 +58,7 @@ type Look struct {
 	Resolver   Reply
 	Authority  Reply // only for names in this site's zones
 	Views      []string
+	Plan       []Assignment // the last saved address plan
 }
 
 // allowed applies the access list of the resolver. The longest network that
@@ -266,6 +269,7 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 			step("Authority", "The authoritative server says the same.")
 		}
 	}
+	l.plan(name, typ, step)
 	switch {
 	case r.Problem != "":
 		result("%s no usable answer from the resolver.", who)
@@ -275,4 +279,28 @@ func (l Look) Explain(name, typ, from string, now time.Time) Explained {
 		result("%s: %s.", who, r.says())
 	}
 	return out
+}
+
+// plan compares an answer with the saved address plan, which clients never see.
+func (l Look) plan(name, typ string, step func(string, string, ...any)) {
+	for _, a := range l.Plan {
+		want := ""
+		switch {
+		case a.Name == name && typ == AddressType(a.Address):
+			want = a.Address
+		case typ == "PTR":
+			if reverse, err := dns.ReverseAddr(a.Address); err == nil && reverse == name {
+				want = a.Name
+			}
+		}
+		switch {
+		case want == "":
+		case l.Resolver.Problem != "":
+			step("Plan", "The address plan has %s for it.", want)
+		case slices.Contains(l.Resolver.Values, want):
+			step("Plan", "The address plan says the same.")
+		default:
+			step("Plan", "The address plan has %s for it, so the plan and DNS disagree. Decide with the owner which one is right.", want)
+		}
+	}
 }

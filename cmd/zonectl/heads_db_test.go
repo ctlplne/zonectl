@@ -107,4 +107,12 @@ func TestHeadsAndCachesStayInScope(t *testing.T) {
 	save(0, 4)
 	see(0, 4, 0)
 	see(1, 5, 0)
+	// A device that zonectl published counts, whether or not the plan has it.
+	for n, address := range []string{"192.0.2.51", "192.0.2.2"} {
+		w := propose(0, fmt.Sprintf("red-change-%d", n+2), address, fmt.Sprintf("02:00:00:00:00:5%d", n+1))
+		if err := servers[0].DB.Do(ctx, true, func(tx *store.Tx) error { return tx.Transition(&w, "ops", "awaiting-observation") }); err != nil {
+			t.Fatal(err)
+		}
+		see(0, 5, n+1)
+	}
 }

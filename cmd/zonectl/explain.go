@@ -80,8 +80,22 @@ func (s *Server) explain(ctx context.Context, w http.ResponseWriter, r *http.Req
 		wait.Go(func() { l.Authority = s.Provider.Reply(ctx, servers[0].Address, full, typ) })
 	}
 	wait.Wait()
+	l.Plan = s.savedPlan(ctx)
 	l.Views = s.otherViews(ctx, map[string]bool{full: true})
 	send(w, 200, l.Explain(full, typ, from, time.Now()))
+}
+
+// savedPlan returns the address plan of the last saved comparison. Without one, an
+// explanation says nothing about it.
+func (s *Server) savedPlan(ctx context.Context) (plan []ddi.Assignment) {
+	s.DB.Do(ctx, false, func(t *store.Tx) error {
+		last, err := s.lastSaved(t)
+		if last != nil {
+			plan = last.snap.Plan
+		}
+		return err
+	})
+	return plan
 }
 
 // explainDevice tells which address, times and options a device gets, and why.
@@ -131,6 +145,7 @@ func (s *Server) explainDevice(ctx context.Context, w http.ResponseWriter, asked
 		send(w, 503, "The history cannot be read. Check the database.")
 		return
 	}
+	l.Plan = s.savedPlan(ctx)
 	out, err := l.Explain(asked, time.Now())
 	if err != nil {
 		send(w, 404, sentence(err.Error()))

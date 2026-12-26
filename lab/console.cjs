@@ -440,6 +440,38 @@ async function run(){
    })
   }
 
+  const leaves=change('dev-3','on-hold')
+  Object.assign(leaves.Plan,{Reason:'Moved out',Retirement:{}})
+  const told=server('approver',{work:[change('dev-1','proposed'),change('dev-2','approved'),leaves],answers:{
+   evidence:()=>[{Kind:'retirement-readback',Actor:'ann',Occurred:at(-60),Body:{}},{Kind:'hold',Actor:'ann',Occurred:at(-50),Body:{Reasons:['Wait for the lease.','A cache remembers it.'],Notes:['The device is on.'],LeaseUntil:0,CacheUntil:0,HoldUntil:0}}],
+   explain:(_,{query})=>({Name:query.get('name'),Type:query.get('type'),Result:'Known.',Checked:at(),Steps:[]})}})
+  // The invented plan has the plotter only.
+  const beside=server('operator',{work:[change('dev-1','verified'),change('dev-2','proposed'),change('dev-3','retired')]})
+  await test('devices that zonectl published stand below a plan that does not name them',beside,async(page,_,s)=>{
+   await page.locator('#published').getByText('zonectl looks after one more device that this plan does not name').waitFor()
+   assert.deepEqual(await page.locator('#published li').allInnerTexts(),['printer-dev-1.lab.test. · 192.0.2.51 · verified'])
+   const plan=s.answers.inventory()
+   plan.Snapshot.Plan.push({...s.work[0].Plan.Claim})
+   s.answers.inventory=()=>plan
+   await page.getByRole('button',{name:'Reload',exact:true}).click()
+   await page.locator('#published li').waitFor({state:'detached'})
+  })
+
+  await test('the words fit the state of a change, and a device leaves the chosen record type alone',told,async(page,_,s)=>{
+   for(const id of [1,2,3])await page.locator('#change-dev-'+id+' > summary').click()
+   await page.locator('#change-dev-1').getByRole('button',{name:'Reject this request',exact:true}).waitFor()
+   await page.locator('#change-dev-2').getByRole('button',{name:'Cancel this approved request',exact:true}).waitFor()
+   await page.locator('#change-dev-3').getByText('Reason for the retirement: Moved out').waitFor()
+   await page.locator('#change-dev-3').getByText('View change history and observations').click()
+   for(const name of ['Read both services again','Checked for safe release','Wait for the lease. A cache remembers it. The device is on'])await page.locator('#history-dev-3').getByRole('cell',{name,exact:true}).waitFor()
+   for(const name of ['02:00:00:00:00:45','plotter.lab.test']){
+    await page.getByLabel('Name to explain',{exact:true}).fill(name)
+    await page.getByRole('button',{name:'Explain this name',exact:true}).click()
+    await page.locator('#explain-result').filter({hasText:name}).waitFor()
+   }
+   assert.deepEqual(s.calls.filter(c=>c.name==='explain').map(c=>c.query.get('type')),['DHCP','A'])
+  })
+
   const wide=server('approver')
   Object.assign(wide.user,{Networks:true,IPv6:true,Signing:true,Views:true,Validation:true,Templates:[{Name:'Printer',Owner:'Facilities',Reason:'New',Days:30}]})
   Object.assign(wide.answers,{networks:()=>({Entries:[{Domain:'office',Prefix:'198.18.0.0/16',Kind:'network',Name:'N'.repeat(300),Owner:'Net',Depth:0,Percent:0,Hosts:'65534',Ask:true,Sites:[]}],Requests:[],Findings:[],Next:'Nothing waits.'}),

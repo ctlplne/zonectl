@@ -107,7 +107,7 @@ func (s *Server) export(ctx context.Context, u User) (Bundle, error) {
 			}
 		}
 		if n := len(snap.Findings(snap.Read())); n > 0 {
-			bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%d findings were open when this was exported. Compare the plan with the providers to list them.", n))
+			bundle.Exceptions = append(bundle.Exceptions, fmt.Sprintf("%d findings were open when this was exported. zonectl unpack writes them to findings.csv.", n))
 		}
 		// Whoever rebuilds the site must decide which side is right.
 		bundle.Exceptions = append(bundle.Exceptions, snap.Disagreements(snap.Read())...)

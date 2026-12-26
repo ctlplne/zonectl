@@ -94,9 +94,15 @@ async function run(){
     }else await control.click()
    }else if(op==='fill'&&arg.includes('=')){
     const idx=arg.indexOf('=')
-    const field=page.getByLabel(arg.slice(0,idx).trim(),{exact:true}).and(page.locator('input:visible:not([type=password]):not([type=file]),textarea:visible'))
-    if(await field.count()!==1)return {error:await closed(page.getByLabel(arg.slice(0,idx).trim(),{exact:true}))||'Choose one visible input by its label. Use look to see the labels.'}
-    await field.fill(arg.slice(idx+1).trim())
+    const label=arg.slice(0,idx).trim(),value=arg.slice(idx+1).trim()
+    // The text around a list includes its entries, so only its role has the plain name.
+    const field=page.getByLabel(label,{exact:true}).and(page.locator('input:visible:not([type=password]):not([type=file]),textarea:visible'))
+     .or(page.getByRole('combobox',{name:label,exact:true}).and(page.locator('select:visible')))
+    if(await field.count()!==1)return {error:await closed(page.getByLabel(label,{exact:true}))||'Choose one visible input by its label. Use look to see the labels.'}
+    const entries=await field.evaluate(x=>x instanceof HTMLSelectElement?[...x.options].map(o=>o.label):null)
+    if(entries&&!entries.includes(value))return {error:'This list has the entries '+entries.join(', ')+'.'}
+    if(entries)await field.selectOption({label:value})
+    else await field.fill(value)
    }else if(op==='key'&&['Tab','Shift+Tab','Enter','Space','Escape','ArrowDown','ArrowUp'].includes(arg)){
     await page.keyboard.press(arg)
    }else if(files.has(line)){

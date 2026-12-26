@@ -166,7 +166,7 @@ func (s *Server) summary(ctx context.Context, e siteEntry, now time.Time, head *
 	saved := snap.Sources[0].Observed
 	out.Saved = &saved
 	out.Current = snap.Complete(now)
-	out.Devices = len(snap.Plan)
+	out.Devices = s.known(last, work)
 	out.complete, out.Findings, out.pool, out.leased = last.complete, last.findings, last.pool, last.leased
 	if snap.IPAM != nil {
 		out.Held = len(snap.IPAM.Occupied)

@@ -3,6 +3,7 @@
 package ddi
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +103,19 @@ func TestHoldFailsClosed(t *testing.T) {
 	if ok || extended.CacheUntil != 1095 || extended.HoldUntil != 1100 || len(extended.Reasons) == 0 {
 		t.Fatal("cached address did not extend hold", extended)
 	}
+	// Whoever waits must see which answer is meant.
+	if want := "The resolver still remembers printer.lab.test. A 192.0.2.50. Wait until this ends in its cache."; !slices.Contains(extended.Reasons, want) {
+		t.Errorf("no %q in %q", want, extended.Reasons)
+	}
+	s.Answers[0].Status, s.Answers[0].Values = "NOERROR", []string{p.Claim.Address}
+	s.Answers[1].Status = "SERVFAIL"
+	late, _ := p.UpdateHold(h, s, time.Unix(1036, 0))
+	for _, want := range []string{"The authority still answers printer.lab.test. A with 192.0.2.50. Check who publishes it.", "The authority gave no usable answer for 50.2.0.192.in-addr.arpa. PTR. Check it, and then check again here."} {
+		if !slices.Contains(late.Reasons, want) {
+			t.Errorf("no %q in %q", want, late.Reasons)
+		}
+	}
+	s.Answers[0].Status, s.Answers[0].Values, s.Answers[1].Status = "NXDOMAIN", nil, "NXDOMAIN"
 	s.Answers[2] = cached
 	if _, ok := p.UpdateHold(extended, s, time.Unix(1037, 0)); ok {
 		t.Fatal("lost extended cache deadline")

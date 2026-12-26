@@ -45,9 +45,20 @@ def broken(files):
     return out
 
 
+def listed(root):
+    """All files of this tree, without what builds and downloads leave there."""
+    try:
+        return subprocess.check_output(['git', '-C', root, 'ls-files', '-co', '--exclude-standard'], text=True, stderr=subprocess.DEVNULL).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        # The source archive has no Git folder.
+        skip = {'.git', 'build', 'dist', 'node_modules'}
+        found = (path.relative_to(root) for path in root.rglob('*') if path.is_file())
+        return [path.as_posix() for path in found if not skip.intersection(path.parts)]
+
+
 if __name__ == '__main__':
     root = Path(sys.argv[1]).resolve()
-    names = subprocess.check_output(['git', '-C', root, 'ls-files', '-co', '--exclude-standard'], text=True).splitlines()
+    names = listed(root)
     files = {name: (root / name).read_bytes() if name.endswith('.md') else b'' for name in names if (root / name).is_file()}
     if found := broken(files):
         sys.exit('\n'.join(found))

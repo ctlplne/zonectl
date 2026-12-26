@@ -59,6 +59,13 @@ func TestExplainDevice(t *testing.T) {
 		"never for a class": {guest, "has 192.0.2.101", func(l *DeviceLook) {
 			l.Given.Levels = append(l.Given.Levels, DHCPLevel{Kind: "class", Name: "printers", Options: []DHCPOption{{Name: "ntp-servers", Never: true}}})
 		}, []string{"ntp-servers: 192.0.2.5, from the pool 192.0.2.100-192.0.2.149."}},
+		"plan disagrees": {printer, "has 192.0.2.50 until", func(l *DeviceLook) {
+			l.Plan = []Assignment{{Address: "192.0.2.7", Name: "other.lab.test.", Device: "02:00:00:00:00:aa"}, {Address: "192.0.2.45", Name: "printer-07.lab.test.", Device: printer, Owner: "Facilities"}}
+		}, []string{"The address plan has 192.0.2.45 for it, so the plan and the DHCP server disagree. Decide with the owner which one is right. Its owner there is Facilities."}},
+		"plan agrees": {printer, "has 192.0.2.50 until", func(l *DeviceLook) { l.Plan = []Assignment{{Address: "192.0.2.50", Device: printer}} }, []string{"The address plan has the same address for it."}},
+		"plan has another device": {phone, "It moves to 192.0.2.60", func(l *DeviceLook) {
+			l.Plan = []Assignment{{Address: "192.0.2.60", Name: "door.lab.test.", Device: "02:00:00:00:00:aa"}}
+		}, []string{"The address plan has 192.0.2.60 for another device, door.lab.test. 02:00:00:00:00:aa."}},
 		"a zone is silent": {guest, "has 192.0.2.101", func(l *DeviceLook) { l.Partly = "example.com." }, []string{"More names can stand in example.com., which cannot be read now."}},
 	} {
 		l := base()

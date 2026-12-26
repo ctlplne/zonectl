@@ -297,7 +297,23 @@ func TestScaleControlPlaneHistory(t *testing.T) {
 	if err != nil || resp.StatusCode != 200 || size < 10<<20 {
 		t.Fatal("the history is not complete", resp.StatusCode, size, err)
 	}
-	if took > 30*time.Second || more > 64 {
+	// Whoever opens a change reads its events. The target is that of any other look at
+	// one site, and the old observations must not matter.
+	var reads []time.Duration
+	for i := range 100 {
+		r := httptest.NewRequest("GET", fmt.Sprintf("http://%s/v1/evidence?id=change-%05d", endpoint, i+1), nil)
+		r.Header.Set("Authorization", "Bearer "+scaleToken)
+		w := httptest.NewRecorder()
+		start := time.Now()
+		e.ServeHTTP(w, r)
+		reads = append(reads, time.Since(start))
+		if w.Code != 200 || strings.Count(w.Body.String(), `"Kind"`) != 12 {
+			t.Fatal("not all events of a change", w.Code, w.Body)
+		}
+	}
+	slices.Sort(reads)
+	t.Logf("events of one change: p50=%s p95=%s p99=%s", reads[50].Round(time.Millisecond), reads[95].Round(time.Millisecond), reads[99].Round(time.Millisecond))
+	if took > 30*time.Second || more > 64 || reads[95] > 500*time.Millisecond || reads[99] > time.Second {
 		t.Fatal("a declared target was missed")
 	}
 }

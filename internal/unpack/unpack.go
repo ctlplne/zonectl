@@ -99,15 +99,21 @@ func Files(b Bundle) (map[string][]byte, error) {
 	if err := zones(s, b.Zones, out, note); err != nil {
 		return nil, err
 	}
-	if b.Policy != "" {
-		note("%s holds rules about names of others, such as blocked ones. Load it as a response policy zone (RPZ), and not as an ordinary zone.", b.Policy)
-	}
 	resolver(b.Settings, out, note)
 	if err := kea(s, b.Settings, out, note); err != nil {
 		return nil, err
 	}
 	if err := netbox(s, extra, out, note); err != nil {
 		return nil, err
+	}
+	if list := s.Findings(s.Read()); len(list) > 0 {
+		rows := [][]string{{"address", "name", "source", "problem", "action"}}
+		for _, f := range list {
+			rows = append(rows, []string{f.Address, f.Name, f.Source, oneLine(f.Problem), oneLine(f.Action)})
+		}
+		if out["findings.csv"], err = table(quoted(rows)); err != nil {
+			return nil, err
+		}
 	}
 	var text strings.Builder
 	fmt.Fprintf(&text, "Site %s of %s, exported %s.\nCheck every point below before you serve anything from these files.\n", s.Scope.Site, s.Scope.Tenant, b.Created.UTC().Format(time.RFC3339))
@@ -120,13 +126,44 @@ func Files(b Bundle) (map[string][]byte, error) {
 			fmt.Fprintln(&text, "- Nothing.")
 		}
 	}
+	apart := s.Disagreements(s.Read())
+	if len(apart) > 0 {
+		section("Decide first, because the plan and the services disagree", append([]string{"plan.csv and the files for NetBox follow the plan. The zone files and the file for Kea follow the services."}, apart...))
+	}
+	section("How to use the files", usage(b, out))
 	section("Left out or changed in these files", notes)
-	section("Exceptions recorded with the export", b.Exceptions)
+	section("Exceptions recorded with the export", slices.DeleteFunc(slices.Clone(b.Exceptions), func(text string) bool { return slices.Contains(apart, text) }))
 	out["REVIEW.txt"] = []byte(text.String())
 	return out, nil
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// usage says what each file is for. Whoever reads it may have no zonectl any more.
+func usage(b Bundle, out map[string][]byte) []string {
+	lines := []string{"Never load them into a second server while the old one still answers for a zone or serves the subnet."}
+	add := func(path, text string) {
+		if out[path] != nil {
+			lines = append(lines, path+" "+text)
+		}
+	}
+	example := strings.TrimSuffix(b.Inventory.Scope.Zone, ".")
+	lines = append(lines, "The files in zones are standard zone files. BIND 9, NSD and Knot name such a file in their configuration. PowerDNS reads one with a command such as: pdnsutil load-zone "+example+" zones/"+example+".zone")
+	add("zones/"+strings.TrimSuffix(b.Policy, ".")+".zone", "holds rules about names of others, such as blocked ones. Load it as a response policy zone (RPZ), and not as an ordinary zone. BIND 9 has response-policy for that, and PowerDNS Recursor has rpzFile in its Lua configuration.")
+	add("resolver/forward-zones.txt", "says which servers the resolver asked for a zone. PowerDNS Recursor reads it with the setting forward-zones-file.")
+	add("resolver/allow-from.txt", "says who may ask the resolver. PowerDNS Recursor reads it with the setting allow-from-file.")
+	add("kea-dhcp4.json", "holds the subnet. Copy it into the configuration of your Kea server, and test that before you use it: kea-dhcp4 -t FILE")
+	add("kea-dhcp6.json", "holds the subnet. Copy it into the configuration of your Kea server, and test that before you use it: kea-dhcp6 -t FILE")
+	add("plan.csv", "is the address plan with the devices that zonectl added. Every spreadsheet opens it, and zonectl reads it again.")
+	add("networks.csv", "is the network plan. Every spreadsheet opens it, and zonectl reads it again.")
+	add("domains.csv", "is the register of domains with their owners and dates. Every spreadsheet opens it, and zonectl reads it again.")
+	add("source-records.csv", "names each record of the product that owned the plan.")
+	add("findings.csv", "lists what did not fit together at the time of the export, and what to do about it.")
+	if slices.ContainsFunc(slices.Collect(maps.Keys(out)), func(path string) bool { return strings.HasPrefix(path, "netbox/") }) {
+		lines = append(lines, "The files in netbox are for the import pages of NetBox 4. Import them in the order of their numbers. If a number is missing, there was nothing of that kind.")
+	}
+	return lines
+}
 
 func planCSV(plan []ddi.Assignment) ([]byte, error) {
 	rows := [][]string{{"address", "name", "device", "owner"}}
@@ -429,7 +466,11 @@ func kea(s ddi.Snapshot, own []ddi.Record, out map[string][]byte, note func(stri
 			note("The DHCP server also had this, and it is not in %s: %s", name, x)
 		}
 	}
-	if len(n.Leases) > 0 {
+	switch len(n.Leases) {
+	case 0:
+	case 1:
+		note("One lease was seen at the time of the export. It is not in %s. An address without a lease there can still be in use.", name)
+	default:
 		note("%d leases were seen at the time of the export. They are not in %s. An address without a lease there can still be in use.", len(n.Leases), name)
 	}
 	for _, c := range n.Classes {

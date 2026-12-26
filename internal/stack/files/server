@@ -141,17 +141,26 @@ backup(){
  # Kea moves leases from the first of these files to the next, so nothing can slip
  # through in this order. The last line may be half written.
  for part in '' .1 .completed .2; do for f in 4 6; do
-  if [ -f "/var/lib/kea/kea-leases$f.csv$part" ]; then
-   cp "/var/lib/kea/kea-leases$f.csv$part" "$work/state/kea/" 2>/dev/null || continue
-   if [ -n "$(tail -c1 "$work/state/kea/kea-leases$f.csv$part")" ]; then sed -i '$d' "$work/state/kea/kea-leases$f.csv$part"; fi
+  from=/var/lib/kea/kea-leases$f.csv$part to=$work/state/kea/kea-leases$f.csv$part
+  if [ ! -f "$from" ]; then continue; fi
+  if cp "$from" "$to" 2>"$work/log"; then
+   if [ -n "$(tail -c1 "$to")" ]; then sed -i '$d' "$to"; fi
+  elif [ -e "$from" ]; then
+   cat "$work/log" >&2; stop 'The leases cannot be copied, so there is no backup.'
+  else
+   rm -f "$to" # Kea has just moved it on.
   fi
  done; done
  # IPv6 devices know the server by this number.
  if [ -f /var/lib/kea/kea-dhcp6-serverid ]; then cp /var/lib/kea/kea-dhcp6-serverid "$work/state/kea/"; fi
  # The files of this script, and those that the resolver wrote beside them.
+ [ -s /etc/zonectl/server/files.list ] || stop 'The list /etc/zonectl/server/files.list is missing, so nobody knows what belongs into the backup.'
  { awk '{print $4}' /etc/zonectl/server/files.list; for path in "$resolver"/*.conf; do echo "${path#/}"; done; } | sort -u >"$work/names"
  tar -C / -cf "$work/state/files.tar" -T "$work/names" etc/zonectl
  (cd / && as postgres pg_dump -Fc zonectl) >"$work/state/zonectl.dump"
+ # What cannot be read again is no backup.
+ [ "$(sqlite3 "$work/state/zones.sqlite3" 'PRAGMA quick_check; SELECT count(*)>0 FROM domains' | xargs)" = 'ok 1' ] || stop 'The saved zones cannot be read again, so there is no backup.'
+ (cd / && as postgres pg_restore -l) <"$work/state/zonectl.dump" >"$work/log" 2>&1 || stop 'The saved history cannot be read again, so there is no backup.'
  (cd "$work/state" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + >SHA256SUMS)
  tar -C "$work" -cf "$work/backup.tar" state
  mv "$work/backup.tar" "$out"

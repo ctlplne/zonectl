@@ -103,6 +103,6 @@ func unpackTo(from, dir string, w io.Writer) error {
 		}
 		fmt.Fprintln(w, path)
 	}
-	fmt.Fprintln(w, "Read REVIEW.txt first. It lists what these files leave out.")
+	fmt.Fprintln(w, "Read REVIEW.txt first. It says how to use these files and what they leave out.")
 	return nil
 }

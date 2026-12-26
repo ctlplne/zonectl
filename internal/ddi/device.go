@@ -49,8 +49,9 @@ type DeviceLook struct {
 	Job     *Plan          // the open change of this device, if it has one
 	Changes []RecordChange // of the settings
 	Records []Record
-	Unread  string // why the zones could not be read
-	Partly  string // further zones that could not be read
+	Unread  string       // why the zones could not be read
+	Partly  string       // further zones that could not be read
+	Plan    []Assignment // the last saved address plan
 }
 
 // Find reads what a person typed: an identifier, an address or a name. Either
@@ -243,7 +244,27 @@ func (l DeviceLook) Explain(typed string, now time.Time) (Explained, error) {
 		step("Limit", "%s", Sentence(text))
 	}
 	l.names(cmp.Or(at, home), step)
+	l.plan(device, cmp.Or(home, at), step)
 	return out, nil
+}
+
+// plan compares the address with the saved address plan, which the DHCP server does
+// not know. A device from a pool needs no place there.
+func (l DeviceLook) plan(device, at string, step func(string, string, ...any)) {
+	for _, a := range l.Plan {
+		owner := ""
+		if a.Owner != "" {
+			owner = " Its owner there is " + a.Owner + "."
+		}
+		switch mine := a.Device == device && device != ""; {
+		case mine && a.Address == at:
+			step("Plan", "The address plan has the same address for it.%s", owner)
+		case mine:
+			step("Plan", "The address plan has %s for it, so the plan and the DHCP server disagree. Decide with the owner which one is right.%s", a.Address, owner)
+		case a.Address == at && at != "":
+			step("Plan", "The address plan has %s for another device, %s %s.%s", at, a.Name, a.Device, owner)
+		}
+	}
 }
 
 func (l DeviceLook) times(step func(string, string, ...any)) {

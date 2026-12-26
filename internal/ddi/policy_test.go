@@ -273,6 +273,22 @@ func TestExplainName(t *testing.T) {
 			l.Rules.Unread = map[string]string{AccessType: "PowerDNS Recursor unavailable", ForwardType: "PowerDNS Recursor unavailable"}
 			l.Resolver, l.Authority = good("192.0.2.80"), good("192.0.2.80")
 		}, "The client 192.0.2.46 gets: 192.0.2.80.", []string{"The resolver does not tell who may ask it. PowerDNS Recursor unavailable.", "does not tell which servers it asks"}},
+		"plan agrees": {"web.lab.test.", "A", "", func(l *Look) {
+			l.Resolver, l.Authority = good("192.0.2.80"), good("192.0.2.80")
+			l.Plan = []Assignment{{Address: "192.0.2.7", Name: "other.lab.test."}, {Address: "192.0.2.80", Name: "web.lab.test."}}
+		}, "get: 192.0.2.80", []string{"The address plan says the same."}},
+		"plan disagrees": {"web.lab.test.", "A", "", func(l *Look) {
+			l.Resolver, l.Authority = good("192.0.2.80"), good("192.0.2.80")
+			l.Plan = []Assignment{{Address: "192.0.2.79", Name: "web.lab.test."}}
+		}, "get: 192.0.2.80", []string{"The address plan has 192.0.2.79 for it, so the plan and DNS disagree. Decide with the owner which one is right."}},
+		"plan of an address": {"79.2.0.192.in-addr.arpa.", "PTR", "", func(l *Look) {
+			l.Resolver, l.Authority = none, none
+			l.Plan = []Assignment{{Address: "192.0.2.79", Name: "web.lab.test."}}
+		}, "get: no such name", []string{"The address plan has web.lab.test. for it, so the plan and DNS disagree."}},
+		"plan beside a silent resolver": {"web.lab.test.", "A", "", func(l *Look) {
+			l.Resolver, l.Authority = Reply{Problem: "No answer."}, good("192.0.2.80")
+			l.Plan = []Assignment{{Address: "192.0.2.80", Name: "web.lab.test."}}
+		}, "", []string{"The address plan has 192.0.2.80 for it."}},
 		"other type": {"web.lab.test.", "MX", "", func(l *Look) {
 			l.Resolver, l.Authority = Reply{Status: "NOERROR", TTL: 9}, Reply{Status: "NOERROR", TTL: 9}
 		}, "get: no record of this type.", []string{"has this name, but no MX record"}},

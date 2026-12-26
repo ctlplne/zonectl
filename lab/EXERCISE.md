@@ -27,7 +27,7 @@ At the desk prompt, enter `role operator`, then `look`. The `role` command also 
 | `picture` | Save a full-page PNG with the credential field covered. Open the printed local path. |
 | `key Tab`, `key Shift+Tab`, `key Enter` | Navigate and activate the focused control. The prompt reports focus and page status. |
 | `click Reload` | Click by exact visible button or link label. For a collapsible section, use a unique part of its summary. |
-| `fill Owner=Facilities` | Fill a visible input by its label. Use a four-digit year and ISO dates. |
+| `fill Owner=Facilities` | Fill a visible input by its label. Use a four-digit year and ISO dates. For a list, write one of its entries, such as `fill Record type to explain=PTR`. |
 | `plan` or `report` | Attach the supplied CSV or most recently collected client JSON to the visible file field. Submission is a separate browser action. |
 | `status`, `help`, `quit` | Read the page status, list controls, or close the browser. |
 

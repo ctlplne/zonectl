@@ -19,7 +19,7 @@ HELP = """Browser
   look                    See accessible names and controls
   text | status | picture Read the page, check status or save a screenshot
   click Label             Exact button or link, or a unique part of a summary
-  fill Label=value        Use YYYY-MM-DD for a date
+  fill Label=value        Use YYYY-MM-DD for a date, or an entry of a list
   key Tab                 Also Shift+Tab, Enter, Space, Escape, ArrowUp, ArrowDown
   plan | report           Attach the lab CSV or the last collected client report
 Lab equipment

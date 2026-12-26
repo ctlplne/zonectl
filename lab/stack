@@ -268,6 +268,23 @@ runuser -u pdns -- pdnsutil show-zone office.example 2>/dev/null | grep '^DS = '
 zonectl history | sha256sum >/root/history
 cat /var/lib/kea/kea-dhcp6-serverid >/root/identity
 cd /root
+# A backup that lacks a part, or that nobody can read again, must not look like one.
+mkdir -p /opt/wrong/leases /opt/wrong/history /opt/wrong/zones
+cat >/opt/wrong/leases/cp <<'END'
+#!/bin/sh
+case "$1" in */kea-leases4.csv) echo 'No space left on device' >&2; exit 1 ;; esac
+exec /usr/bin/cp "$@"
+END
+printf '#!/bin/sh\necho PGDMP\n' >/opt/wrong/history/pg_dump
+cat >/opt/wrong/zones/sqlite3 <<'END'
+#!/bin/sh
+case "$2" in .backup*) f=${2#*"'"}; echo half >"${f%"'"}" ;; *) exec /usr/bin/sqlite3 "$@" ;; esac
+END
+chmod 755 /opt/wrong/*/*
+for part in leases history zones; do
+ if PATH="/opt/wrong/$part:$PATH" zonectl-server backup wrong.tar >/root/out 2>&1 || [ -e wrong.tar ] || ! grep -q "The .*$part cannot be .* so there is no backup" /root/out; then echo "a backup without $part"; cat /root/out; exit 1; fi
+done
+echo 'PASS a backup without leases, or with a history or zones that cannot be read again, was refused and left no file'
 zonectl-server backup server.tar
 test "$(stat -c '%a %U' /root/server.tar)" = '600 root'
 if zonectl-server backup server.tar >/root/out 2>&1; then exit 1; fi
