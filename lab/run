@@ -83,7 +83,7 @@ case "${ZONECTL_LAB:-}" in
  '') ;;
  current)
   case "${1:-}" in
-   ''|managed|exercise|restore|dual|managed6|routed|relay|relay-managed|views|replicas|signed|ddns|transfers) image=zonectl-lab:current ;;
+   ''|managed|exercise|restore|dual|managed6|routed|relay|relay-managed|views|replicas|signed|ddns|transfers|ha|ha-managed) image=zonectl-lab:current ;;
    *) echo 'This fixture needs its own lab image.' >&2; exit 1 ;;
   esac ;;
  *) echo 'ZONECTL_LAB must be current or empty.' >&2; exit 1 ;;

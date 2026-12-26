@@ -39,7 +39,8 @@ test "$(grep -c '^GET ' /run/read-trace)" = 4
 test "$(grep -cx 'config-get' /run/read-trace)" = 2
 test "$(grep -cx 'lease4-get-all' /run/read-trace)" = 2
 sort /run/read-trace | uniq -c
-jq -e '
+jq -es '
+ length==1 and (.[0] |
  (.Snapshot.Sources|length)==4 and
  all(.Snapshot.Sources[]; .Problem=="") and
  (.Snapshot.Answers|length)==4 and
@@ -50,7 +51,7 @@ jq -e '
  any(.Findings[]; .Problem|contains("Reservation differs")) and
  any(.Findings[]; .Problem|contains("TXT")) and
  any(.Findings[]; .Problem|contains("A differs")) and
- any(.Findings[]; .Problem|contains("PTR differs"))
+ any(.Findings[]; .Problem|contains("PTR differs")))
 ' /run/current
 echo "PASS preview, saved inventory, forward/reverse mismatch and reservation conflict. Elapsed $(($(date +%s%3N)-start)) ms"
 echo "PASS unchanged zone database, live subnet configuration and leases"

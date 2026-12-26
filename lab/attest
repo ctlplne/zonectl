@@ -14,12 +14,12 @@ docker exec zonectl-ddi-device sh -ec '
  forward=$(dig +time=2 +tries=1 +short @"$ask" "$name" A)
  jq -n --arg mac "$mac" --arg ip "$address" --arg domain "$4" --arg ns "$servers" --arg name "$name" --arg a "$forward" --argjson life "$5" --argjson bound "$bound" --argjson renewed "$6" "{Device:\$mac,Address:\$ip,Domain:\$domain,DNS:\$ns,Forward:\$a,Reverse:\$name,Lifetime:\$life,Bound:\$bound,Renewed:\$renewed,Queried:(now|floor),Location:\"bench/internal\"}"
 ' | docker exec -e MODE="${1:-verify}" -i zonectl-ddi-service sh -ec '
- jq -s ".[0]*.[1]" /run/approve - >/run/client-report
+ jq -es "if length==2 and all(.[]; type==\"object\") then .[0]*.[1] else error(\"Expected an approval and one client report\") end" /run/approve - >/run/client-report
  if [ "$MODE" = collect ];then exit;fi
  export ZONECTL_TOKEN_FILE=/run/zc/client
  jq ".Renewed=.Bound" /run/client-report >/run/incomplete
  if zonectl observe /run/incomplete >/dev/null 2>&1;then exit 1;fi
  zonectl observe /run/client-report >/run/verified || { cat /run/verified;exit 1; }
- jq -e ".State==\"verified\"" /run/verified
+ jq -es "length==1 and .[0].State==\"verified\"" /run/verified
  echo "PASS rejected incomplete renewal and verified independent client report and live provider data"
 '

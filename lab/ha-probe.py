@@ -87,6 +87,8 @@ for xid, at in sent.items():
     begin = begin or at
     longest = max(longest, at - begin + EVERY)
 by = {}
-for _, server in got.values():
-    by[server] = by.get(server, 0) + 1
+# Count each question once, including a late reply in Unanswered only.
+for elapsed, server in got.values():
+    if elapsed <= WAIT:
+        by[server] = by.get(server, 0) + 1
 json.dump({'Asked': len(sent), 'Unanswered': len(silent), 'LongestSilence': round(longest, 1), 'AnsweredBy': by}, open(OUT, 'w'))

@@ -16,8 +16,9 @@ phase(){
 kea(){ printf '%s' "$2" | docker exec -i "$1" socat -t 5 - UNIX-CONNECT:/run/kea/dhcp4.sock; }
 status(){ kea "$1" '{"command":"status-get"}' | docker exec -i "$first" jq -r '.arguments["high-availability"][0]["ha-servers"].local|.state+" "+(.scopes|sort|join(","))'; }
 mode=$(kea "$first" '{"command":"status-get"}' | docker exec -i "$first" jq -r '.arguments["high-availability"][0]["ha-mode"]')
-duty=; if [ "$mode" = load-balancing ];then duty=second;fi
+case "$mode" in hot-standby) duty= ;; load-balancing) duty=second ;; *) echo "Unknown HA mode" >&2;exit 1 ;; esac
 beat=$(docker exec "$first" jq '.Dhcp4["hooks-libraries"][].parameters["high-availability"]//empty|.[0]["heartbeat-delay"]' /run/kea/kea.conf)
+case "$beat" in ''|0|*[!0-9]*) echo 'Missing or invalid HA heartbeat' >&2; exit 1 ;; esac
 # What each server uses now, and what it would use after its next start.
 subnet='.Dhcp4.subnet4[0]'
 live(){ kea "$1" '{"command":"config-get"}' | docker exec -i "$first" jq -c ".arguments|$subnet|$2"; }
@@ -49,16 +50,25 @@ started(){
 stopped(){ docker exec "$client" sh -c 'if [ -s /run/probe.pid ];then kill "$(cat /run/probe.pid)" 2>/dev/null; rm -f /run/probe.pid; for n in $(seq 1 30);do test -s /run/probe.json && exit 0; sleep 1;done; cat /run/probe.log; exit 1;fi'; }
 answered(){
  echo "$1: $(docker exec "$client" cat /run/probe.json)"
- docker exec "$client" jq -e '.Asked>50 and .LongestSilence<=3 and .Unanswered*20<=.Asked' /run/probe.json >/dev/null || { echo 'devices waited too long for an answer' >&2; exit 1; }
+ docker exec "$client" jq -es '
+  def count: type=="number" and .>=0 and floor==.;
+  length==1 and (.[0] |
+   (.Asked|count) and .Asked>50 and
+   (.LongestSilence|type=="number" and .>=0 and .<=3) and
+   (.Unanswered|count) and .Unanswered*20<=.Asked and
+   (.AnsweredBy|type=="object" and length>0 and
+    all(to_entries[]; (.key=="192.0.2.10" or .key=="192.0.2.11") and (.value|count and .>0))) and
+   ([.AnsweredBy[]]|add)+.Unanswered==.Asked)
+ ' /run/probe.json >/dev/null || { echo 'devices waited too long for an answer' >&2; exit 1; }
 }
 trap 'stopped || true' EXIT
 started
 one=$(sets "$first"); two=$(sets "$second")
 phase started <<'INNER'
 zonectl refresh /lab/plan.csv >/run/before-pair
-jq -e '.Snapshot.Peer.Updates and all(.Findings[]; .Source!="Kea peer")' /run/before-pair >/dev/null || { jq '.Findings' /run/before-pair; exit 1; }
+jq -es 'length==1 and (.[0] | .Snapshot.Peer.Updates and all(.Findings[]; .Source!="Kea peer"))' /run/before-pair >/dev/null || { jq '.Findings' /run/before-pair; exit 1; }
 ZONECTL_TOKEN_FILE=/run/zc/developer zonectl request /lab/request.json >/run/proposed
-jq -e '.Plan.Steps[1].After|endswith("at first and second")' /run/proposed >/dev/null
+jq -es 'length==1 and (.[0] | .Plan.Steps[1].After|endswith("at first and second"))' /run/proposed >/dev/null
 jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/approve
 ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl approve /run/approve >/run/approved
 # Management dies between the two servers, while the second one answers for both.
@@ -73,11 +83,11 @@ phase finished <<'INNER'
 sh /lab/api
 for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
 zonectl refresh /lab/plan.csv >/run/torn
-jq -e 'any(.Findings[]; .Source=="Kea peer" and (.Problem|contains("second also answers the devices of first")))' /run/torn >/dev/null || { jq '.Findings' /run/torn; exit 1; }
-zonectl changes | jq -e '.[0].State=="reserving"' >/dev/null
+jq -es 'length==1 and (.[0] | any(.Findings[]; .Source=="Kea peer" and (.Problem|contains("second also answers the devices of first"))))' /run/torn >/dev/null || { jq '.Findings' /run/torn; exit 1; }
+zonectl changes | jq -es 'length==1 and (.[0] | .[0].State=="reserving")' >/dev/null
 for n in 1 2 3;do if zonectl apply /run/approve >/run/applied 2>&1;then break;fi; cat /run/applied; sleep 5;done
-jq -e '.State=="awaiting-observation"' /run/applied >/dev/null
-zonectl evidence printer-07-001 | jq -e '[.[]|select(.Kind=="dispatch" and .Body.Action=="config-set")|.Body.Server]==["second","first","first"]' >/dev/null
+jq -es 'length==1 and (.[0] | .State=="awaiting-observation")' /run/applied >/dev/null
+zonectl evidence printer-07-001 | jq -es 'length==1 and (.[0] | [.[]|select(.Kind=="dispatch" and .Body.Action=="config-set")|.Body.Server]==["second","first","first"])' >/dev/null
 INNER
 both "$addresses" '["192.0.2.46","192.0.2.50"]'
 test "$(sets "$first") $(sets "$second")" = "$((one+1)) $((two+1))"
@@ -125,11 +135,11 @@ if zonectl record publish rec-pair-0001 "$(revision rec-pair-0001)" >/dev/null 2
 sleep 1; test ! -e /run/interrupt-before-set
 sh /lab/api
 for i in $(seq 1 30); do if zonectl ready >/dev/null 2>&1; then break; fi; sleep 1; done
-zonectl records DHCP | jq -e '.Problems==["second and first have different settings for this subnet: lease-time, ntp-servers, pool. A change is still under way, or someone changed only one of them."]' >/dev/null || { zonectl records DHCP | jq .Problems; exit 1; }
+zonectl records DHCP | jq -es 'length==1 and (.[0] | .Problems==["second and first have different settings for this subnet: lease-time, ntp-servers, pool. A change is still under way, or someone changed only one of them."])' >/dev/null || { zonectl records DHCP | jq .Problems; exit 1; }
 if as reviewer record cancel rec-pair-0001 "$(revision rec-pair-0001)" 'Not now' >/run/refused 2>&1;then echo 'half a change was cancelled'; exit 1;fi
 grep -q 'One server of the DHCP pair has this change already' /run/refused
 for n in 1 2 3;do if zonectl record publish rec-pair-0001 "$(revision rec-pair-0001)" >/run/published 2>&1;then break;fi; cat /run/published; sleep 5;done
-jq -e '.State=="verified"' /run/published >/dev/null || { cat /run/published; exit 1; }
+jq -es 'length==1 and (.[0] | .State=="verified")' /run/published >/dev/null || { cat /run/published; exit 1; }
 INNER
 both '[([.["option-data"][]|select(.name=="ntp-servers").data]|join(" ")),.["valid-lifetime"],.pools[0].pool]' '["192.0.2.10",60,"192.0.2.100-192.0.2.140"]'
 test "$(sets "$first") $(sets "$second")" = "$((one+1)) $((two+1))"
@@ -141,7 +151,7 @@ ZONECTL_TOKEN_FILE=/run/zc/developer zonectl retire /run/retire-request >/run/re
 jq '{ID:.Plan.ID,Revision}' /run/retirement >/run/removal
 ZONECTL_TOKEN_FILE=/run/zc/reviewer zonectl review /run/removal >/dev/null
 for n in 1 2 3;do if zonectl withdraw /run/removal >/run/hold 2>&1;then break;fi; cat /run/hold; sleep 5;done
-jq -e '.State=="on-hold" and .Hold.LeaseUntil>now' /run/hold >/dev/null
+jq -es 'length==1 and (.[0] | .State=="on-hold" and (.Hold.LeaseUntil|type=="number" and .>now))' /run/hold >/dev/null
 INNER
 both "$addresses" '["192.0.2.46"]'
 stopped
@@ -151,11 +161,11 @@ echo "PASS while $mode servers changed one after the other with a heartbeat of $
 phase released <<'INNER'
 for i in $(seq 1 90);do
  zonectl release /run/removal >/run/checkhold
- if jq -e '.State=="retired"' /run/checkhold >/dev/null;then break;fi
+ if jq -es 'length==1 and (.[0] | .State=="retired")' /run/checkhold >/dev/null;then break;fi
  sleep 2
 done
-jq -e '.State=="retired"' /run/checkhold >/dev/null || { jq .Hold /run/checkhold; exit 1; }
-zonectl refresh /lab/plan.csv | jq -e 'all(.Findings[]; .Source!="Kea peer")' >/dev/null
+jq -es 'length==1 and (.[0] | .State=="retired")' /run/checkhold >/dev/null || { jq .Hold /run/checkhold; exit 1; }
+zonectl refresh /lab/plan.csv | jq -es 'length==1 and (.[0] | all(.Findings[]; .Source!="Kea peer"))' >/dev/null
 INNER
 normal
 echo 'PASS the reservation left both servers, and the address was released after its lease had ended at both'

@@ -12,6 +12,7 @@ case "${1:-}" in
  pinned) mac=02:00:00:00:00:08; address=192.0.2.51; name=printer-08.lab.test ;;
  *) echo 'use discrepancy, printer, netbox, ddi, pinned or reuse'; exit 1 ;;
 esac
+docker cp lab/check-lease.awk "$client:/run/check-lease.awk"
 docker cp lab/lease-hook "$client:/run/lease-hook"
 docker exec "$client" sh -ec '
  alive(){ for d in /proc/[0-9]*; do if [ "$(cat "$d/comm" 2>/dev/null)" = "$1" ] && ! grep -qs "^State:.Z" "$d/status"; then return 0; fi; done; return 1; }
@@ -26,13 +27,11 @@ docker exec "$client" sh -ec '
 docker exec -d "$client" sh -ec 'echo $$ >/run/client.pid; exec dhclient -4 -d -v -pf /run/dhcp.pid -lf /run/client.leases -sf /run/lease-hook ddi0 >/run/client.log 2>&1'
 docker exec "$client" sh -ec '
  for i in $(seq 1 45);do
-  if grep -q "^RENEW " /run/observations;then break;fi
+  if grep -Fq "RENEW $1 $4 $5 30 " /run/observations;then break;fi
   sleep 1
  done
  cat /run/observations
- for action in BOUND RENEW;do
-  grep -Fq "$action $1 $4 $5 30 " /run/observations || { tail -15 /run/client.log;exit 1; }
- done
+ awk -v address="$1" -v resolvers="$4" -v domain="$5" -f /run/check-lease.awk /run/observations || { tail -15 /run/client.log;exit 1; }
  ip -4 addr show dev ddi0 | grep -F "$1/24"
  for port in 5300 53;do
   test "$(dig +time=3 +tries=1 +short @192.0.2.10 -p "$port" "$2" A)" = "$1"
@@ -47,5 +46,5 @@ if [ "${2:-}" = serving ];then exit 0;fi
 docker exec zonectl-ddi-service sh -ec '
  export ZONECTL_TOKEN_FILE=/run/zc/netops
  zonectl refresh /lab/plan.csv >/run/leased
- jq -e --arg mac "$1" --arg ip "$2" "any(.Snapshot.Network.Leases[]; .Address==\$ip and .Device==\$mac and .State==0 and .End>now)" /run/leased
+ jq -es --arg mac "$1" --arg ip "$2" "length==1 and any(.[0].Snapshot.Network.Leases[]; .Address==\$ip and .Device==\$mac and .State==0 and .End>now)" /run/leased
 ' sh "$mac" "$address"

@@ -1467,6 +1467,24 @@ Kea can acknowledge an early renewal with the time left on the existing lease. F
 
 The restore imports the IPv4 lab plan, reservation settings and records into empty servers. PowerDNS 5 sets a serial update policy on new zones. The restore fixture clears it before import so both SOA serials must match the export exactly. Keep the original history and review the exclusions printed by the restore. This exercise covers one host, one site and a stock ISC client. It does not qualify a production migration.
 
+For a separate Kea 3.2.1 hot-standby rehearsal, use the same image on three fresh guests. Each peer listens for heartbeats on its private link. The HTTPS control-agent fixture above requires Kea 2. Run the following from the project root.
+
+```sh
+(
+  set -e
+  export ZONECTL_LAB=current
+  ./lab/run ha-managed
+  ./lab/run verify
+  ./lab/ha-setup hot-standby 1000
+  ./lab/client discrepancy
+  ./lab/ha-changes
+  ./lab/run verify
+  ./lab/run clean
+)
+```
+
+The test interrupts management between the two servers, counts accepted updates, renews the reserved address with each peer offline in turn and waits for both leases before releasing the address. An early reply that keeps the previous expiry never counts as a full renewal. The two servers share one physical host. Rehearse actual host and link loss separately.
+
 ## Relay and class-specific DHCPv4 options
 
 Build the dual image below first. The relay derivative adds the Debian ISC relay 4.4.3-P1-2 with automatic startup disabled. Use a clean lab.
