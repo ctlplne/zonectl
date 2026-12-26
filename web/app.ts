@@ -102,6 +102,10 @@ async function once(button:HTMLElement,work:()=>Promise<unknown>){
 // for its success. If only the new state cannot be read, the action still
 // counts, and nobody waits for a slow list to hear that it worked. If the action
 // was refused, the state may have changed before it.
+let refreshing=0
+function refreshNote(){
+ put('refresh-note',refreshing?'Refreshing the page. Details may still show the earlier state.':'')
+}
 function act(button:HTMLElement,work:()=>Promise<string>,draw:()=>Promise<unknown>=changes){
  const started=session
  return once(button,async()=>{
@@ -112,12 +116,23 @@ function act(button:HTMLElement,work:()=>Promise<string>,draw:()=>Promise<unknow
    if(!(e instanceof Stale))await draw().catch(()=>{})
    return
   }
-  let told=false
-  const tell=()=>{if(!told&&started===session)message(done);told=true}
-  const soon=setTimeout(tell,1000)
-  try{await draw();tell()}
+  // A write can finish long before the read that replaces the old state.
+  // A delayed refresh must not overwrite a newer action's message.
+  const last=said
+  let pending=false
+  const soon=setTimeout(()=>{
+   if(started!==session)return
+   pending=true
+   refreshing++
+   refreshNote()
+   if(last===said)message(done)
+  },1000)
+  try{await draw();if(started===session&&last===said)message(done)}
   catch(e){if(!(e instanceof Stale))show(done+' This page could not show the new state: '+words(e)+' Choose Reload.',true)}
-  finally{clearTimeout(soon)}
+  finally{
+   clearTimeout(soon)
+   if(pending&&started===session){refreshing--;refreshNote()}
+  }
  })
 }
 const submitter=(e:SubmitEvent)=>(e.submitter??(e.target as HTMLFormElement).querySelector('button')) as HTMLElement
@@ -462,6 +477,8 @@ const places=[...document.querySelectorAll<HTMLElement>('#workspace [id],#messag
 const guarded=[...document.querySelectorAll<HTMLElement>('#workspace [hidden]')]
 function resetSite(){
  session++
+ refreshing=0
+ refreshNote()
  for(const x of guarded)x.hidden=true
  for(const b of busy)b.removeAttribute('aria-disabled')
  busy=new Set()
@@ -1813,10 +1830,15 @@ async function fillChange(panel:HTMLElement,title:HTMLElement,{Plan:p,State:stat
  evidence.append(about,log)
  panel.append(evidence)
  const events=()=>api('evidence?id='+encodeURIComponent(p.ID)) as Promise<HistoryEvent[]>
+ let historyRead=0
  evidence.ontoggle=async()=>{
+  const read=++historyRead
   if(!evidence.open)return
-  try{drawHistory(log,await events())}
-  catch(e){if(!(e instanceof Stale))log.textContent=words(e)}
+  log.textContent='Loading change history…'
+  try{
+   const history=await events()
+   if(read===historyRead&&evidence.open)drawHistory(log,history)
+  }catch(e){if(read===historyRead&&!(e instanceof Stale))log.textContent=words(e)}
  }
  evidence.id='history-'+p.ID
  place(evidence)

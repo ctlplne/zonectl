@@ -19,7 +19,7 @@ The exercise reserves the network `zonectl-ddi-v1` and the containers `zonectl-d
 
 ## Operate the page
 
-At the desk prompt, enter `role operator`, then `look`. The `role` command also signs in, so you never need **Connect**. The page header shows who is signed in. **Disconnect** signs out. Each role starts on a fresh page with every section collapsed. On the same page, an open change stays open after an action. Sign-in uses temporary role files inside the guests. Never paste credentials into the prompt. The desk can switch among synthetic roles for training. Production separation of duties requires distinct people.
+At the desk prompt, enter `role operator`, then `look`. The `role` command also signs in, so you never need **Connect**. The page header shows who is signed in. **Disconnect** signs out. Each role starts on a fresh page. A change that needs your action can open automatically. Use `look` to check which sections are already open. On the same page, an open change stays open after an action. Sign-in uses temporary role files inside the guests. Never paste credentials into the prompt. The desk can switch among synthetic roles for training. Production separation of duties requires distinct people.
 
 | Command | Effect |
 | --- | --- |
@@ -32,7 +32,9 @@ At the desk prompt, enter `role operator`, then `look`. The `role` command also 
 | `station trace` | Count requests at the lab's PowerDNS and Kea management filters since the exercise started. |
 | `status`, `help`, `quit` | Read the page status, list controls, or close the browser. |
 
-Try keyboard navigation alongside visual inspection. Most commands take a few seconds, and connecting a client can take a minute. A refused command changes nothing, and you can try another one. Use `look` to find the exact label of a button, such as **Approve this revision** or **Approve retirement**. If an action is refused, check the current role, open section, field validation and page status. Use `text` to inspect history and long tables. The operator's export buttons save the browser downloads in the session directory. Treat all session files as private. The action log records the command category, UTC time, elapsed seconds and whether the desk handled that command. It does not certify an application outcome or identify the participant.
+Try keyboard navigation alongside visual inspection. Most commands take a few seconds, and connecting a client can take a minute. Use `look` to find the exact label of a button, such as **Approve this revision** or **Approve retirement**. If an action is refused, check the current role, open section, field validation and page status. Use `text` to inspect history and long tables. The operator's export buttons save the browser downloads in the session directory. Treat all session files as private. The action log records the command category, UTC finish time, seconds since the first prompt, command duration in seconds excluding typing time and whether the desk handled that command. It does not certify an application outcome or identify the participant.
+
+If the status says the page is refreshing, wait for the updated details before acting. History may need a separate read. If a role switch fails, check `status` and `look` for the signed-in role before doing anything else. If the console or role file is unavailable, use `quit`, run `./lab/run verify` and reopen `./lab/desk` on the same site. This keeps the saved plan and changes. If verification fails, stop. Never repeat an interrupted change until you have checked its state and history. The desk exits with a nonzero status if any command failed, even if you recovered later in that session.
 
 ## Equipment and roles
 
@@ -59,6 +61,8 @@ make clean-lab
 
 The lab copies your download to `build/exit.json` and writes `build/exit.sha256`. Archive both files before you try a different export. To repeat the same restore, clean the disposable lab first, then run `./lab/restore` without a filename. The checksum can detect changes since the copy. It cannot establish who produced the download. Use only your own synthetic exercise data. For independent signature checks, read the [offline verification guide](../cmd/zoneproof/README.md).
 
-Check the address plan, DNS record count and both SOAs, DHCP settings, empty lease store and replacement client's renewal in the output. Read the export limitations. The control history stays in your files. The rebuilt site starts with an empty zonectl database.
+Check the address plan, DNS record count and both SOAs, DHCP settings, empty lease store and replacement client's renewal in the output. Read the export limitations. The rebuilt site starts with an empty zonectl database. Ownership, approvals and event history stay in your files. A provider export alone cannot resume those approvals or tell you which leases are still valid.
+
+To recover management with its history, use a [database backup and live comparison](../README.md#restore-zonectl-from-a-backup). To recover an entire site installed with `zonectl stack`, follow the [server recovery guide](../internal/stack/files/README.txt). Keep the old authority fenced and account for outstanding leases before reconnecting clients.
 
 If the terminal closes unexpectedly, verify the site before continuing. Do not publish ports or join this lab to an existing network.

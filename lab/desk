@@ -164,6 +164,7 @@ def session(site, browser, folder):
                     print(HELP)
                     continue
                 count += 1
+                received = time.monotonic()
                 verb = line.split(' ', 1)[0]
                 verb = verb if verb in ('role','click','fill','key','plan','report','station','look','text','picture','status') else 'unknown'
                 ok = False
@@ -187,9 +188,11 @@ def session(site, browser, folder):
                     if '--strict' in sys.argv[1:]:
                         return 1
                 finally:
+                    done = time.monotonic()
                     with (folder/'actions.jsonl').open('a') as log:
                         log.write(json.dumps(dict(step=count,command=verb,control_ok=ok,
-                          utc=datetime.now(timezone.utc).isoformat(),elapsed=round(time.monotonic()-started,3)))+'\n')
+                          utc=datetime.now(timezone.utc).isoformat(),elapsed=round(done-started,3),
+                          duration=round(done-received,3)))+'\n')
         finally:
             proc.stdin.close()
         return proc.wait() or int(errors>0)

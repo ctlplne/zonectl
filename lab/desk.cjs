@@ -18,6 +18,33 @@ async function closed(control){
  }
  return ''
 }
+// Loading a whole page and fetching the inventory take longer than a click.
+// Keep the wait bounded and never repeat a submission on the operator's behalf.
+const pageWait={timeout:35000}
+async function connectRole(page,url,readRole){
+ let problem='Could not load the console. Check the exercise site before retrying the role.'
+ try{
+  if(!(await page.goto(url,pageWait))?.ok())return problem
+  const field=page.getByLabel('Access token',{exact:true})
+  await field.waitFor(pageWait)
+  problem='The local role file is missing or invalid. Quit and reopen the desk on this site.'
+  const token=readRole()
+  if(!/^[0-9a-f]{64}$/.test(token))return problem
+  problem='Could not submit the role. Use status and look to check who is signed in.'
+  try{
+   await field.fill(token,pageWait)
+   await page.getByRole('button',{name:'Connect',exact:true}).click(pageWait)
+  }finally{
+   // The console clears the field on submit. Filling it again steals focus.
+   if(await field.inputValue())await field.fill('')
+  }
+  problem='The desk could not open the workspace. Use status and look before retrying the role.'
+  await page.locator('#workspace:visible, #message.bad:visible').first().waitFor({timeout:75000})
+  if(!await page.locator('#workspace').isVisible())return problem
+ }catch{return problem} // Playwright exceptions can contain field values.
+}
+module.exports={connectRole}
+
 async function run(){
  const browser=await chromium.launch({timeout:90000})
  try{
@@ -41,11 +68,11 @@ async function run(){
    do{
     await delay(120)
     if(Date.now()>until)throw Error('Pending response')
-   }while(loading.size||Date.now()-lastResponse<400)
+   }while(loading.size||Date.now()-lastResponse<400||await page.locator('button[aria-disabled="true"]').count())
   }
   async function status(){
    await settle()
-   const message=await page.locator('#message').innerText()
+   const message=await page.locator('#updates').innerText(pageWait)
    const invalid=await page.locator('input:visible:user-invalid:focus,textarea:visible:user-invalid:focus').evaluateAll(fields=>fields.map(f=>f.validationMessage))
    const focus=await page.evaluate(()=>{
     const el=document.activeElement
@@ -59,30 +86,19 @@ async function run(){
    const arg=i<0?'':line.slice(i+1).trim()
    let file=''
    if(op==='role'&&roles.has(arg)){
-    await page.goto(origin+'/')
-    const field=page.getByLabel('Access token',{exact:true})
-    const token=fs.readFileSync('/tmp/'+roles.get(arg),'utf8').trim()
-    if(!/^[0-9a-f]{64}$/.test(token))throw Error('Missing role')
-    try{
-     await field.fill(token)
-     await page.getByRole('button',{name:'Connect',exact:true}).click()
-     await page.locator('#workspace').waitFor({timeout:15000})
-    }finally{
-     // The console clears credentials on submit. Filling an empty field
-     // again steals keyboard focus and can imply a failed sign-in.
-     if(await field.inputValue())await field.fill('')
-    }
+    const error=await connectRole(page,origin+'/',()=>fs.readFileSync('/tmp/'+roles.get(arg),'utf8').trim())
+    if(error)return {error}
    }else if(line==='look'){
-    return {text:await page.locator('body').ariaSnapshot()}
+    return {text:await page.locator('body').ariaSnapshot(pageWait)}
    }else if(line==='text'){
-    return {text:await page.locator('body').innerText()}
+    return {text:await page.locator('body').innerText(pageWait)}
    }else if(line==='picture'){
     file='screen.png'
     // Full-page capture otherwise paints the sticky status over the table
     // at the current scroll position. Put the operator back where they were.
     const pos=await page.evaluate(()=>{const at=[scrollX,scrollY];scrollTo(0,0);return at})
     try{
-     await page.screenshot({path:'/tmp/'+file,fullPage:true,mask:[page.locator('#token')],maskColor:'#29444b'})
+     await page.screenshot({...pageWait,path:'/tmp/'+file,fullPage:true,mask:[page.locator('#token')],maskColor:'#29444b'})
     }finally{await page.evaluate(([x,y])=>scrollTo(x,y),pos)}
    }else if(op==='click'&&arg){
     const control=page.getByRole('button',{name:arg,exact:true})
@@ -96,7 +112,7 @@ async function run(){
      if(!item)return {error:'No download received. '+await status()}
      file=buttons.get(arg)
      await item.saveAs('/tmp/'+file)
-    }else await control.click()
+    }else await control.click(pageWait)
    }else if(op==='fill'&&arg.includes('=')){
     const idx=arg.indexOf('=')
     const label=arg.slice(0,idx).trim(),value=arg.slice(idx+1).trim()
@@ -120,7 +136,7 @@ async function run(){
    return {text:await status(),file}
   }
 
-  await page.goto(origin+'/')
+  await page.goto(origin+'/',pageWait)
   send({text:'Chromium '+browser.version()+' ready.'})
   for await(const line of createInterface({input:process.stdin,crlfDelay:Infinity})){
    try{
@@ -129,9 +145,17 @@ async function run(){
     send(result)
    }catch{
     // Never print a Playwright trace. Login actions can include input values.
-    send({error:'Browser action failed. Check the field, role or current state with look.'})
+    const op=line.split(' ',1)[0]
+    const advice={
+     look:'Could not read the accessibility tree. Try text.',
+     text:'Could not read the page text. Try look.',
+     picture:'Could not capture the page. Check the state with text before trying another picture.',
+     role:'The workspace opened but the page did not settle. Use status and look to confirm the role.',
+     click:'The click may have reached zonectl. Check status, the change and its history before trying again.'
+    }
+    send({error:Object.hasOwn(advice,op)?advice[op]:'Browser action failed. Check status and look before continuing.'})
    }
   }
  }finally{await browser.close()}
 }
-run().catch(()=>{send({error:'Browser startup or shutdown failed.'});process.exitCode=1})
+if(require.main===module)run().catch(()=>{send({error:'Browser startup or shutdown failed.'});process.exitCode=1})

@@ -79,6 +79,72 @@ async function run(){
  }
  const twice=control=>control.evaluate(b=>{b.click();b.click()})
  try{
+  const {connectRole}=require('./desk.cjs')
+  const enter=page=>connectRole(page,origin+'/',()=>hash(1))
+  await test('an accepted change labels the previous state until the new list arrives',server('approver'),async(page,{message,count},s)=>{
+   const title=page.locator('#change-dev-1 > summary')
+   await title.click()
+   let finish
+   const waiting=new Promise(resolve=>{finish=resolve})
+   s.answers.changes=()=>waiting
+   try{
+    await page.getByRole('button',{name:'Approve this revision'}).click()
+    await message(/^Approved\./)
+    assert.match(await title.innerText(),/proposed/)
+    assert.equal(await page.locator('#message').innerText(),'Approved. Provider execution is a separate step.')
+    assert.match(await page.locator('#refresh-note').innerText(),/earlier state/)
+    assert.equal(count('approve'),1)
+   }finally{finish(s.work)}
+   await title.filter({hasText:'approved'}).waitFor()
+   await message(/^Approved\. Provider execution is a separate step\.$/)
+   await page.locator('#refresh-note:empty').waitFor({state:'attached'})
+   assert.equal(count('approve'),1)
+  })
+  await test('history shows a pending read and never restores an older response',server('operator'),async(page,{count},s)=>{
+   await page.locator('#change-dev-1 > summary').click()
+   const history=page.locator('#history-dev-1')
+   const toggle=history.locator('> summary')
+   let finish
+   const waiting=new Promise(resolve=>{finish=resolve})
+   s.answers.evidence=()=>waiting
+   try{
+    await toggle.click()
+    await history.getByText('Loading change history…').waitFor()
+    await toggle.click()
+    s.answers.evidence=()=>[{Kind:'observation',Actor:'latest',Occurred:at(-1),Body:{}}]
+    await toggle.click()
+    await history.getByRole('cell',{name:'latest'}).waitFor()
+   }finally{finish([{Kind:'observation',Actor:'earlier',Occurred:at(-2),Body:{}}])}
+   await page.waitForLoadState('networkidle')
+   assert.equal(count('evidence'),2)
+   assert.equal(await history.getByRole('cell',{name:'latest'}).count(),1)
+   assert.equal(await history.getByRole('cell',{name:'earlier'}).count(),0)
+  })
+  await test('switching roles waits for a slow page without resubmitting',server('requester'),async(page,{count})=>{
+   page.setDefaultTimeout(6000)
+   await page.route(origin+'/',async route=>{await sleep(6500);await route.fallback()},{times:1})
+   assert.equal(await enter(page),undefined)
+   assert.equal(count('sites'),1)
+   assert.equal(await page.locator('#workspace').isVisible(),true)
+   assert.equal(await page.getByLabel('Access token',{exact:true}).inputValue(),'')
+  },false)
+  await test('a failed site lookup identifies the step without printing inputs',server('requester',{answers:{sites:()=>refuse(503,'Private server detail')}}),async(page,{count})=>{
+   const error=await enter(page)
+   assert.match(error,/could not open the workspace/)
+   assert.doesNotMatch(error,/Private server detail|[a-f0-9]{64}/)
+   assert.equal(count('sites'),1)
+   assert.equal(await page.getByLabel('Access token',{exact:true}).inputValue(),'')
+  },false)
+  await test('role setup and navigation failures are distinct and private',server('requester'),async(page,{count})=>{
+   const unavailable=await connectRole(page,origin+'/',()=>{throw Error('Private file detail')})
+   assert.match(unavailable,/role file/)
+   await page.route(origin+'/',route=>route.abort(),{times:1})
+   const broken=await enter(page)
+   assert.match(broken,/load the console/)
+   assert.doesNotMatch(unavailable+broken,/Private file detail|[a-f0-9]{64}/)
+   assert.equal(count('sites'),0)
+  },false)
+
   const client={Device:'02:00:00:00:00:07',Address:'192.0.2.50',Location:'bench/internal',DNS:'192.0.2.10',Domain:'lab.test',Bound:1798268834,Renewed:1798268840,Queried:1798268842,Lifetime:30,Forward:'192.0.2.50',Reverse:'printer-07.lab.test.'}
   const readback={Network:{Reservations:[{Address:client.Address,Device:client.Device},{Address:'192.0.2.46',Device:'other'}],
     Leases:[{Address:client.Address,Device:client.Device,End:1798268892,State:0}]},

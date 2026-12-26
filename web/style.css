@@ -9,8 +9,11 @@ header,.tools,form,header div{display:flex;align-items:center;gap:1rem;flex-wrap
 header{--focus:#f2a862;justify-content:space-between;color:var(--top-ink);background:var(--top);padding:1rem 5vw}#scope{color:var(--top-quiet)}
 main{max-width:1160px;width:90%;margin:1rem auto 2rem}
 /* The answer to an action must be in sight wherever the button was. */
-#message{position:sticky;top:0;z-index:1;margin:0 0 1rem;padding:.75rem 1rem;max-height:min(30vh,14rem);overflow:auto;font-weight:600;overflow-wrap:break-word;background:var(--panel);border:1px solid var(--line);border-left:.35rem solid var(--act);border-radius:.35rem}
-#message.bad{border-left-color:var(--bad-ink)}
+#updates{position:sticky;top:0;z-index:1;margin:0 0 1rem;max-height:min(30vh,14rem);overflow:auto;font-weight:600;overflow-wrap:break-word;background:var(--panel);border:1px solid var(--line);border-left:.35rem solid var(--act);border-radius:.35rem}
+#updates:has(#message.bad){border-left-color:var(--bad-ink)}
+#updates p{margin:0;padding:.75rem 1rem}
+#updates #refresh-note{padding-top:0;color:var(--quiet);font-weight:400}
+#updates p:empty{padding:0}
 input,select,textarea,button{font:inherit;color:inherit;border:1px solid var(--edge);background:var(--panel);padding:.52rem;border-radius:.35rem}
 ::placeholder{color:var(--hint);opacity:1}textarea{resize:vertical}select{max-width:100%}
 button{background:var(--act);color:var(--act-ink);border-color:var(--act);cursor:pointer;padding-inline:1rem;font-weight:600}

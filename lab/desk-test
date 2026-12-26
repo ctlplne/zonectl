@@ -2,6 +2,7 @@
 """Scripted regression only. Requires a clean ./lab/run exercise."""
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 import subprocess
 import time
@@ -9,7 +10,7 @@ import time
 os.chdir(Path(__file__).resolve().parents[1])
 os.umask(0o077)
 
-def drive(commands, expected):
+def drive(commands, expected, milestones=None):
     result = subprocess.run(['./lab/desk', '--strict'], input=commands, text=True, stdout=subprocess.PIPE)
     if result.returncode:
         print(result.stdout[-800:])
@@ -22,9 +23,26 @@ def drive(commands, expected):
         raise SystemExit('Unexpected validation warning')
     folder = Path(output.split('Session files in ',1)[1].splitlines()[0])
     actions = [json.loads(line) for line in (folder/'actions.jsonl').read_text().splitlines()]
-    if len(actions)!=len(commands.strip().splitlines()) or not all(a['control_ok'] for a in actions):
+    steps = commands.strip().splitlines()
+    if len(actions)!=len(steps) or not all(
+        a['step']==n and a['command']==line.split()[0] and a['control_ok'] and 0<=a['duration']<=a['elapsed']
+        for n,(line,a) in enumerate(zip(steps,actions),1)
+    ):
         raise SystemExit('Incomplete action log')
     print('PASS',folder,len(actions),'controls',actions[-1]['elapsed'],'seconds',flush=True)
+    if milestones:
+        # Use elapsed time within each session. Join the two sessions by UTC
+        # so the wait for expiry and the second browser startup both count.
+        start = datetime.fromisoformat(actions[0]['utc']).timestamp()-actions[0]['elapsed']
+        if not timing:
+            timing['start'] = start
+        for command,name in milestones.items():
+            if steps.count(command)!=1:
+                raise SystemExit('Expected a unique command for '+name)
+            at = start+actions[steps.index(command)]['elapsed']
+            if at<=max(timing.values()):
+                raise SystemExit('Out of order timing for '+name)
+            timing[name] = at
     return folder, output
 
 def printer(num):
@@ -44,6 +62,7 @@ role operator
 click printer-{num}.lab.test.
 """
 
+timing = {}
 checks = ['Claim held. A different person with the approver role must approve this revision.', 'Approved. Provider execution', 'Published. Waiting for acquisition',
           'Verified the client, lease and DNS observations.', 'PASS stock client acquisition']
 first, initial = drive("""role operator
@@ -93,7 +112,11 @@ station off
              'Acquired ', 'Renewed ', 'Lifetime 30 s', 'DNS servers 192.0.2.10',
              'Forward 192.0.2.50 · Reverse printer-07.lab.test',
              'Reservation 192.0.2.50 for 02:00:00:00:00:07', 'Lease 192.0.2.50 for 02:00:00:00:00:07',
-             'authority ', 'resolver ', 'printer-07.lab.test. A · NOERROR', '50.2.0.192.in-addr.arpa. PTR · NOERROR'])
+             'authority ', 'resolver ', 'printer-07.lab.test. A · NOERROR', '50.2.0.192.in-addr.arpa. PTR · NOERROR'],
+    {'click Preview':'discrepancy', 'click Submit request':'request', 'click Approve this revision':'approval',
+     'click Apply approved change':'interruption', 'click Check live state and retry':'recovery',
+     'click Verify observations':'verified', 'click Withdraw approved values':'withdrawal',
+     'click Check and release if safe':'held'})
 before, after = sorted(first.glob('*-screen.png'))
 for shot in (before, after):
     if shot.read_bytes()[:8]!=b'\x89PNG\r\n\x1a\n' or shot.stat().st_mode & 0o077:
@@ -114,7 +137,9 @@ click Verify observations
 role operator
 click Export configuration
 click Export history
-""",checks+['printer-07.lab.test. · retired. Address released.', 'Download started for zonectl-export.json', 'Download started for zonectl-history.json'])
+""",checks+['printer-07.lab.test. · retired. Address released.', 'Download started for zonectl-export.json', 'Download started for zonectl-history.json'],
+    {'click Check and release if safe':'release', 'click Verify observations':'reuse',
+     'click Export configuration':'configuration', 'click Export history':'history'})
 bundle, = second.glob('*-export.json')
 history, = second.glob('*-history.json')
 data = json.loads(bundle.read_text())
@@ -141,6 +166,8 @@ for event in checks_made[:2]:
         if ' · '.join(part for part in parts if part) not in section:
             raise SystemExit('Browser omitted a DNS reply or observation time from the release check')
 print('PASS both release checks display all four DNS replies with the recorded times')
+print('Scripted seconds from first desk prompt', ' '.join(f"{name}={at-timing['start']:.3f}" for name,at in timing.items() if name!='start'))
+print(f"Scripted seconds from interrupted apply to recovery {timing['recovery']-timing['interruption']:.3f}")
 print('PASS isolated browser exercise, interrupted reverse update, hold, replacement client and downloads')
 # A list takes one of its entries, and names them if another one is asked for.
 drive('''role observer
