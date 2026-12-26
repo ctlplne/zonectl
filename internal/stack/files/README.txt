@@ -29,15 +29,20 @@ Set up
    security updates. For a server without internet access, download them on another
    Debian 12 computer with "apt-get download" and copy them.
 3. Look through the folder files. It mirrors the folders of the server.
-4. A network must have only one DHCP server. Turn the old one off, and then run:
+4. Use setup only for a new site with no outstanding leases or assignments.
+   Stopping a DHCP server does not end its clients' leases. To replace a
+   server created with this tool, follow "Bring it back on a new server".
+   For any other migration, keep the new server isolated until you account
+   for every active lease, delegated prefix and static assignment. On a new site run:
 
      ./server setup
 
    The script checks the server first and changes nothing if something does not fit.
    It never touches a server on which these services already have data. If it stops
    later, it says why. Correct that and start again with a newly installed server.
-5. Give each token in the folder tokens to one person, and delete that folder. Sign in
-   as LINUX.md in the package of zonectl describes, and read "Request and review".
+5. Give each token in the folder tokens to one person through a private channel.
+   Delete that folder. Follow /usr/share/zonectl/packaging/LINUX.md to sign in
+   and read "Request and review" in /usr/share/zonectl/README.md.
 
 Open UDP and TCP port 53 and UDP port 67 (and 547 for IPv6) for the clients in your
 firewall, and nothing else. For IPv6, your router must announce that addresses come from
@@ -50,11 +55,15 @@ Look after it
   once. systemd starts a service again if it fails.
 - Save it every night, and before every change of the server:
 
-     zonectl-server backup /var/backups/zonectl-$(date +%F).tar
+     zonectl-server backup /var/backups/zonectl-$(date -u +%Y%m%dT%H%M%S%NZ).tar
 
   The file holds credentials and signing keys. Copy it to another computer. The command
   reads the saved data again, and ends with an error and without a file if a part is
   missing or unreadable. Make sure that a person learns of such an error at night.
+  Keep a separate off-machine record of the longest valid lease and prefix
+  lifetimes, every configuration and assignment change, and when each server
+  was last able to answer. Include manual changes and static assignments.
+  A restore after hardware loss needs records that survive loss of the server.
 - Everything that you change through zonectl is saved by the services themselves: names,
   devices, address pools and options, who may ask the resolver, and which servers it asks
   for a zone. If you change a file by hand, restart its service and run "zonectl check".
@@ -78,15 +87,53 @@ not tested with one.
 
 Bring it back on a new server
 -----------------------------
-1. Install the same packages on a new Debian 12 server with the same address and the same
-   name of the network card.
-2. Copy the backup and the script "server" from this folder or from the package, and run:
+1. Disconnect the old server and keep it from returning, including after a reboot.
+   Stop any remote writers. Keep the replacement isolated from clients and relays.
+   Install the same packages on a new Debian 12 server with the same addresses
+   and interface name. Synchronize its clock. Use a private copy of a trusted
+   backup and the matching recovery script supplied with the verified package.
+   Run these commands as root. Replace the example file names and times.
 
-     ./server restore zonectl-2027-01-31.tar
+2. Choose one way to account for leases issued or renewed since the backup.
+   A missing reply from a client does not mean that its lease has ended.
 
-3. Compare as the message at the end says. Leases since the backup are unknown to Kea.
-   Clients keep their address when they renew it, but until then Kea can offer such an
-   address to somebody else. So back up often, and restore quickly.
+   If the old server is available, run the following there. Omit kea-dhcp6-server
+   for an IPv4-only installation. These commands take the old server out of service.
+
+     systemctl mask --now zonectl kea-dhcp4-server kea-dhcp6-server
+     zonectl-server backup /root/final.tar
+     zonectl-server lease-checkpoint
+
+   Use a new filename for every attempt. Copy final.tar privately.
+   Record the printed digest separately. It describes
+   the stopped server's Kea settings, lease files and IPv6 identity. If the
+   server starts again, start this procedure over. On the replacement, use
+   that digest in place of DIGEST. Never derive the digest from the backup.
+
+     sh /usr/share/zonectl/stack/server restore /root/final.tar --match-leases DIGEST
+
+   If the old server is lost, establish when every source stopped answering
+   from independent shutdown or isolation records. Confirm the longest possible
+   valid lifetime in seconds from the configuration history, including extensions,
+   IPv6 and delegated prefixes. Include any clock uncertainty. A preferred
+   lifetime or renewal timer is too short. Wait longer than that maximum after
+   the last possible reply. For example, for an eight-hour maximum and a server
+   isolated at 16:05 UTC, wait until after 00:05 UTC the next day, then run:
+
+     sh /usr/share/zonectl/stack/server restore /root/nightly.tar \
+       --expired 2027-01-31T16:05:00Z 28800
+
+   The script checks those bounds against the saved settings, saved leases
+   and local clock. It cannot detect changes made on the lost server since
+   backup. If a lifetime is unlimited or the time or maximum is unknown,
+   keep service off and obtain current lease authority. Do not guess.
+
+3. Still isolated, run "zonectl check /etc/zonectl/sites". Compare reservations,
+   pools, delegated prefixes, records and changes against independent records
+   since the backup. Check static assignments separately. In "Restored database"
+   review and resolve every difference before approving writes. Confirm a
+   device can renew and resolve its names on the isolated link. Reconnect
+   clients and relays only when there is one authority and no unresolved conflict.
 Logins for zonectl workers at other sites are not in the backup. Create them again.
 
 Take it out

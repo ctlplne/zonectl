@@ -10,6 +10,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 umask 077
+recovery=${1:-planned}
+case "$recovery" in planned|loss) ;; *) echo 'Use ./lab/stack [planned|loss]' >&2; exit 2 ;; esac
 package=${ZONECTL_PACKAGE:-build/package}
 (cd "$package" && shasum -a 256 -c SHA256SUMS >/dev/null)
 machine_image=kindest/node@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
@@ -143,6 +145,11 @@ test "$(stat -c '%a %U %G' /etc/powerdns/pdns.d/zonectl.conf /etc/zonectl/pdns.k
 # Only the resolver is open to the network. Nothing asks the internet for updates.
 test "$(ss -Hltun | awk '{print $5}' | grep -v '^127\.\|^\[::1\]' | grep -v ':67$\|:547$\|:546$' | sort -u | grep -v '^192.0.2.10%*[a-z0-9]*:53$\|^\[2001:db8:7::10\]:53$' | xargs)" = ''
 echo "PASS one command set up PowerDNS, its resolver, Kea for IPv4 and IPv6, PostgreSQL and zonectl in $(( $(date +%s)-begin )) s, and every check passed"
+cmp /root/office/server /usr/share/zonectl/stack/server
+cmp /root/office/README.txt /usr/share/zonectl/stack/README.txt
+if zonectl-server lease-checkpoint >/root/out 2>&1; then echo 'accepted a running authority'; exit 1; fi
+grep -q 'Stop and mask' /root/out
+zonectl-server backup /root/before-client.tar
 INNER
 
 docker cp -q lab/lease-hook "$client:/run/lease-hook"
@@ -289,24 +296,78 @@ for part in leases history zones; do
  if PATH="/opt/wrong/$part:$PATH" zonectl-server backup wrong.tar >/root/out 2>&1 || [ -e wrong.tar ] || ! grep -q "The .*$part cannot be .* so there is no backup" /root/out; then echo "a backup without $part"; cat /root/out; exit 1; fi
 done
 echo 'PASS a backup without leases, or with a history or zones that cannot be read again, was refused and left no file'
+zonectl-server backup online.tar
+INNER
+if [ "$recovery" = planned ]; then
+ docker exec -i "$server" sh -es <<'INNER'
+cd /root
+systemctl mask --now zonectl kea-dhcp4-server kea-dhcp6-server
 zonectl-server backup server.tar
+zonectl-server lease-checkpoint >final.digest
+grep -Eq '^[0-9a-f]{64}$' final.digest
 test "$(stat -c '%a %U' /root/server.tar)" = '600 root'
 if zonectl-server backup server.tar >/root/out 2>&1; then exit 1; fi
 INNER
-for f in server.tar ds history identity office/server office/tokens; do docker cp -q "$server:/root/$f" "$work/"; done
-kept=$(renewals)
+ for f in server.tar before-client.tar final.digest; do docker cp -q "$server:/root/$f" "$work/"; done
+ kept=$(renewals)
+else
+ # Lose the authority while a device unknown to the backup has a valid lease.
+ docker cp -q "$server:/root/online.tar" "$work/server.tar"
+ plug 02:00:00:00:00:88
+ seen '^RENEW 192\.0\.2\.1[0-4][0-9] 192\.0\.2\.10 office\.example '
+ docker exec "$server" sh -ec '
+  tar -xOf /root/online.tar state/kea/kea-leases4.csv >/root/saved
+  if grep -q "02:00:00:00:00:88" /root/saved; then exit 1; fi
+  grep -q "02:00:00:00:00:88" /var/lib/kea/kea-leases4.csv'
+ echo 'PASS a real client acquired and renewed a lease absent from the online backup'
+fi
+for f in ds history identity office/tokens; do docker cp -q "$server:/root/$f" "$work/"; done
 begin=$(date +%s)
 docker rm -f -v "$server" >/dev/null
+fenced=$(docker exec "$client" date -u +%FT%TZ)
 machine
-for f in server.tar ds history identity server tokens; do docker cp -q "$work/$f" "$server:/root/"; done
-docker exec -i "$server" sh -es <<'INNER'
+for f in server.tar before-client.tar final.digest ds history identity tokens; do
+ if [ -e "$work/$f" ]; then docker cp -q "$work/$f" "$server:/root/"; fi
+done
+docker exec -i -e RECOVERY="$recovery" -e FENCED="$fenced" "$server" sh -es <<'INNER'
 cd /root; mkdir office; mv tokens office/
+install -m 0700 /usr/share/zonectl/stack/server ./server
 cp server.tar damaged.tar; printf x | dd of=damaged.tar bs=1 seek=5000 conv=notrunc 2>/dev/null
 if ./server restore damaged.tar >out 2>&1; then echo 'a damaged backup was accepted'; exit 1; fi
 grep -q 'Nothing was changed' out
-./server restore server.tar >out 2>&1 || { cat out; exit 1; }
+initial=$(sha256sum /etc/kea/kea-dhcp?.conf /var/lib/kea/kea-leases?.csv)
+refused(){
+ want=$1; shift
+ if ./server restore "$@" >out 2>&1; then echo 'unexpected restore'; exit 1; fi
+ grep -q "$want" out && grep -q 'Nothing was changed' out || { cat out; exit 1; }
+ test ! -e /etc/zonectl/server
+ test "$initial" = "$(sha256sum /etc/kea/kea-dhcp?.conf /var/lib/kea/kea-leases?.csv)"
+}
+refused 'Lease state is unconfirmed' server.tar
+refused 'differ from the stopped server' server.tar --match-leases wrong
+refused 'UTC time' server.tar --expired unknown 900
+refused 'at or after the backup' server.tar --expired 2000-01-01T00:00:00Z 900
+refused 'exceeds the stated maximum' server.tar --expired "$(date -u +%FT%TZ)" 899
+refused 'still valid\|has not elapsed' server.tar --expired "$FENCED" 900
+if [ "$RECOVERY" = planned ]; then
+ refused 'differ from the stopped server' before-client.tar --match-leases "$(cat final.digest)"
+ echo 'PASS a backup older than the real client leases, missing or wrong proof and premature expiry all left the replacement untouched'
+ ./server restore server.tar --match-leases "$(cat final.digest)" >out 2>&1 || { cat out; exit 1; }
+else
+ echo "PASS restore refused while a missing lease could be valid. Old server lost at $FENCED. Waiting out 900 seconds"
+ last=$(date -d "$FENCED" +%s)
+ wait_for=$((last+901-$(date +%s)))
+ if [ "$wait_for" -gt 0 ]; then sleep "$wait_for"; fi
+ ./server restore server.tar --expired "$FENCED" 900 >out 2>&1 || { cat out; exit 1; }
+ echo "PASS restored the online backup after the lease interval at $(date -u +%FT%TZ)"
+fi
 tail -2 out
 INNER
+if [ "$recovery" = loss ]; then
+ plug 02:00:00:00:00:07
+ seen '^RENEW 192\.0\.2\.50 '
+ kept=$(renewals)
+fi
 docker exec -i "$server" sh -es <<'INNER'
 cat >/root/as.sh <<'LIB'
 as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/root/office/tokens/$who.token zonectl "$@"; }
@@ -340,7 +401,11 @@ grep -q '"State":"verified"' /root/out || { cat /root/out; exit 1; }
 test "$(ls /etc/powerdns/recursor.d | grep -c '^zone-')" = 0
 INNER
 test -z "$(docker exec "$client" dig +short @192.0.2.10 files.corp.example A)"
-echo "PASS the server was lost and came back on a new machine from its backup after $(( $(date +%s)-begin )) s, with the same names, signing key, leases, reservation and history. The device kept its address and renewed it"
+if [ "$recovery" = planned ]; then
+ echo "PASS the server was lost and came back on a new machine from its backup after $(( $(date +%s)-begin )) s, with the same names, signing key, leases, reservation and history. The device kept its address and renewed it"
+else
+ echo "PASS recovery after unplanned loss took $(( $(date +%s)-begin )) s including lease expiry. The reserved device reacquired its address and renewed it"
+fi
 
 # The services do not need zonectl.
 docker exec "$server" sh -ec 'dpkg -r zonectl >/dev/null; rm -rf /etc/systemd/system/zonectl.service.d; systemctl restart pdns pdns-recursor kea-dhcp4-server; test ! -e /usr/bin/zonectl'

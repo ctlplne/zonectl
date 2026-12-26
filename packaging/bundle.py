@@ -136,6 +136,8 @@ if broken:
 # Nothing starts by itself. LINUX.md says how to turn a service on.
 for name in ('zonectl.service', 'zonectl-worker.service'):
     files['usr/lib/systemd/system/'+name] = (root/'packaging/systemd'/name).read_bytes()
+for name in ('server', 'README.txt'):
+    files[docs+'stack/'+name] = (root/'internal/stack/files'/name).read_bytes()
 files['usr/lib/sysusers.d/zonectl.conf'] = (root/'packaging/systemd/zonectl.sysusers').read_bytes()
 files[docs+'SHA256SUMS'] = ''.join(digest(data)+'  '+name+'\n' for name,data in sorted(files.items())).encode()
 archive = out/'zonectl-linux.tar.gz'

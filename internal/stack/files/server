@@ -5,7 +5,9 @@
 #   ./server setup                  set up this new Debian 12 server
 #   zonectl-server backup FILE      save names, signing keys, leases, settings and
 #                                   the history of zonectl in one private file
-#   ./server restore FILE           set up this new server from such a file
+#   zonectl-server lease-checkpoint   compare the stopped server with its backup
+#   ./server restore FILE --match-leases DIGEST
+#   ./server restore FILE --expired FENCED_UTC MAX_VALID_SECONDS
 #
 # setup and restore first check everything and change nothing if a check fails.
 # They never touch a server on which one of these services already has data.
@@ -167,6 +169,79 @@ backup(){
  echo "Saved $out. It holds credentials and signing keys, so keep it as safe as the server, and on another computer."
 }
 
+# The DHCP service can allocate or renew leases even when management is
+# down. Compare the configuration, identity and all generations of its
+# lease files with an independent reading of the stopped authority.
+lease_digest(){
+ confdir=$1 leases=$2
+ families=4
+ if [ -n "$ADDRESS6" ]; then families='4 6'; fi
+ : >"$work/lease-files"
+ for f in $families; do
+  [ -s "$leases/kea-leases$f.csv" ] || stop "Missing DHCPv$f lease file."
+  printf 'DHCPv%s\n' "$f" >>"$work/lease-files"
+  sha256sum <"$confdir/kea-dhcp$f.conf" >>"$work/lease-files"
+  for part in '' .1 .completed .2; do
+   file=kea-leases$f.csv$part
+   if [ -f "$leases/$file" ]; then
+    printf '%s\n' "$file" >>"$work/lease-files"
+    sha256sum <"$leases/$file" >>"$work/lease-files"
+   fi
+  done
+ done
+ if [ -n "$ADDRESS6" ]; then
+  [ -s "$leases/kea-dhcp6-serverid" ] || stop 'Missing DHCPv6 server identity.'
+  sha256sum <"$leases/kea-dhcp6-serverid" >>"$work/lease-files"
+ fi
+ sha256sum <"$work/lease-files" >"$work/digest"
+}
+
+stopped(){
+ for unit in zonectl kea-dhcp4-server $six; do
+  [ "$(systemctl show -p ActiveState --value "$unit")" = inactive ] &&
+   [ "$(systemctl show -p UnitFileState --value "$unit")" = masked ] ||
+   stop "Stop and mask $unit on the old server first. Keep it disconnected."
+ done
+}
+
+checkpoint(){
+ [ "$(id -u)" = 0 ] || stop 'Run this script as root.'
+ . /etc/zonectl/server/settings
+ six=
+ if [ -n "$ADDRESS6" ]; then six=kea-dhcp6-server; fi
+ stopped
+ lease_digest /etc/kea /var/lib/kea
+ stopped
+ cut -d' ' -f1 "$work/digest"
+}
+
+# The operator must bound every possible lease since the backup, including
+# later configuration changes. Refuse a bound contradicted by the backup.
+expired(){
+ fenced=$(date -u -d "$1" +%s 2>/dev/null) || stop 'Use a UTC time such as 2027-01-31T16:05:00Z.'
+ [ "$(date -u -d "@$fenced" +%FT%TZ)" = "$1" ] || stop 'Use a UTC time such as 2027-01-31T16:05:00Z.'
+ [ "$fenced" -ge "$(stat -c %Y "$work/state/SHA256SUMS")" ] || stop 'The last possible reply must be at or after the backup.'
+ case "$2" in ''|0*|*[!0-9]*) stop 'Give the maximum valid lifetime in whole seconds.' ;; esac
+ [ "${#2}" -le 10 ] && [ "$2" -lt 4294967295 ] || stop 'The maximum valid lifetime must be finite.'
+ for f in $families; do
+  # The supplied Kea files are JSON. Unknown lifetimes require live evidence.
+  floor=$(cd "$work/files" && sqlite3 -bail :memory: "
+   SELECT CASE WHEN count(*) > 0 AND min(type = 'integer' AND atom > 0)
+               THEN max(atom) ELSE 0 END
+   FROM json_tree(CAST(readfile('etc/kea/kea-dhcp$f.conf') AS TEXT))
+   WHERE key IN ('valid-lifetime','max-valid-lifetime');") || stop "Cannot read the DHCPv$f lifetime."
+  [ "$floor" -gt 0 ] && [ "$2" -ge "$floor" ] || stop "The DHCPv$f lifetime is unknown or exceeds the stated maximum."
+  for file in "$work/state/kea/kea-leases$f.csv"*; do
+   awk -F, -v bound="$2" -v now="$(date -u +%s)" '
+    NR==1 {for (i=1;i<=NF;i++) {if ($i=="valid_lifetime") v=i; if ($i=="expire") e=i}
+           if (!v || !e) exit 1; next}
+    $v !~ /^[0-9]+$/ || $v+0 > bound || $e !~ /^[0-9]+$/ || $e+0 >= now {exit 1}
+    END {if (!NR) exit 1}' "$file" || stop "DHCPv$f lease data is incomplete, still valid or exceeds the stated maximum."
+  done
+ done
+ [ "$(date -u +%s)" -gt "$((fenced+$2))" ] || stop 'The maximum lease lifetime has not elapsed since the old server was fenced.'
+}
+
 restore(){
  [ -f "${1:-}" ] || stop 'Name the file with the backup.'
  tar -C "$work" -xf "$1" state 2>/dev/null || stop "$1 is not a backup of this script."
@@ -175,6 +250,16 @@ restore(){
  new
  mkdir "$work/files"
  tar -C "$work/files" -xpf "$work/state/files.tar"
+ lease_digest "$work/files/etc/kea" "$work/state/kea"
+ case "${2:-}" in
+  --match-leases)
+   [ "$#" = 3 ] && [ "$3" = "$(cut -d' ' -f1 "$work/digest")" ] ||
+    stop 'Kea settings or leases differ from the stopped server. Obtain a fresh backup before restoring.' ;;
+  --expired)
+   [ "$#" = 4 ] || stop 'Give the last possible reply time in UTC and the maximum valid lifetime in seconds.'
+   expired "$3" "$4" ;;
+  *) stop 'Lease state is unconfirmed. Fence the old server and follow README.txt for --match-leases or --expired before restoring.' ;;
+ esac
  # The processor of this server can be another one.
  for f in 4 6; do
   conf=$work/files/etc/kea/kea-dhcp$f.conf
@@ -211,7 +296,7 @@ SQL
  as postgres pg_restore --exit-on-error -d zonectl <"$work/state/zonectl.dump"
  run
  echo "This server answers DNS queries at $ADDRESS and knows the leases of the backup. zonectl is ready."
- echo 'Leases, names and changes since the backup are missing. Compare them now: sign in and open "Restored database", or use zonectl restore.'
+ echo 'Compare names, reservations and changes since the backup before reconnecting clients. Sign in and open "Restored database", or use zonectl restore.'
 }
 
 work=$(mktemp -d)
@@ -219,6 +304,7 @@ trap 'rm -rf "$work"' EXIT
 case "${1:-}" in
  setup) setup ;;
  backup) backup "${2:-}" ;;
- restore) restore "${2:-}" ;;
- *) sed -n '4,12s/^# \{0,1\}//p' "$0"; exit 2 ;;
+ lease-checkpoint) checkpoint ;;
+ restore) shift; restore "$@" ;;
+ *) sed -n '4,14s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

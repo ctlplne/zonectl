@@ -110,8 +110,8 @@ If a site has no DNS and DHCP servers yet, or if you want to replace them, zonec
 | `Prefix`, `Router` | The network, and its router |
 | `Zone` | The zone for the names of this site, with a dot at the end. The reverse zone follows from `Prefix`, unless you name it in `Reverse` |
 | `Public` | `true` if the parent zone on the internet points to this server. Otherwise the resolver does not ask for a proof of this zone |
-| `Pool` | Addresses for devices that need no fixed one |
-| `Delegated` | Addresses that zonectl gives to devices with a name |
+| `Pool` | Dynamic addresses, including both `First` and `Last` |
+| `Delegated` | Fixed addresses for named devices, including both endpoints. Keep this range disjoint from `Pool` in each address family |
 | `LeaseHours` | How long a device keeps an address without asking again, 8 hours if you leave it out |
 | `Forwarders` | Resolvers for all other names. Without them, this server asks the servers of the internet itself |
 | `Networks` | Further networks whose devices may ask the resolver |
@@ -123,13 +123,15 @@ If a site has no DNS and DHCP servers yet, or if you want to replace them, zonec
 zonectl stack stack.json office
 ```
 
-3. Follow `README.txt` in the folder. It names the packages to install, and then `./server setup` does the rest. It first checks the server and changes nothing if something does not fit. It never touches a server on which these services already have data.
+3. Follow `README.txt` in the folder. Use `./server setup` only on a new server for a network with no outstanding leases or assignments. Stopping the old DHCP server does not end its leases. For a migration, keep the new server isolated until all leases, delegated prefixes and static assignments are accounted for. For a replacement from backup use the restore procedure below.
 
-The same script saves the names, signing keys, leases, settings and history in one file, and brings all of it back on another computer. `README.txt` also describes updates and what to look at every day.
+The same script saves the names, signing keys, leases, settings and history in one file. Keep an off-machine copy. Before restoring, isolate the replacement and prevent the old server from answering again. A backup alone cannot account for newer leases. Follow `README.txt` to compare the stopped server’s DHCP state or wait out all outstanding leases using a verified maximum lifetime. The package includes the recovery script and guide under `/usr/share/zonectl/stack/`.
 
 The site can change devices from the start, because these servers belong to zonectl alone. Every change still needs a second person. DNS and DHCP go on without zonectl. There is no standby: while this server is away, names have no answer, and devices keep their address until their lease ends.
 
-`./lab/stack` sets such a server up on a blank machine with systemd, connects real devices, kills every service once, loses the whole server and brings it back from its backup. Run `make deb` first.
+Run `make deb`, then `./lab/stack` to set up a blank machine with systemd, connect real clients, kill and restart every service and restore from a final backup on a replacement machine. The lab checks that an older copy will not restore against the stopped server’s lease digest.
+
+Run `./lab/stack loss` separately to lose the server after a client acquires a lease missing from the online backup. This rehearsal waits out the full 900-second test lease before restoring and checking the client again. Both tests use isolated disposable guests on one computer.
 
 **Test status:** the lab uses the programs and units of the Debian 12 packages on a machine with the base system of Debian 13, without AppArmor. The installation with `apt-get`, an update to another version of a service, and computers with another processor than arm64 were not tried.
 
