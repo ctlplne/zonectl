@@ -26,8 +26,12 @@ mkdir /tmp/extracted
 tar -C /tmp/extracted -xzf zonectl-linux.tar.gz
 doc=usr/share/zonectl
 (cd /tmp/extracted && sha256sum --quiet -c "$doc/SHA256SUMS" && usr/bin/zonectl help >/dev/null)
-jq -e '.bomFormat=="CycloneDX" and (.components|length)>3 and any(.components[]; .name=="zoneproof")' sbom.cdx.json
+# jq 1.6 -e succeeds on an empty file. Require one complete response.
+one(){ jq -es "length==1 and (.[0] | ($1))" "$2"; }
+one '.bomFormat=="CycloneDX" and (.components|length)>3 and any(.components[]; .name=="zoneproof")' sbom.cdx.json
 echo 'PASS tar extraction, checksums and component inventory'
+# A transfer created under umask 077 cannot be traversed by postgres.
+cd /
 echo "listen_addresses = ''" >>/etc/postgresql/15/main/postgresql.conf
 pg_ctlcluster 15 main start
 useradd --system zonectl_runtime
@@ -72,17 +76,17 @@ stop_api(){
  wait "$parent" || true
 }
 start_api
-jq -e '.Snapshot.Plan==null' /tmp/inventory
+one '(.Snapshot | type)=="object" and .Snapshot.Plan==null' /tmp/inventory
 zonectl refresh /tmp/plan.csv >/tmp/saved
-jq -e '(.Snapshot.Plan|length)==1 and (.Snapshot.Sources|length)==4 and all(.Snapshot.Sources[]; .Problem!="")' /tmp/saved
+one '(.Snapshot.Plan|length)==1 and (.Snapshot.Sources|length)==4 and all(.Snapshot.Sources[]; (.Problem|type)=="string" and (.Problem|length)>0)' /tmp/saved
 zonectl history >/tmp/saved-history
-jq -e 'length==1 and .[0].Kind=="refresh"' /tmp/saved-history
+one 'length==1 and .[0].Kind=="refresh"' /tmp/saved-history
 stop_api
 check_state(){
  start_api
  zonectl history >/tmp/check-history
  cmp /tmp/saved-history /tmp/check-history
- jq -e '.Snapshot.Plan[0].Address=="192.0.2.45"' /tmp/inventory
+ one '.Snapshot.Plan[0].Address=="192.0.2.45"' /tmp/inventory
  stop_api
 }
 check_state
