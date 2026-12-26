@@ -125,19 +125,14 @@ files[docs+'sbom.cdx.json'] = encode(sbom)
 files[docs+'build.json'] = encode(meta)
 # Every copy shows its license, also where Debian looks for it.
 files['usr/share/doc/zonectl/copyright'] = (root/'NOTICE').read_bytes() + b'\n' + (root/'LICENSE').read_bytes()
-# The documents keep their places, so that they find each other.
-for name in ['LICENSE', 'NOTICE', 'README.md', 'api/openapi.yaml', 'cmd/zoneproof/README.md', 'lab/BOUNDARIES.md', 'lab/EXERCISE.md', 'lab/LOAD.md', 'lab/plan.csv', 'lab/guard.py',
-             'packaging/README.md', 'packaging/LINUX.md', 'packaging/OFFLINE.md', 'packaging/helm/README.md', 'terraform/README.md', 'terraform/LICENSE',
-             *('examples/'+p.name for p in sorted((root/'examples').iterdir()) if not p.name.startswith('.'))]:
-    files[docs+name] = (root/name).read_bytes()
+for name, data in links.packaged(root).items():
+    files[docs+name] = data
 broken = links.broken({name.removeprefix(docs): data for name, data in files.items() if name.startswith(docs)})
 if broken:
     raise SystemExit('Links that lead nowhere in the package:\n' + '\n'.join(broken))
 # Nothing starts by itself. LINUX.md says how to turn a service on.
 for name in ('zonectl.service', 'zonectl-worker.service'):
     files['usr/lib/systemd/system/'+name] = (root/'packaging/systemd'/name).read_bytes()
-for name in ('server', 'README.txt'):
-    files[docs+'stack/'+name] = (root/'internal/stack/files'/name).read_bytes()
 files['usr/lib/sysusers.d/zonectl.conf'] = (root/'packaging/systemd/zonectl.sysusers').read_bytes()
 files[docs+'SHA256SUMS'] = ''.join(digest(data)+'  '+name+'\n' for name,data in sorted(files.items())).encode()
 archive = out/'zonectl-linux.tar.gz'

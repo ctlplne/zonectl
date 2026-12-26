@@ -56,6 +56,25 @@ def listed(root):
         return [path.as_posix() for path in found if not skip.intersection(path.parts)]
 
 
+def packaged(root):
+    """Return the actual files under usr/share/zonectl for both checks and packaging."""
+    names = [
+        'LICENSE', 'NOTICE', 'README.md', 'api/openapi.yaml', 'cmd/zoneproof/README.md',
+        'lab/BOUNDARIES.md', 'lab/EXERCISE.md', 'lab/LOAD.md', 'lab/plan.csv', 'lab/guard.py',
+        'packaging/README.md', 'packaging/LINUX.md', 'packaging/OFFLINE.md',
+        'packaging/helm/README.md', 'terraform/README.md', 'terraform/LICENSE',
+        *('examples/' + p.name for p in sorted((root / 'examples').iterdir()) if not p.name.startswith('.')),
+    ]
+    docs = {name: (root / name).read_bytes() for name in names}
+    # Installed tools and their recovery instructions live together under stack/.
+    for name in ('server', 'README.txt'):
+        docs['stack/' + name] = (root / 'internal/stack/files' / name).read_bytes()
+    exercise = 'lab/EXERCISE.md'
+    docs[exercise] = docs[exercise].replace(
+        b'](../internal/stack/files/README.txt)', b'](../stack/README.txt)')
+    return docs
+
+
 if __name__ == '__main__':
     root = Path(sys.argv[1]).resolve()
     names = listed(root)
@@ -63,3 +82,6 @@ if __name__ == '__main__':
     if found := broken(files):
         sys.exit('\n'.join(found))
     print('PASS every link between the documents leads somewhere')
+    if found := broken(packaged(root)):
+        sys.exit('Links that lead nowhere in the package:\n' + '\n'.join(found))
+    print('PASS links in the installed documents')
