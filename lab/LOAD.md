@@ -61,6 +61,12 @@ make lab-bin
 
 The load comes from a small client, `lab/loadgen`, that runs only inside the lab. It prints every figure and ends with an error if a target is missed.
 
+During each short phase the generator sends 200 questions per second to each DNS server and 40 DHCP transactions per second across 40 clients. Each of the 20 readers waits 100 ms between requests. For the long phase these rates drop to 50 questions per DNS server and 10 DHCP transactions per second across the same clients. Ten readers then wait 500 ms between requests. Each file includes the selected rates or reader settings. Counts allow one second of startup and one send at the exact end of the interval.
+
+The client checks the expected A, PTR and TXT values. It checks each offered address against the pool, each acknowledgement against the requested address, and the device and server identifiers in each reply. An incorrect answer fails the run even if it arrived on time. Only unanswered questions count toward the loss allowance. The one-hour phase requires zero errors.
+
+Keep the files under `build/load` for replay before starting another measurement. Run `python3 -B lab/load-report.py build/load 60` to check the full run again. Missing measurements and phase durations that disagree with the requested run fail the check. Shorter runs are rehearsals. The checks for all 64 sites and one long history run separately with `make scale-test`.
+
 ## What this does not show
 
 Everything runs on one computer, so there is no real network between the parts, and other work on that computer changes the figures. The DNS and DHCP servers serve one small site. Their own limits belong to PowerDNS and Kea. Writes to cloud providers, days of continuous use and a database on several machines were not measured.

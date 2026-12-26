@@ -8,11 +8,13 @@ set -eu
 cd "$(dirname "$0")/.."
 umask 077
 minutes=${1:-60}
+case "$minutes" in ''|0*|*[!0-9]*) echo 'Use a positive whole number of minutes.' >&2; exit 1 ;; esac
 ./lab/run verify
 server=zonectl-ddi-service
 device=zonectl-ddi-device
 out=build/load
-rm -rf "$out"; mkdir -p "$out"
+mkdir -p build
+mkdir "$out" || { echo "Save the previous measurements in $out before running again." >&2; exit 1; }
 CGO_ENABLED=0 GOOS=linux go build -trimpath -o build/loadgen-linux ./lab/loadgen
 for c in "$server" "$device"; do docker cp -q build/loadgen-linux "$c:/usr/local/bin/loadgen"; docker exec "$c" chmod 755 /usr/local/bin/loadgen; done
 docker cp lab/. "$server:/lab/"
@@ -28,7 +30,7 @@ cat >/run/load.sh <<'LIB'
 as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
 program(){ pid=$(cat /run/api.pid); for child in $(cat "/proc/$pid/task/$pid/children"); do if [ "$(cat "/proc/$child/comm")" = zonectl ]; then echo "$child"; fi; done; }
 stop_api(){ kill "$(program)"; while [ -n "$(program 2>/dev/null)" ]; do sleep 1; done; }
-wait_ready(){ for i in $(seq 1 120); do if zonectl ready >/dev/null 2>&1; then return; fi; sleep 0.2; done; cat /run/api.log | tail; exit 1; }
+wait_ready(){ for i in $(seq 1 200); do if zonectl ready >/dev/null 2>&1; then return; fi; sleep 0.2; done; cat /run/api.log | tail; exit 1; }
 filter(){ for d in /proc/[0-9]*; do if tr '\0' ' ' <"$d/cmdline" 2>/dev/null | grep -q '^python3 /lab/guard.py'; then echo "${d#/proc/}"; fi; done; }
 size(){ runuser -u postgres -- psql -qXAt -d zonectl -c "SELECT pg_database_size('zonectl'), (SELECT count(*) FROM zonectl.events)" | tr '|' ' '; }
 # batch NAME FIRST COUNT requests and approves devices with these numbers.
@@ -132,16 +134,18 @@ echo 'PASS 20 scheduled changes waited while the servers did not listen, and the
 http -seconds 70 >"$out/http-outage.json" & b=$!
 guest <<'INNER' >"$out/outage"
 . /run/load.sh
-zonectl history | sha256sum >/run/history
+zonectl history >/run/history.before
+test -s /run/history.before
 before=$(program)
 sleep 10
 pg_ctlcluster 15 main stop -m fast
 sleep 30
 pg_ctlcluster 15 main start
 begin=$(date +%s%3N)
-until zonectl ready >/dev/null 2>&1; do sleep 0.1; done
+wait_ready
 echo "$(($(date +%s%3N)-begin))"
-zonectl history | sha256sum | cmp - /run/history
+zonectl history >/run/history.after
+cmp /run/history.before /run/history.after
 test "$(program)" = "$before"
 INNER
 wait "$b"
@@ -163,7 +167,8 @@ pg_ctlcluster 15 main start
 sh /lab/api
 wait_ready
 echo "$(($(date +%s%3N)-begin))"
-zonectl history | sha256sum | cmp - /run/history
+zonectl history >/run/history.after
+cmp /run/history.before /run/history.after
 INNER
 note start_ms "$(sed -n 1p "$out/start")"
 still 4

@@ -176,7 +176,9 @@ func TestScaleControlPlane(t *testing.T) {
 			})
 		}
 		done := make(chan struct{})
+		watched := make(chan struct{})
 		go func() {
+			defer close(watched)
 			for {
 				select {
 				case <-done:
@@ -192,6 +194,7 @@ func TestScaleControlPlane(t *testing.T) {
 		}()
 		wait.Wait()
 		close(done)
+		<-watched
 		total := 0
 		for _, p := range paths {
 			key, _, _ := strings.Cut(p.path, "?")
@@ -267,6 +270,13 @@ func TestScaleControlPlaneHistory(t *testing.T) {
 	defer web.Close()
 	r, _ := http.NewRequest("GET", web.URL+"/v1/history", nil)
 	r.Header.Set("Authorization", "Bearer "+scaleToken)
+	// Check the download outside the timed interval. Decoding it in the
+	// reader would charge the reader's memory to the server.
+	file, err := os.CreateTemp(t.TempDir(), "history-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
 	memory := func() uint64 { var m runtime.MemStats; runtime.ReadMemStats(&m); return m.HeapInuse + m.StackInuse }
 	runtime.GC()
 	before, peak := memory(), uint64(0)
@@ -285,18 +295,44 @@ func TestScaleControlPlaneHistory(t *testing.T) {
 	start := time.Now()
 	resp, err := http.DefaultClient.Do(r)
 	if err != nil {
+		close(done)
+		<-watched
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	size, err := io.Copy(io.Discard, resp.Body)
+	size, err := io.Copy(file, resp.Body)
 	took := time.Since(start)
 	close(done)
 	<-watched
-	more := int64(max(peak, before)-before) >> 20
-	t.Logf("history of one site: %d saved observations, %d changes, %d MiB in %s with %d MiB more memory", saved, scaleChanges, size>>20, took.Round(time.Millisecond), more)
+	more := max(peak, before) - before
+	t.Logf("history of one site: %d saved observations, %d changes, %d MiB in %s with %.3f MiB more memory", saved, scaleChanges, size>>20, took.Round(time.Millisecond), float64(more)/(1<<20))
 	if err != nil || resp.StatusCode != 200 || size < 10<<20 {
 		t.Fatal("the history is not complete", resp.StatusCode, size, err)
 	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(file)
+	if delim, err := dec.Token(); err != nil || delim != json.Delim('[') {
+		t.Fatal("expected a history array", err)
+	}
+	// This fixture has its own empty database. Every event number belongs to it.
+	var rows, refreshes int
+	for dec.More() {
+		var event store.Event
+		rows++
+		if err := dec.Decode(&event); err != nil || event.Seq != int64(rows) {
+			t.Fatal("missing or unordered event", rows, event.Seq, err)
+		}
+		if event.Kind == "refresh" {
+			refreshes++
+		}
+	}
+	if delim, err := dec.Token(); err != nil || delim != json.Delim(']') || dec.Decode(new(any)) != io.EOF ||
+		rows != scaleChanges*12+saved || refreshes != saved {
+		t.Fatal("incomplete history", rows, refreshes, err)
+	}
+	t.Logf("checked all %d events in order, including %d saved observations", rows, refreshes)
 	// Whoever opens a change reads its events. The target is that of any other look at
 	// one site, and the old observations must not matter.
 	var reads []time.Duration
@@ -313,7 +349,7 @@ func TestScaleControlPlaneHistory(t *testing.T) {
 	}
 	slices.Sort(reads)
 	t.Logf("events of one change: p50=%s p95=%s p99=%s", reads[50].Round(time.Millisecond), reads[95].Round(time.Millisecond), reads[99].Round(time.Millisecond))
-	if took > 30*time.Second || more > 64 || reads[95] > 500*time.Millisecond || reads[99] > time.Second {
+	if took > 30*time.Second || more > 64<<20 || reads[95] > 500*time.Millisecond || reads[99] > time.Second {
 		t.Fatal("a declared target was missed")
 	}
 }

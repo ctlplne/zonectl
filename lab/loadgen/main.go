@@ -34,34 +34,71 @@ func main() {
 	if err := insideLab(); err != nil {
 		fail(err)
 	}
-	set := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
+	seconds, work, err := parseLoad(os.Args[1:])
+	if err != nil {
+		fail(err)
+	}
+	begin := time.Now()
+	result := map[string]any{"begin": begin.UTC().Format(time.RFC3339), "seconds": seconds}
+	switch x := work.(type) {
+	case wire:
+		result["dns"], result["dhcp"], result["clients"] = x.dns, x.dhcp, x.clients
+	case api:
+		result["readers"], result["pause_ns"] = x.readers, x.pause.Nanoseconds()
+	}
+	for name, t := range work.run(begin.Add(time.Duration(seconds) * time.Second)) {
+		result[name] = t.summary(seconds)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		fail(err)
+	}
+}
+
+type workload interface {
+	run(time.Time) map[string]*timer
+}
+
+// Parse before taking a copy of either workload. A method value created
+// earlier keeps its receiver's defaults even when the flags change later.
+func parseLoad(args []string) (int, workload, error) {
+	if len(args) == 0 {
+		return 0, nil, errors.New("use wire or http")
+	}
+	set := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	seconds := set.Int("seconds", 60, "how long")
-	var run func(until time.Time) map[string]*timer
-	switch os.Args[1] {
+	var w wire
+	var a api
+	switch args[0] {
 	case "wire":
-		w := wire{}
 		set.IntVar(&w.dns, "dns", 400, "name queries each second")
 		set.IntVar(&w.dhcp, "dhcp", 40, "lease requests each second")
 		set.IntVar(&w.clients, "clients", 40, "devices with a lease")
 		set.StringVar(&w.server, "server", "192.0.2.10", "address of the DNS and DHCP servers")
 		set.StringVar(&w.own, "own", "192.0.2.250", "own address, which also stands for the relay")
-		run = w.run
 	case "http":
-		a := api{}
 		set.IntVar(&a.readers, "readers", 20, "people who read at the same time")
 		set.DurationVar(&a.pause, "pause", 100*time.Millisecond, "how long each one waits before the next request")
 		set.StringVar(&a.token, "token-file", "/run/zc/netops", "token of an operator")
-		run = a.run
 	default:
-		fail(errors.New("use wire or http"))
+		return 0, nil, errors.New("use wire or http")
 	}
-	set.Parse(os.Args[2:])
-	begin := time.Now()
-	result := map[string]any{"begin": begin.UTC().Format(time.RFC3339), "seconds": *seconds}
-	for name, t := range run(begin.Add(time.Duration(*seconds) * time.Second)) {
-		result[name] = t.summary(*seconds)
+
+	if err := set.Parse(args[1:]); err != nil {
+		return 0, nil, err
 	}
-	json.NewEncoder(os.Stdout).Encode(result)
+	if set.NArg() != 0 || *seconds <= 0 {
+		return 0, nil, errors.New("expected a positive duration and no extra arguments")
+	}
+	if args[0] == "wire" {
+		if w.dns < 0 || w.dns%2 != 0 || w.dhcp < 0 || w.clients < 1 || w.clients > 50 || w.dns+w.dhcp == 0 {
+			return 0, nil, errors.New("use an even DNS rate, nonnegative rates, at least one request per second and 1 to 50 clients")
+		}
+		return *seconds, w, nil
+	}
+	if a.readers < 1 || a.pause < 0 {
+		return 0, nil, errors.New("expected readers and a nonnegative delay")
+	}
+	return *seconds, a, nil
 }
 
 func fail(err error) {
@@ -117,7 +154,7 @@ func (t *timer) summary(seconds int) map[string]any {
 			return 0
 		}
 		d := t.took[min(int(float64(len(t.took))*q), len(t.took)-1)]
-		return float64(d.Microseconds()) / 1000
+		return float64(d) / float64(time.Millisecond)
 	}
 	failed := 0
 	for _, n := range t.errors {
@@ -197,11 +234,31 @@ func (w wire) ask(until time.Time, server string, t *timer) {
 			conns[i].Close()
 			conns[i] = nil
 			return errors.New("no answer")
-		case r.Rcode != dns.RcodeSuccess || len(r.Answer) == 0:
-			return errors.New("answered " + dns.RcodeToString[r.Rcode])
+		case !expectedRecord(m.Question[0], r):
+			return errors.New("wrong DNS answer")
 		}
 		return nil
 	})
+}
+
+// These three records in lab/start must survive every change and outage.
+func expectedRecord(q dns.Question, r *dns.Msg) bool {
+	if r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || r.Question[0] != q || len(r.Answer) != 1 {
+		return false
+	}
+	h := r.Answer[0].Header()
+	if h.Class != q.Qclass || h.Rrtype != q.Qtype || !strings.EqualFold(h.Name, q.Name) {
+		return false
+	}
+	switch v := r.Answer[0].(type) {
+	case *dns.A:
+		return v.A.Equal(net.IPv4(192, 0, 2, 46))
+	case *dns.PTR:
+		return strings.EqualFold(v.Ptr, "unexpected.lab.test.")
+	case *dns.TXT:
+		return slices.Equal(v.Txt, []string{"preserve"})
+	}
+	return false
 }
 
 // lease acts as a relay for many devices. Each one gets a lease and then keeps
@@ -257,6 +314,9 @@ func (w wire) lease(until time.Time, t *timer) {
 			if got != want {
 				return nil, nil, fmt.Errorf("answer %d in place of %d", got, want)
 			}
+			if !id.Equal(server) || !expectedLease(b, mac, current, asked) {
+				return nil, nil, errors.New("wrong lease answer")
+			}
 			return net.IP(b[16:20]), id, nil
 		case <-time.After(2 * time.Second):
 			return nil, nil, errors.New("no answer")
@@ -282,6 +342,15 @@ func (w wire) lease(until time.Time, t *timer) {
 		}
 		return err
 	})
+}
+
+func expectedLease(b []byte, mac net.HardwareAddr, current, asked net.IP) bool {
+	if len(b) < 240 || b[1] != 1 || b[2] != 6 || !slices.Equal(b[28:34], []byte(mac)) {
+		return false
+	}
+	ip := net.IP(b[16:20])
+	return ip[0] == 192 && ip[1] == 0 && ip[2] == 2 && ip[3] >= 100 && ip[3] <= 149 &&
+		(current == nil || ip.Equal(current)) && (asked == nil || ip.Equal(asked))
 }
 
 // request writes a DHCP message as a relay passes it on.
