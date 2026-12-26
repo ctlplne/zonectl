@@ -49,15 +49,18 @@ checks = ['Claim held.', 'Approved. Provider execution', 'Published. Waiting for
 first = drive("""role operator
 key Tab
 look
+station trace
 station plotter
 plan
 click Preview
 text
 picture
 click Save observations
+station trace
 station off
 """ + printer('07') + """station fault
 click Apply approved change
+station trace
 station repair
 click Check live state and retry
 role observer
@@ -78,6 +81,8 @@ text
 click Check for safe release
 station off
 """, checks+['No plan yet.', 'PTR differs', 'Lease conflict at 192.0.2.46',
+             'The trace lacks a complete set of reads.', 'Only reads recorded.',
+             'PowerDNS PATCH attempts: 2. Kea config-set: 1.',
              'Uncertain PTR', 'Earliest release', 'printer-07.lab.test. · on-hold'])
 shot, = first.glob('*-screen.png')
 if shot.read_bytes()[:8]!=b'\x89PNG\r\n\x1a\n' or shot.stat().st_mode & 0o077:

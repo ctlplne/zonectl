@@ -11,7 +11,7 @@ branch=zonectl-ddi-service
 office=zonectl-ddi-office
 device=zonectl-ddi-device
 net=zonectl-ddi-v1
-docker run -d --pull never --name "$office" --label org.zonectl.lab=isolated-v1 --network "$net" --ip 198.51.100.20 zonectl-lab:bookworm >/dev/null
+docker run -d --pull never --name "$office" --label org.zonectl.lab=isolated-v1 --network "$net" --ip 198.18.214.20 zonectl-lab:bookworm >/dev/null
 docker exec "$office" sh -c 'test -z "$(ip -4 route show default; ip -6 route show default)"'
 docker cp lab "$office:/lab"
 docker cp build/zonectl-linux "$office:/usr/local/bin/zonectl"
@@ -24,18 +24,18 @@ useradd --system zonectl_runtime
 mkdir -p /run/pki; cd /run/pki
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=lab-ca -keyout ca.key -out ca.crt 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=office -keyout db.key -out db.csr 2>/dev/null
-echo 'subjectAltName=IP:198.51.100.20' >san
+echo 'subjectAltName=IP:198.18.214.20' >san
 openssl x509 -req -in db.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile san -out db.crt 2>/dev/null
 install -o postgres -g postgres -m 600 db.key /etc/postgresql/15/main/server.key
 install -o postgres -g postgres -m 644 db.crt /etc/postgresql/15/main/server.crt
 cat >>/etc/postgresql/15/main/postgresql.conf <<END
-listen_addresses = '198.51.100.20'
+listen_addresses = '198.18.214.20'
 ssl = on
 ssl_cert_file = '/etc/postgresql/15/main/server.crt'
 ssl_key_file = '/etc/postgresql/15/main/server.key'
 password_encryption = 'scram-sha-256'
 END
-echo 'hostssl zonectl worker_bench 198.51.100.10/32 scram-sha-256' >>/etc/postgresql/15/main/pg_hba.conf
+echo 'hostssl zonectl worker_bench 198.18.214.10/32 scram-sha-256' >>/etc/postgresql/15/main/pg_hba.conf
 pg_ctlcluster 15 main start
 runuser -u postgres -- createdb zonectl
 sql(){ runuser -u postgres -- psql -qXAt -v ON_ERROR_STOP=1 -d zonectl; }
@@ -60,10 +60,10 @@ test ! -e /run/zc/writer.sock
 echo 'PASS the office has no DNS or DHCP access, and it says that the branch worker is missing'
 INNER
 docker exec "$office" cat /run/pki/ca.crt | docker exec -i "$branch" sh -c 'cat >/run/zc/office-ca.crt; chmod 644 /run/zc/office-ca.crt'
-docker exec "$office" cat /run/pki/password | docker exec -i "$branch" sh -c 'umask 077; { printf "198.51.100.20:5432:zonectl:worker_bench:"; cat; echo; } >/run/zc/pgpass; chown zonectl_runtime /run/zc/pgpass /run/zc/config'
+docker exec "$office" cat /run/pki/password | docker exec -i "$branch" sh -c 'umask 077; { printf "198.18.214.20:5432:zonectl:worker_bench:"; cat; echo; } >/run/zc/pgpass; chown zonectl_runtime /run/zc/pgpass /run/zc/config'
 docker exec -i "$branch" sh -es <<'INNER'
 cat >/run/worker.sh <<'END'
-runuser -u zonectl_runtime -- env ZONECTL_DB='host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt passfile=/run/zc/pgpass connect_timeout=5' zonectl worker /run/zc/config >>/run/worker.log 2>&1 &
+runuser -u zonectl_runtime -- env ZONECTL_DB='host=198.18.214.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt passfile=/run/zc/pgpass connect_timeout=5' zonectl worker /run/zc/config >>/run/worker.log 2>&1 &
 echo $! >/run/api.pid
 END
 sh /run/worker.sh
@@ -113,7 +113,7 @@ if zonectl device printer-07-001 >/run/x 2>&1; then exit 1; fi
 grep -q 'not connected' /run/x
 INNER
 echo 'PASS with the line cut, a client got and renewed its lease and resolved names. The office still read its history and refused live work'
-docker network connect --ip 198.51.100.20 "$net" "$office"
+docker network connect --ip 198.18.214.20 "$net" "$office"
 at_office <<'INNER'
 begin=$(date +%s)
 for i in $(seq 1 60); do if zonectl overview | jq -e '.[0].Worker=="connected"' >/dev/null; then break; fi; sleep 1; done
@@ -154,7 +154,7 @@ INNER
 docker exec "$office" cat /run/overview | ruby api/response.rb overview
 # What a stolen branch login can see.
 docker exec -i "$branch" sh -es <<'INNER'
-q(){ PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt' -qXAt -v ON_ERROR_STOP=1 -c 'SET ROLE zonectl_runtime' -c "$1" 2>&1; }
+q(){ PGPASSFILE=/run/zc/pgpass psql 'host=198.18.214.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt' -qXAt -v ON_ERROR_STOP=1 -c 'SET ROLE zonectl_runtime' -c "$1" 2>&1; }
 test "$(q 'SELECT count(*) FROM zonectl.worker_logins')" = 1
 test "$(q "SELECT set_config('zonectl.tenant','red',false); SELECT count(*) FROM zonectl.events" | tail -1)" = 0
 if q 'DROP TABLE zonectl.events' >/dev/null; then exit 1; fi
@@ -164,7 +164,7 @@ if q "$(cat /run/own-scope) INSERT INTO zonectl.claims (tenant,domain,scope,addr
 grep -q 'row-level security' /run/x
 # The worker keeps a note of the last change on its own machine.
 test -s "$(ls /run/zc/*.lock-*-seen)"
-if PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=disable' -c 'select 1' >/dev/null 2>&1; then echo 'accepted a connection without TLS'; exit 1; fi
+if PGPASSFILE=/run/zc/pgpass psql 'host=198.18.214.20 dbname=zonectl user=worker_bench sslmode=disable' -c 'select 1' >/dev/null 2>&1; then echo 'accepted a connection without TLS'; exit 1; fi
 if grep -q -f /run/zc/netops /run/worker.log || grep -q 'printer-07\.lab\|192\.0\.2\.' /run/worker.log; then echo 'secret or inventory value in the worker log'; exit 1; fi
 kill "$(cat /run/api.pid)"
 echo 'PASS the branch login reaches only its own site and only over verified TLS'
@@ -172,7 +172,7 @@ INNER
 # Its row goes first and the login stays. That must take the access away.
 docker exec "$office" runuser -u postgres -- psql -qXAt -d zonectl -c "DELETE FROM zonectl.worker_logins WHERE login='worker_bench'"
 docker exec -i "$branch" sh -es <<'INNER'
-q(){ PGPASSFILE=/run/zc/pgpass psql 'host=198.51.100.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt' -qXAt -v ON_ERROR_STOP=1 -c 'SET ROLE zonectl_runtime' -c "$1" 2>&1; }
+q(){ PGPASSFILE=/run/zc/pgpass psql 'host=198.18.214.20 dbname=zonectl user=worker_bench sslmode=verify-full sslrootcert=/run/zc/office-ca.crt' -qXAt -v ON_ERROR_STOP=1 -c 'SET ROLE zonectl_runtime' -c "$1" 2>&1; }
 test "$(q "$(cat /run/own-scope) SELECT count(*) FROM zonectl.events" | tail -1)" = 0
 : >/run/worker.log
 sh /run/worker.sh

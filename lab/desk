@@ -25,6 +25,7 @@ HELP = """Browser
 Lab equipment
   station plotter | station printer | station reuse | station off
   station collect         Collect a fresh report for the connected printer
+  station trace           Show the provider requests recorded since setup
   station fault | station repair   Block or restore reverse updates
   help | quit
 Use only the synthetic fixture. Do not enter credentials."""
@@ -50,9 +51,36 @@ def transfer(site, browser, source, destination):
         if proc.wait():
             raise SystemExit('Failed to read guest file.')
 
+def trace_summary(raw):
+    """Only the four known read operations qualify as a read-only comparison."""
+    start, *calls = raw.splitlines() or ['']
+    if start != 'exercise-start':
+        raise ValueError('The exercise trace is missing or was reset. Read-only access is unconfirmed.')
+    zone = 'GET /api/v1/servers/localhost/zones/'
+    reads = {zone+'lab.test.': 'forward zone', zone+'2.0.192.in-addr.arpa.': 'reverse zone',
+             'config-get': 'Kea configuration', 'lease4-get-all': 'Kea leases'}
+    counts = [calls.count(call) for call in reads]
+    other = len(calls) - sum(counts)
+    lines = ['Lab management requests since setup, through the PowerDNS and Kea filters:']
+    for (call, name), count in zip(reads.items(), counts):
+        lines.append(f'  {name}: {count} × {call}')
+    if other:
+        # Never echo unrecognised provider data.
+        lines.append(f'Other trace entries: {other}. This trace cannot confirm a read-only import.')
+        lines.append(f'  PowerDNS PATCH attempts: {calls.count("attempt PATCH")}. '
+                     f'Kea config-set: {calls.count("config-set")}. Kea config-write: {calls.count("config-write")}.')
+    elif all(counts):
+        lines.append('Only reads recorded. No write request reached either lab filter.')
+    else:
+        lines.append('The trace lacks a complete set of reads. Compare the plan with the live services first.')
+    return '\n'.join(lines)
+
 def station(site, browser, action):
     if site != verify():
         raise SystemExit('The exercise site changed.')
+    if action == 'trace':
+        print(trace_summary(docker('exec', site, 'cat', '/run/read-trace')))
+        return
     if action in ('fault', 'repair'):
         docker('exec', site, 'touch' if action == 'fault' else 'unlink', '/run/fail-ptr')
         print('Reverse updates blocked.' if action == 'fault' else 'Reverse updates restored.')

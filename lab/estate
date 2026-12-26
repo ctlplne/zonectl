@@ -12,8 +12,8 @@ phase(){
 }
 docker exec "$server" sh -ec 'jq -e ".Execution.Exclusive==true and .Provider.BIND==null and .Provider.NetBox==null" /run/zc/config >/dev/null; test ! -e /run/zc/annex; test "$(ZONECTL_TOKEN_FILE=/run/zc/netops zonectl changes | jq length)" = 0'
 # A second keyed point-to-point overlay carries the annex client's DHCP.
-docker exec "$server" ip link add ddi1 type gretap local 198.51.100.10 remote 198.51.100.11 key 2 dev eth0
-docker exec "$client" ip link add ddi1 type gretap local 198.51.100.11 remote 198.51.100.10 key 2 dev eth0
+docker exec "$server" ip link add ddi1 type gretap local 198.18.214.10 remote 198.18.214.11 key 2 dev eth0
+docker exec "$client" ip link add ddi1 type gretap local 198.18.214.11 remote 198.18.214.10 key 2 dev eth0
 docker exec "$server" sh -ec 'ip address add 198.18.32.1/22 dev ddi1; ip link set ddi1 up'
 docker exec "$client" sh -ec 'ip link set ddi1 address 02:00:00:00:00:09; ip link set ddi1 up; test -z "$(ip -4 route show default)"'
 docker cp lab/. "$server:/lab/"

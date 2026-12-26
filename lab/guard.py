@@ -110,6 +110,8 @@ class Writer(Power):
     do_POST=do_PUT=do_DELETE=keys
 
     def do_PATCH(self):
+        # Count a request even if the test interrupts it before acceptance.
+        trace('attempt PATCH')
         if self.path not in ['/api/v1/servers/localhost/zones/'+z for z in ZONES]:
             self.send_error(403)
             return

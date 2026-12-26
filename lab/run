@@ -45,7 +45,14 @@ assert_isolated(){
   members="$members $leaf"
  fi
  test "$(docker network inspect --format '{{.Driver}} {{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}} {{len .Containers}} {{.EnableIPv6}} {{index .Labels "org.zonectl.lab"}}' "$net")" = "bridge true isolated $count false $owner"
+ test "$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$net")" = 198.18.214.0/24
  for c in $members;do
+  case "$c" in
+   "$server") address=198.18.214.10 ;;
+   "$client") address=198.18.214.11 ;;
+   "$leaf") address=198.18.214.12 ;;
+   *) return 1 ;;
+  esac
   interfaces="$expected"
   if [ "$count" = 3 ] && [ "$expected" = "ddi0 eth0 lo" ];then
    case "$layout/$c" in
@@ -57,7 +64,11 @@ assert_isolated(){
    esac
   fi
   test "$(docker inspect --format '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{len .HostConfig.PortBindings}} {{index .Config.Labels "org.zonectl.lab"}}' "$c")" = "$net 1 0 $owner"
-  docker exec "$c" sh -ec 'test -z "$(ip -4 route show default; ip -6 route show default)"; test "$(ip -o link show up | cut -d: -f2 | cut -d@ -f1 | sort | xargs)" = "$1"' sh "$interfaces"
+  docker exec "$c" sh -ec '
+   test -z "$(ip -4 route show default; ip -6 route show default)"
+   test "$(ip -o -4 address show dev eth0 | xargs | cut -d" " -f4)" = "$2/24"
+   test "$(ip -o link show up | cut -d: -f2 | cut -d@ -f1 | sort | xargs)" = "$1"
+  ' sh "$interfaces" "$address"
  done
  echo "PASS isolated internal bridge, $count lab members, no published ports or default routes"
 }
@@ -77,47 +88,47 @@ if [ "$topology" = ha ];then
  if docker volume inspect "$monitor" >/dev/null 2>&1;then echo "HA observation volume exists. Verify ownership before cleanup." >&2; exit 1;fi
  docker volume create --label "$project=$owner" --label org.zonectl.monitor=ha-v1 "$monitor"
 fi
-docker network create --driver bridge --internal --ipv6=false --subnet 198.51.100.0/24 \
+docker network create --driver bridge --internal --ipv6=false --subnet 198.18.214.0/24 \
  --opt com.docker.network.bridge.gateway_mode_ipv4=isolated --label "$project=$owner" --label "org.zonectl.topology=$topology" --label "org.zonectl.relay=$relay" "$net"
 if [ "$topology" = ha ];then
- docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 -v "$monitor:/run/ha-monitor:ro" "$image"
+ docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.18.214.10 -v "$monitor:/run/ha-monitor:ro" "$image"
 elif [ "${1:-}" = packaged ];then
  # Other guests can use the site's keys and sockets through this volume.
  docker volume create --label "$project=$owner" zonectl-ddi-v1-site
- docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 -v zonectl-ddi-v1-site:/run/zc "$image"
+ docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.18.214.10 -v zonectl-ddi-v1-site:/run/zc "$image"
 else
- docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.51.100.10 "$image"
+ docker run -d --pull never --name "$server" --label "$project=$owner" --network "$net" --cap-add NET_ADMIN --ip 198.18.214.10 "$image"
 fi
 if [ "$topology" = ha ];then
- docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 --cap-add NET_ADMIN "$station"
- docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 --cap-add NET_ADMIN -v "$monitor:/run/ha-monitor" "$image"
+ docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.18.214.11 --cap-add NET_ADMIN "$station"
+ docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.18.214.12 --cap-add NET_ADMIN -v "$monitor:/run/ha-monitor" "$image"
 elif [ "$topology" = routed ];then
- docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
+ docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.18.214.11 \
   --sysctl $forward --cap-add NET_ADMIN "$image"
- docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.51.100.12 \
+ docker run -d --pull never --name "$leaf" --label "$project=$owner" --network "$net" --ip 198.18.214.12 \
   --cap-add NET_ADMIN "$image"
 else
- docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.51.100.11 \
+ docker run -d --pull never --name "$client" --label "$project=$owner" --network "$net" --ip 198.18.214.11 \
   --cap-add NET_ADMIN "$image"
 fi
 fi
 assert_isolated "eth0 lo"
 # Only point-to-point encapsulated Ethernet crosses the internal bridge.
-docker exec "$server" ip link add ddi0 type gretap local 198.51.100.10 remote 198.51.100.11 dev eth0
+docker exec "$server" ip link add ddi0 type gretap local 198.18.214.10 remote 198.18.214.11 dev eth0
 if [ "$topology" = ha ];then
  # Only the client-facing overlays share an Ethernet segment. Keep heartbeat
  # and lease replication on a separate point-to-point link between peers.
  docker exec "$client" ip link add ddi0 type bridge
- docker exec "$client" ip link add up0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
+ docker exec "$client" ip link add up0 type gretap local 198.18.214.11 remote 198.18.214.10 dev eth0
  docker exec "$client" ip link set up0 master ddi0
  docker exec "$client" ip link set up0 up
- docker exec "$server" ip link add ha0 type gretap local 198.51.100.10 remote 198.51.100.12 dev eth0
- docker exec "$leaf" ip link add ha0 type gretap local 198.51.100.12 remote 198.51.100.10 dev eth0
+ docker exec "$server" ip link add ha0 type gretap local 198.18.214.10 remote 198.18.214.12 dev eth0
+ docker exec "$leaf" ip link add ha0 type gretap local 198.18.214.12 remote 198.18.214.10 dev eth0
  docker exec "$server" ip addr add 198.18.1.1/30 dev ha0
  docker exec "$leaf" ip addr add 198.18.1.2/30 dev ha0
  for c in "$server" "$leaf";do docker exec "$c" ip link set ha0 up;done
 else
- docker exec "$client" ip link add ddi0 type gretap local 198.51.100.11 remote 198.51.100.10 dev eth0
+ docker exec "$client" ip link add ddi0 type gretap local 198.18.214.11 remote 198.18.214.10 dev eth0
 fi
 if [ "$relay" = yes ];then
  docker exec "$server" ip address add 198.18.0.1/30 dev ddi0
@@ -128,8 +139,8 @@ else
 fi
 for c in "$server" "$client";do docker exec "$c" ip link set ddi0 up;done
 if [ "$topology" = routed ] || [ "$topology" = ha ];then
- docker exec "$client" ip link add down0 type gretap local 198.51.100.11 remote 198.51.100.12 dev eth0
- docker exec "$leaf" ip link add lan0 type gretap local 198.51.100.12 remote 198.51.100.11 dev eth0
+ docker exec "$client" ip link add down0 type gretap local 198.18.214.11 remote 198.18.214.12 dev eth0
+ docker exec "$leaf" ip link add lan0 type gretap local 198.18.214.12 remote 198.18.214.11 dev eth0
  if [ "$topology" = ha ];then
   docker exec "$client" ip link set down0 master ddi0
   docker exec "$leaf" ip address add 192.0.2.11/24 dev lan0
@@ -174,7 +185,7 @@ if [ "$transfers" = yes ];then
 fi
 if [ "${1:-}" = exercise ];then
  # The participant chooses the first preview and refresh on this blank site.
- docker exec "$server" sh -ec 'umask 077; echo isolated-exercise-v1 >/run/desk-site'
+ docker exec "$server" sh -ec 'umask 077; echo exercise-start >/run/read-trace; echo isolated-exercise-v1 >/run/desk-site'
  echo 'Blank site ready. Start ./lab/desk to open the guest browser.'
 else
  docker exec "$server" sh /lab/check
