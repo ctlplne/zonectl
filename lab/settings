@@ -32,9 +32,16 @@ webserver=yes
 webserver-address=127.0.0.1
 webserver-port=8084
 api-key=$(cat /run/zc/key)
-include-dir=/run/pdns-recursor/api.d
-api-config-dir=/run/pdns-recursor/api.d
 END
+# YAML keeps the API's managed zones separate from configuration fragments.
+# First exercise a read-only resolver. The legacy server instead exercises
+# missing forward-zones-recurse and recovery from an unloadable zone.
+if test -f /run/pdns-recursor/recursor.yml;then
+ mkdir -p /run/pdns-recursor/include.d
+ echo 'include-dir=/run/pdns-recursor/include.d' >>/run/pdns-recursor/recursor.conf
+else
+ printf 'include-dir=/run/pdns-recursor/api.d\napi-config-dir=/run/pdns-recursor/api.d\n' >>/run/pdns-recursor/recursor.conf
+fi
 cat >/run/settings-lib.sh <<'LIB'
 as(){ who=$1; shift; ZONECTL_TOKEN_FILE=/run/zc/$who zonectl "$@"; }
 resolver(){ pdns_recursor --config-dir=/run/pdns-recursor --daemon=no >>/run/recursor.log 2>&1 & echo $! >/run/recursor.pid; for i in $(seq 1 30);do if dig +short +tries=1 +time=1 @192.0.2.10 plotter.lab.test A | grep -q '^192';then return 0;fi; sleep 1;done; tail /run/recursor.log; return 1; }
@@ -42,7 +49,7 @@ revision(){ zonectl record list | jq -r --arg id "$1" '.Requests[]|select(.ID==$
 ask(){ as developer record ask "$@" >/run/asked || { cat /run/asked; exit 1; }; }
 approve(){ as reviewer record approve "$1" "$(revision "$1")" >/run/approved || { cat /run/approved; exit 1; }; }
 publish(){ ask "$@"; approve "$1"; finish "$1"; }
-finish(){ zonectl record publish "$1" "$(revision "$1")" >/run/checked || { cat /run/checked; exit 1; }; jq -e '.State=="verified"' /run/checked >/dev/null || { jq . /run/checked; exit 1; }; }
+finish(){ zonectl record publish "$1" "$(revision "$1")" >/run/checked || { cat /run/checked; exit 1; }; jq -es 'length==1 and (.[0] | .State=="verified")' /run/checked >/dev/null || { jq . /run/checked; exit 1; }; }
 refused(){ want=$1; shift; if "$@" >/run/refused 2>&1; then echo "accepted: $*"; exit 1; fi; if ! grep -qi "$want" /run/refused; then echo "expected: $want"; cat /run/refused; exit 1; fi; }
 setting(){ zonectl records DHCP | jq -r --arg n "$1" '.Sets[]|select(.Shown==$n)|(.Values|join(" + "))+(if .General then " (general)" else "" end)'; }
 kea(){ printf '%s' "$1" | socat -t 10 - UNIX-CONNECT:/run/kea/dhcp4.sock; }
@@ -108,7 +115,7 @@ ntp-servers,DHCP,192.0.2.6
 tftp-server-name,DHCP,"http://192.0.2.10/start?a=1,2"
 END
 as developer record check /run/dhcp.csv >/run/preview
-jq -e '(.Sets|length)==5 and any(.Views[]; test("One device has an address that leaves the pools now")) and any(.Views[]; test("ask for them again afterwards: printer-07-001"))' /run/preview >/dev/null || { jq . /run/preview; exit 1; }
+jq -es 'length==1 and (.[0] | (.Sets|length)==5 and any(.Views[]; test("One device has an address that leaves the pools now")) and any(.Views[]; test("ask for them again afterwards: printer-07-001")))' /run/preview >/dev/null || { jq . /run/preview; exit 1; }
 pid=$(cat /run/kea.pid)
 publish dhcp-0001 'More room for devices' /run/dhcp.csv
 kill -0 "$pid"
@@ -118,14 +125,14 @@ echo 'PASS a real client left the old pool at its next renewal and got the appro
 phase "$server" why <<'INNER'
 . /run/settings-lib.sh
 as client explain 02:00:00:00:00:99 >/run/why
-jq -e '(.Result|test("^02:00:00:00:00:99 has 192.0.2.1[234][0-9] until .* No address is reserved for it, so it got a free one of the pool 192.0.2.120"))
+jq -es 'length==1 and (.[0] | (.Result|test("^02:00:00:00:00:99 has 192.0.2.1[234][0-9] until .* No address is reserved for it, so it got a free one of the pool 192.0.2.120"))
  and any(.Steps[]; .Text|test("^routers: 192.0.2.1, from the subnet. developer asked for it and reviewer approved it: More room for devices."))
- and any(.Steps[]; .Text|test("The configured renewal timer is 8 seconds. This comes from the general settings."))' /run/why >/dev/null || { jq . /run/why; exit 1; }
-as client explain 02:00:00:00:00:07 | jq -e '.Result|test("has no address in this subnet, and none is reserved for it")' >/dev/null
+ and any(.Steps[]; .Text|test("The configured renewal timer is 8 seconds. This comes from the general settings.")))' /run/why >/dev/null || { jq . /run/why; exit 1; }
+as client explain 02:00:00:00:00:07 | jq -es 'length==1 and (.[0] | .Result|test("has no address in this subnet, and none is reserved for it"))' >/dev/null
 echo 'PASS an explanation named the pool, the options with the person who asked for them, and the general times'
 zonectl export >/run/export.json
 zonectl unpack /run/export.json /run/leaving >/dev/null
-jq -e '.Dhcp4.subnet4[0]["option-data"]|map({(.name):.data})|add|.routers=="192.0.2.1" and ."ntp-servers"=="192.0.2.5, 192.0.2.6" and ."tftp-server-name"=="http://192.0.2.10/start?a=1\\,2"' /run/leaving/kea-dhcp4.json >/dev/null || { jq . /run/leaving/kea-dhcp4.json; exit 1; }
+jq -es 'length==1 and (.[0] | .Dhcp4.subnet4[0]["option-data"]|map({(.name):.data})|add|.routers=="192.0.2.1" and ."ntp-servers"=="192.0.2.5, 192.0.2.6" and ."tftp-server-name"=="http://192.0.2.10/start?a=1\\,2")' /run/leaving/kea-dhcp4.json >/dev/null || { jq . /run/leaving/kea-dhcp4.json; exit 1; }
 kea-dhcp4 -t /run/leaving/kea-dhcp4.json >/run/tested 2>&1 || { cat /run/tested; exit 1; }
 echo 'PASS the files of an export hold the approved options, and a real Kea accepts them'
 INNER
@@ -138,25 +145,25 @@ jq '.ID="printer-07-002"' /lab/request.json >/run/again
 as developer request /run/again >/run/proposed
 jq '{ID:.Plan.ID,Revision}' /run/proposed >/run/device
 as reviewer approve /run/device >/dev/null
-zonectl apply /run/device | jq -e '.State=="awaiting-observation"' >/dev/null
+zonectl apply /run/device | jq -es 'length==1 and (.[0] | .State=="awaiting-observation")' >/dev/null
 kill "$(cat /run/kea.pid)"; sleep 1
 kea-dhcp4 -c /run/kea/kea.conf >>/run/kea.log 2>&1 &
 echo $! >/run/kea.pid
 for i in $(seq 1 30); do if test -S /run/kea/dhcp4.sock && kea '{"command":"status-get"}' >/dev/null 2>&1; then break; fi; sleep 1; done
 chmod 600 /run/kea/dhcp4.sock
 test "$(setting pool), $(setting lease-time), $(setting ntp-servers), $(setting renew-time)" = '192.0.2.120 - 192.0.2.140, 60, 192.0.2.5, 192.0.2.6, 8 (general)'
-kea '{"command":"config-get"}' | jq -e '.arguments.Dhcp4.subnet4[0].reservations|length==2' >/dev/null
+kea '{"command":"config-get"}' | jq -es 'length==1 and (.[0] | .arguments.Dhcp4.subnet4[0].reservations|length==2)' >/dev/null
 echo 'PASS an older device request stopped and a new one worked. The settings and both reservations survived a restart of Kea'
 # Somebody changes Kea by hand. zonectl does not write over it.
 kea '{"command":"config-get"}' >/run/before.json
 jq -c '{command:"config-set",arguments:(.arguments|del(.hash)|.Dhcp4.subnet4[0]["option-data"]|=map(if .name=="routers" then .data="192.0.2.2" else . end))}' /run/before.json >/run/by-hand.json
-kea "$(cat /run/by-hand.json)" | jq -e '.result==0' >/dev/null
+kea "$(cat /run/by-hand.json)" | jq -es 'length==1 and (.[0] | .result==0)' >/dev/null
 refused 'Someone changed one of these record sets after dhcp-0001' as developer record undo dhcp-0002 'Back' dhcp-0001
 jq -c '{command:"config-set",arguments:(.arguments|del(.hash))}' /run/before.json >/run/by-hand.json
-kea "$(cat /run/by-hand.json)" | jq -e '.result==0' >/dev/null
+kea "$(cat /run/by-hand.json)" | jq -es 'length==1 and (.[0] | .result==0)' >/dev/null
 as developer record undo dhcp-0002 'Back' dhcp-0001 >/dev/null
 approve dhcp-0002; finish dhcp-0002
-as client explain printer-07 DHCP | jq -e '.Result|test("^02:00:00:00:00:07 has no address now. When it asks, it gets 192.0.2.50, which is reserved for it.")' >/dev/null
+as client explain printer-07 DHCP | jq -es 'length==1 and (.[0] | .Result|test("^02:00:00:00:00:07 has no address now. When it asks, it gets 192.0.2.50, which is reserved for it."))' >/dev/null
 test "$(setting pool), $(setting lease-time), $(setting ntp-servers)" = '192.0.2.100 - 192.0.2.149, 30 (general), '
 INNER
 given '^(BOUND|RENEW) 192\.0\.2\.1[0-9]+ life=30 routers= time= boot=$'
@@ -170,9 +177,9 @@ given ' time=192\.0\.2\.7 '
 given ' life=30 routers= time= '
 phase "$server" ended <<'INNER'
 . /run/settings-lib.sh
-for i in $(seq 1 60);do if zonectl record list | jq -e '.Requests|any(.ID=="dhcp-0003.end" and .State=="verified" and .Approver=="reviewer")' >/dev/null;then break;fi; sleep 1;done
-zonectl record list | jq -e '.Requests|any(.ID=="dhcp-0003.end" and .State=="verified")' >/dev/null
-zonectl history | jq -e '[.[]|select(.Kind=="record-dispatch" and (.Body.Records|index("the DHCP settings for the next start")))]|length==4' >/dev/null
+for i in $(seq 1 60);do if zonectl record list | jq -es 'length==1 and (.[0] | .Requests|any(.ID=="dhcp-0003.end" and .State=="verified" and .Approver=="reviewer"))' >/dev/null;then break;fi; sleep 1;done
+zonectl record list | jq -es 'length==1 and (.[0] | .Requests|any(.ID=="dhcp-0003.end" and .State=="verified"))' >/dev/null
+zonectl history | jq -es 'length==1 and (.[0] | [.[]|select(.Kind=="record-dispatch" and (.Body.Records|index("the DHCP settings for the next start")))]|length==4)' >/dev/null
 INNER
 echo 'PASS an option ended at its approved time. Nobody did anything, and the client lost it'
 asks(){ docker exec "$client" dig +short +tries=1 +time=3 @192.0.2.10 "$@" 2>/dev/null | grep -v '^;' || true; }
@@ -186,14 +193,19 @@ refused 'resolver.s own configuration decides about all other names' as develope
 # This Recursor cannot load the zone yet. Nothing may stay that keeps it from its next start.
 printf 'name,type,value\ncorp.example,FORWARD,resolver 192.0.2.30\n' >/run/forward.csv
 ask fwd-00001 'Merger' /run/forward.csv; approve fwd-00001
-refused 'needs the lines forward-zones= and forward-zones-recurse=' zonectl record publish fwd-00001 "$(revision fwd-00001)"
-zonectl record list | jq -e '.Requests[]|select(.ID=="fwd-00001").State=="refused"' >/dev/null
+problem='needs the lines forward-zones= and forward-zones-recurse='
+if test -f /run/pdns-recursor/recursor.yml;then problem='api-config-dir';fi
+refused "$problem" zonectl record publish fwd-00001 "$(revision fwd-00001)"
+zonectl record list | jq -es 'length==1 and ([.[0].Requests[] | select(.ID=="fwd-00001").State]==["refused"])' >/dev/null
 test -z "$(ls /run/pdns-recursor/api.d)"
+if test -f /run/pdns-recursor/recursor.yml;then
+ echo 'api-config-dir=/run/pdns-recursor/api.d' >>/run/pdns-recursor/recursor.conf
+fi
 kill "$(cat /run/recursor.pid)"; sleep 1; resolver
 echo 'forward-zones-recurse=' >>/run/pdns-recursor/recursor.conf
 finish fwd-00001
 zonectl explain files.corp.example >/run/explained
-jq -e '.Result=="Clients of this site get: 10.20.0.7." and any(.Steps[]; .Text|test("the resolver asks 192.0.2.30:53. developer asked for it and reviewer approved it: Merger."))' /run/explained >/dev/null || { jq . /run/explained; exit 1; }
+jq -es 'length==1 and (.[0] | .Result=="Clients of this site get: 10.20.0.7." and any(.Steps[]; .Text|test("the resolver asks 192.0.2.30:53. developer asked for it and reviewer approved it: Merger.")))' /run/explained >/dev/null || { jq . /run/explained; exit 1; }
 INNER
 test "$(asks files.corp.example A)" = 10.20.0.7
 phase "$server" servers <<'INNER'
@@ -202,7 +214,7 @@ phase "$server" servers <<'INNER'
 printf 'name,type,value\ncorp.example,FORWARD,authority 192.0.2.30\n10.in-addr.arpa,FORWARD,authority 192.0.2.30:53\n' >/run/forward.csv
 publish fwd-00002 'They hold the zones' /run/forward.csv
 kill "$(cat /run/recursor.pid)"; sleep 1; resolver
-zonectl records FORWARD | jq -e '[.Sets[]|select(.Keeper=="")|.Shown+" "+.Values[0]]==["10.in-addr.arpa. authority 192.0.2.30:53","corp.example. authority 192.0.2.30:53"]' >/dev/null || { zonectl records FORWARD; exit 1; }
+zonectl records FORWARD | jq -es 'length==1 and (.[0] | [.Sets[]|select(.Keeper=="")|.Shown+" "+.Values[0]]==["10.in-addr.arpa. authority 192.0.2.30:53","corp.example. authority 192.0.2.30:53"])' >/dev/null || { zonectl records FORWARD; exit 1; }
 rm -rf /run/leaving
 zonectl export >/run/export.json
 zonectl unpack /run/export.json /run/leaving >/dev/null
@@ -214,7 +226,13 @@ phase "$server" back <<'INNER'
 . /run/settings-lib.sh
 as developer record undo fwd-00003 'Only one of them' fwd-00002 >/dev/null; approve fwd-00003; finish fwd-00003
 as developer record undo fwd-00004 'Sold again' fwd-00001 >/dev/null; approve fwd-00004; finish fwd-00004
-test -z "$(ls /run/pdns-recursor/api.d)"
+if test -f /run/pdns-recursor/recursor.yml;then
+ # The shared YAML file may remain. Reboot and verify neither entry returns.
+ kill "$(cat /run/recursor.pid)"; sleep 1; resolver
+ zonectl records FORWARD | jq -es 'length==1 and ([.[0].Sets[]|select(.Keeper=="")]|length)==0'
+else
+ test -z "$(ls /run/pdns-recursor/api.d)"
+fi
 INNER
 test -z "$(asks files.corp.example A)"; test -z "$(asks -x 10.20.0.7)"
 echo 'PASS taking both back gave the names to the resolver again'
