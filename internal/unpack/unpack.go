@@ -103,7 +103,8 @@ func Files(b Bundle) (map[string][]byte, error) {
 	if err := netbox(s, extra, out, note); err != nil {
 		return nil, err
 	}
-	if list := s.Findings(s.Read()); len(list) > 0 {
+	list := s.Findings(s.Read())
+	if len(list) > 0 {
 		rows := [][]string{{"address", "name", "source", "problem", "action"}}
 		for _, f := range list {
 			rows = append(rows, []string{f.Address, f.Name, f.Source, oneLine(f.Problem), oneLine(f.Action)})
@@ -114,6 +115,7 @@ func Files(b Bundle) (map[string][]byte, error) {
 	}
 	var text strings.Builder
 	fmt.Fprintf(&text, "Site %s of %s, exported %s.\nCheck every point below before you serve anything from these files.\n", s.Scope.Site, s.Scope.Tenant, b.Created.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&text, "This version of unpack reports %d findings in the archived observations. Earlier versions may have reported a different count. No live systems were queried.\n", len(list))
 	section := func(title string, lines []string) {
 		fmt.Fprintf(&text, "\n%s\n", title)
 		for _, l := range lines {
@@ -129,7 +131,12 @@ func Files(b Bundle) (map[string][]byte, error) {
 	}
 	section("How to use the files", usage(b, out))
 	section("Left out or changed in these files", notes)
-	section("Exceptions recorded with the export", slices.DeleteFunc(slices.Clone(b.Exceptions), func(text string) bool { return slices.Contains(apart, text) }))
+	section("Exceptions recorded with the export", slices.DeleteFunc(slices.Clone(b.Exceptions), func(text string) bool {
+		// Earlier exports ended the same disagreement before the PTR warning.
+		return slices.ContainsFunc(apart, func(line string) bool {
+			return line == text || strings.HasPrefix(text, "The plan and the services disagree about ") && strings.HasPrefix(line, text+" ")
+		})
+	}))
 	out["REVIEW.txt"] = []byte(text.String())
 	return out, nil
 }

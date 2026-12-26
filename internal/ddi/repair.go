@@ -26,11 +26,14 @@ type Repair struct {
 // Repairs proposes changes for devices whose services disagree with the plan.
 // Without fresh and complete observations there is nothing safe to propose.
 func (s Snapshot) Repairs(now time.Time) []Repair {
-	out := []Repair{}
 	if !s.Complete(now) {
-		return out
+		return []Repair{}
 	}
-	x := s.index()
+	return s.repairs(s.index(), now)
+}
+
+func (s Snapshot) repairs(x index, now time.Time) []Repair {
+	out := []Repair{}
 	for _, a := range s.Plan {
 		if len(out) >= maxRepairs {
 			break
@@ -111,10 +114,40 @@ func (x index) alias(name string) string {
 	return ""
 }
 
-// Disagreements names every planned device that the live services treat
-// differently, in one sentence each.
+// A reservation can outlive the lease. Check the zone data independently of
+// the lookups made for active clients. Only use a complete snapshot.
+func (s Snapshot) reservedPTR(x index, planned, reserved Assignment) string {
+	if reserved.Device == "" || reserved.Device != planned.Device || reserved.Device == OtherIdentifier || reserved.Address == planned.Address {
+		return ""
+	}
+	name, err := dns.ReverseAddr(reserved.Address)
+	if err != nil || !dns.IsSubDomain(s.Scope.Reverse, name) {
+		return ""
+	}
+	for _, rr := range x.names[name] {
+		if rr.Zone != s.Scope.Reverse {
+			continue
+		}
+		if rr.Type == "CNAME" || rr.Type == "PTR" && rr.Policy != "" {
+			return "Check the alias or provider policy for the reverse name of the reserved address " + reserved.Address + "."
+		}
+		if rr.Type == "PTR" && len(rr.Values) > 0 {
+			if len(rr.Values) == 1 && rr.Values[0] == planned.Name {
+				return ""
+			}
+			return "The PTR for the reserved address " + reserved.Address + " points to " + strings.Join(rr.Values, ", ") + " in the observed zone."
+		}
+	}
+	return "No PTR for the reserved address " + reserved.Address + " was observed in " + s.Scope.Reverse
+}
+
+// Disagreements names each planned device that the services treat differently.
 func (s Snapshot) Disagreements(now time.Time) (out []string) {
-	repairs := s.Repairs(now)
+	if !s.Complete(now) {
+		return nil
+	}
+	x := s.index()
+	repairs := s.repairs(x, now)
 	for _, r := range repairs {
 		if r.Keep != "plan" {
 			continue
@@ -126,6 +159,12 @@ func (s Snapshot) Disagreements(now time.Time) (out []string) {
 		text := "The plan and the services disagree about " + r.Name + " at " + r.Address + "."
 		if len(parts) > 0 {
 			text += " " + strings.Join(parts, ". ") + "."
+		}
+		for _, reserved := range x.kept[r.Device] {
+			planned := Assignment{Address: r.Address, Device: r.Device, Name: r.Name}
+			if warning := s.reservedPTR(x, planned, reserved); warning != "" {
+				text += " " + warning
+			}
 		}
 		out = append(out, text)
 	}

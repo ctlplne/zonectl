@@ -178,3 +178,34 @@ func TestLargePlanIsComparedQuickly(t *testing.T) {
 		t.Fatal(len(findings), len(repairs), took)
 	}
 }
+
+func TestReservedReverseCoverage(t *testing.T) {
+	s := Snapshot{Scope: scope}
+	plan := Assignment{Device: "02:00:00:00:00:01", Address: "192.0.2.1", Name: "host.lab.test."}
+	other := plan
+	other.Address = "192.0.2.2"
+	check := func(want string) {
+		t.Helper()
+		got := s.reservedPTR(s.index(), plan, other)
+		if want == "" && got != "" || !strings.Contains(got, want) {
+			t.Errorf("reserved %s, got %q, want %q", other.Address, got, want)
+		}
+	}
+	check("No PTR")
+	s.Records = []Record{{Zone: scope.Reverse, Name: "2.2.0.192.in-addr.arpa.", Type: "PTR", Values: []string{plan.Name}}}
+	check("")
+	s.Records[0].Values = nil
+	s.Records[0].Disabled = []string{plan.Name}
+	check("No PTR")
+	s.Records[0].Policy = "provider"
+	check("provider policy")
+	s.Records[0].Type = "CNAME"
+	check("alias")
+	s.Records = nil
+	other.Address = "192.0.3.2"
+	check("")
+	other.Address = NoAddress
+	check("")
+	other = plan
+	check("")
+}

@@ -422,3 +422,50 @@ func TestFilesIncludeManagedDevices(t *testing.T) {
 		t.Fatal(string(out["REVIEW.txt"]))
 	}
 }
+
+func TestReservedAddressWithoutLease(t *testing.T) {
+	b := sample()
+	at := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	for _, name := range []string{"PowerDNS lab.test.", "PowerDNS 2.0.192.in-addr.arpa.", "Kea subnet", "Kea leases"} {
+		b.Inventory.Sources = append(b.Inventory.Sources, ddi.Source{System: name, Location: "bench/internal", Observed: at, Expires: at.Add(30 * time.Second)})
+	}
+	b.Inventory.Network.Leases = []ddi.Lease{}
+	const missing = "No PTR for the reserved address 192.0.2.46"
+	apart := b.Inventory.Disagreements(at)
+	if len(apart) != 1 || !strings.Contains(apart[0], missing) {
+		t.Fatal(apart)
+	}
+	old, _, _ := strings.Cut(apart[0], " "+missing)
+	b.Exceptions = append(b.Exceptions, old, "Keep this unrelated note.")
+	review := string(files(t, b)["REVIEW.txt"])
+	if strings.Count(review, old) != 1 || !strings.Contains(review, "Keep this unrelated note.") ||
+		!strings.Contains(review, fmt.Sprintf("%d findings in the archived observations", len(b.Inventory.Findings(at)))) {
+		t.Fatal(review)
+	}
+	check := func(b Bundle, want bool) {
+		t.Helper()
+		out := files(t, b)
+		for _, file := range []string{"REVIEW.txt", "findings.csv"} {
+			if strings.Contains(string(out[file]), missing) != want {
+				t.Errorf("%s missing PTR warning, want %t", file, want)
+			}
+		}
+		if strings.Contains(string(out["zones/2.0.192.in-addr.arpa.zone"]), "plotter.lab.test.") {
+			t.Fatal("a review must not change the zone")
+		}
+	}
+	check(b, true)
+	b.Inventory.Sources[1].Problem = "unavailable"
+	check(b, false)
+	b.Inventory.Sources[1].Problem = ""
+	b.Inventory.Network.Reservations[0].Device = "02:00:00:00:00:99"
+	check(b, false)
+	b.Inventory.Network.Reservations[0].Device = b.Inventory.Plan[0].Device
+	b.Inventory.Records = append(b.Inventory.Records, ddi.Record{Zone: b.Inventory.Scope.Reverse, Name: "46.2.0.192.in-addr.arpa.", Type: "PTR", TTL: 20, Values: []string{"other.lab.test."}})
+	check(b, false)
+	for _, file := range []string{"REVIEW.txt", "findings.csv"} {
+		if !strings.Contains(string(files(t, b)[file]), "points to other.lab.test.") {
+			t.Errorf("different PTR missing from %s", file)
+		}
+	}
+}

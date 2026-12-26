@@ -385,6 +385,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 	}
 	seen := map[string]bool{}
 	x := s.index()
+	complete := s.Complete(now)
 	for _, a := range s.Plan {
 		for _, k := range []string{a.Address, a.Name, a.Device} {
 			if seen[k] {
@@ -439,6 +440,11 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 		for _, r := range slices.Concat(x.reservedAt[a.Address], x.kept[a.Device]) {
 			if r.Address != a.Address || r.Device != a.Device {
 				add(a, s.DHCPSource(), "Reservation differs at "+r.Address, "Review the identifier with the subnet owner.")
+				if complete {
+					if warning := s.reservedPTR(x, a, r); warning != "" {
+						add(Assignment{Address: r.Address, Name: a.Name}, s.ZoneSource(), warning, "Confirm which address to keep before changing reverse DNS.")
+					}
+				}
 			}
 		}
 	}
