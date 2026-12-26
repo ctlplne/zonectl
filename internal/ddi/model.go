@@ -318,6 +318,16 @@ func (s Snapshot) Read() time.Time {
 	return last
 }
 
+// DeviceExclusion identifies a record that a device request leaves alone.
+// A separate zone operation or an export may still support this record type.
+func (s Snapshot) DeviceExclusion(r Record) (Finding, bool) {
+	if r.ManagedType || r.Policy != "" {
+		return Finding{}, false
+	}
+	return Finding{Name: r.Name, Source: s.ZoneSource(), Problem: r.Type + " is outside device changes",
+		Action: "Retain this record in " + r.Zone}, true
+}
+
 func (s Snapshot) Findings(now time.Time) []Finding {
 	out := []Finding{}
 	add := func(a Assignment, src, msg, action string) {
@@ -343,8 +353,8 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 			add(Assignment{Name: r.Name}, s.ZoneSource(), r.Type+" is decided by a provider feature: "+r.Policy, "Check the answer from the intended network. Change it only at the provider.")
 			continue
 		}
-		if !r.ManagedType {
-			add(Assignment{Name: r.Name}, s.ZoneSource(), r.Type+" is outside adapter coverage", "Retain this record at the provider.")
+		if f, excluded := s.DeviceExclusion(r); excluded {
+			out = append(out, f)
 		}
 	}
 	if s.Network.DDNS {
@@ -407,7 +417,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 			if to := x.alias(pair.name); to != "" {
 				add(a, s.ZoneSource(), pair.name+" is an alias (CNAME) of "+to, "An address cannot stand beside it. Remove the alias or choose another name with its owner.")
 			} else if !found {
-				add(a, s.ZoneSource(), "No "+pair.typ+" observed", "Confirm coverage before proposing "+pair.want+".")
+				add(a, s.ZoneSource(), "No "+pair.typ+" observed", "Confirm coverage before proposing "+strings.TrimSuffix(pair.want, ".")+".")
 			}
 			for _, ans := range x.answers[[2]string{pair.name, pair.typ}] {
 				if !ans.Source.Fresh(now) {
@@ -415,7 +425,7 @@ func (s Snapshot) Findings(now time.Time) []Finding {
 				} else if problem, action := s.cacheAdvice(ans, now); problem != "" {
 					add(a, ans.Server, problem, action)
 				} else if ans.Status != "NOERROR" || len(ans.Values) != 1 || ans.Values[0] != pair.want {
-					add(a, ans.Server, pair.typ+" "+ans.Status+" "+strings.Join(ans.Values, ", "), "Check publication and cache lifetime for "+pair.want+".")
+					add(a, ans.Server, pair.typ+" "+ans.Status+" "+strings.Join(ans.Values, ", "), "Check publication and cache lifetime for "+strings.TrimSuffix(pair.want, ".")+".")
 				}
 			}
 		}

@@ -469,3 +469,53 @@ func TestReservedAddressWithoutLease(t *testing.T) {
 		}
 	}
 }
+
+func TestArchiveExplainsCoverageAndExpiry(t *testing.T) {
+	b := sample()
+	when := time.Date(2026, 12, 26, 7, 40, 19, 0, time.UTC)
+	b.Created = when
+	b.Inventory.Sources = []ddi.Source{
+		{System: "Kea leases", Observed: when, Expires: when.Add(30 * time.Second)},
+		{System: "PowerDNS lab.test.", Problem: "temporarily unavailable"},
+	}
+	b.Inventory.Network.Leases = []ddi.Lease{
+		{Address: "192.0.2.50", Start: when.Unix() - 7, End: when.Unix() + 23},
+		{Address: "192.0.2.51", Start: when.Unix(), End: 0},
+	}
+	b.Inventory.Records = append(b.Inventory.Records, ddi.Record{Zone: "lab.test.", Name: "odd.lab.test.", Type: "TXT", Values: []string{`"hello"`, "bad\nrecord"}, Disabled: []string{"off"}})
+	out := files(t, b)
+	review := string(out["REVIEW.txt"])
+	for _, want := range []string{"Kea leases observed 2026-12-26T07:40:19Z, expires 2026-12-26T07:40:49Z", "PowerDNS lab.test. unavailable", "192.0.2.50 from 2026-12-26T07:40:12Z to 2026-12-26T07:40:42Z", "192.0.2.51 has no reliable lease interval", "Check the live lease store before reuse"} {
+		if !strings.Contains(review, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	list := string(out["findings.csv"])
+	for _, want := range []string{"TXT is outside device changes", "Copied 1 of 1 values to zones/lab.test.zone", "Copied 1 of 3 values to zones/lab.test.zone", "DNSKEY is outside device changes,No values copied"} {
+		if !strings.Contains(list, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(list, "outside adapter coverage") || strings.Contains(list, "lab.test..") {
+		t.Error("ambiguous advice")
+	}
+}
+
+func TestReviewBoundsPeerLeaseTimes(t *testing.T) {
+	b := sample()
+	b.Inventory.Peer = &ddi.KeaPeer{Source: ddi.Source{System: "Second server"}}
+	for i := range 11 {
+		b.Inventory.Peer.Network.Leases = append(b.Inventory.Peer.Network.Leases, ddi.Lease{
+			Address: fmt.Sprintf("192.0.2.%d", i+100), Start: 42, End: 1<<63 - 1,
+		})
+	}
+	text := string(files(t, b)["REVIEW.txt"])
+	for _, want := range []string{"Second server has no reliable observation interval", "Kea peer 192.0.2.100 has no reliable lease interval", "first 10 of 11 observations from Kea peer"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(text, "Kea peer 192.0.2.110") {
+		t.Fatal("unbounded lease details")
+	}
+}

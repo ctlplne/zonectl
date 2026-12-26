@@ -1353,6 +1353,8 @@ The [OpenAPI description](api/openapi.yaml) covers all local routes. `ruby api/c
 
 `zonectl unpack` needs no server, token or network, so it still works after zonectl is gone. The directory must not exist yet. It and its files are readable only by you.
 
+**Verify a handoff before unpacking it.** Follow the [offline verification guide](cmd/zoneproof/README.md) to check the detached signature against a public key obtained independently. Compare the reported tenant, site, view, subnet and zones with the site you expect. Stop if the signature or scope is wrong. Unpacking alone does not authenticate a download.
+
 ```sh
 zonectl export > export.json
 zonectl unpack export.json leaving
@@ -1360,8 +1362,8 @@ zonectl unpack export.json leaving
 
 | File | Use |
 | --- | --- |
-| `REVIEW.txt` | Read this first. It says where the plan and the servers disagree, how to load each file, and what the files leave out or change. |
-| `findings.csv` | What did not fit together at the time of the export, and what to do about it. |
+| `REVIEW.txt` | Read this first. Check disagreements, provider observation times and the first ten historical lease intervals per server. It also explains how to load each file and what to rebuild separately. |
+| `findings.csv` | What disagreed and how to check it. For records outside device changes, see how many values made it into the zone files. |
 | `zones/ZONE.zone` | Standard zone files. BIND 9, NSD, Knot and PowerDNS (`pdnsutil load-zone`) can load them. The zone with your [blocked names](#block-or-allow-names-of-others) is among them, as a response policy zone (RPZ) for BIND 9, Unbound and PowerDNS Recursor. |
 | `resolver/forward-zones.txt` and `resolver/allow-from.txt` | Only if the site has `Access` to its resolver. Which servers it asks, and which networks may ask it. PowerDNS Recursor reads them with `forward-zones-file` and `allow-from-file`. |
 | `kea-dhcp4.json` or `kea-dhcp6.json` | The subnet with its pools, options, timers and reservations. Add the interfaces, lease database, control socket and hooks. |

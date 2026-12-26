@@ -93,7 +93,8 @@ func Files(b Bundle) (map[string][]byte, error) {
 	if err := source(s, out, note); err != nil {
 		return nil, err
 	}
-	if err := zones(s, b.Zones, out, note); err != nil {
+	copies := make(map[ddi.Finding]zoneCopy)
+	if err := zones(s, b.Zones, out, copies, note); err != nil {
 		return nil, err
 	}
 	resolver(b.Settings, out, note)
@@ -107,6 +108,12 @@ func Files(b Bundle) (map[string][]byte, error) {
 	if len(list) > 0 {
 		rows := [][]string{{"address", "name", "source", "problem", "action"}}
 		for _, f := range list {
+			if c, ok := copies[f]; ok {
+				f.Action = "No values copied. See REVIEW.txt and the original export."
+				if c.written > 0 {
+					f.Action = fmt.Sprintf("Copied %d of %d values to %s. Review before loading.", c.written, c.total, c.path)
+				}
+			}
 			rows = append(rows, []string{f.Address, f.Name, f.Source, oneLine(f.Problem), oneLine(f.Action)})
 		}
 		if out["findings.csv"], err = table(quoted(rows)); err != nil {
@@ -129,6 +136,7 @@ func Files(b Bundle) (map[string][]byte, error) {
 	if len(apart) > 0 {
 		section("Decide first, because the plan and the services disagree", append([]string{"plan.csv and the files for NetBox follow the plan. The zone files and the file for Kea follow the services."}, apart...))
 	}
+	section("Archived observations", observationTimes(s))
 	section("How to use the files", usage(b, out))
 	section("Left out or changed in these files", notes)
 	section("Exceptions recorded with the export", slices.DeleteFunc(slices.Clone(b.Exceptions), func(text string) bool {
@@ -234,18 +242,79 @@ func table(rows [][]string) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// Report the timestamps in the archive. Unpacking later cannot refresh them
+// or establish which addresses are free now.
+func observationTimes(s ddi.Snapshot) []string {
+	lines := []string{"Check the live lease store before reuse. These times describe historical observations only."}
+	source := func(src ddi.Source) {
+		switch {
+		case src.Problem != "":
+			lines = append(lines, src.System+" unavailable. "+src.Problem)
+		case src.Observed.IsZero() || !src.Expires.After(src.Observed):
+			lines = append(lines, src.System+" has no reliable observation interval.")
+		default:
+			lines = append(lines, fmt.Sprintf("%s observed %s, expires %s.", src.System,
+				src.Observed.UTC().Format(time.RFC3339Nano), src.Expires.UTC().Format(time.RFC3339Nano)))
+		}
+	}
+	for _, src := range s.Sources {
+		source(src)
+	}
+	if len(s.Sources) == 0 {
+		lines = append(lines, "No provider observation times were recorded.")
+	}
+	if s.IPAM != nil {
+		source(s.IPAM.Source)
+	}
+	if s.Replication != nil {
+		source(s.Replication.Source)
+	}
+	leases := func(system string, entries []ddi.Lease) {
+		// Keep the review small even for large subnets. Never interpret a
+		// declined or an administratively held address as a current lease.
+		for _, l := range entries[:min(10, len(entries))] {
+			const lastRFC3339Second = 253402300799 // 9999-12-31T23:59:59Z
+			if l.Start <= 0 || l.End <= l.Start || l.End > lastRFC3339Second {
+				lines = append(lines, system+" "+l.Address+" has no reliable lease interval.")
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("%s %s from %s to %s (archived state %d).", system, l.Address,
+				time.Unix(l.Start, 0).UTC().Format(time.RFC3339), time.Unix(l.End, 0).UTC().Format(time.RFC3339), l.State))
+		}
+		if len(entries) > 10 {
+			lines = append(lines, fmt.Sprintf("Showing the first 10 of %d observations from %s. See the original export for all lease intervals.", len(entries), system))
+		}
+	}
+	leases(s.DHCPSource(), s.Network.Leases)
+	if s.Peer != nil {
+		source(s.Peer.Source)
+		leases("Kea peer", s.Peer.Network.Leases)
+	}
+	return lines
+}
+
 // signing lists records that a signer creates. Old signatures would make a
 // rebuilt zone fail validation, so they are never carried over.
 var signing = []uint16{dns.TypeRRSIG, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM, dns.TypeDNSKEY, dns.TypeCDS, dns.TypeCDNSKEY}
 
-func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, note func(string, ...any)) error {
+type zoneCopy struct {
+	path           string
+	written, total int
+}
+
+func zonePath(zone string) string {
+	// Some reverse zones have a slash in their name.
+	return "zones/" + strings.ReplaceAll(strings.TrimSuffix(zone, "."), "/", "-") + ".zone"
+}
+
+func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, copies map[ddi.Finding]zoneCopy, note func(string, ...any)) error {
 	type file struct {
 		soa  dns.RR
 		body []dns.RR
 	}
 	files := map[string]*file{}
 	signed := map[string]bool{}
-	for _, r := range slices.Concat(s.Records, further) {
+	for i, r := range slices.Concat(s.Records, further) {
 		zone := r.Zone
 		if _, ok := dns.IsDomainName(zone); !ok || zone == "." || zone != ddi.CanonicalName(zone) || strings.ContainsAny(zone, `\* `) || !dns.IsSubDomain(zone, r.Name) {
 			return fmt.Errorf("the export has a record outside its zone: %q", r.Name)
@@ -265,6 +334,7 @@ func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, note fun
 		if len(r.Disabled) > 0 {
 			note("%s %s has disabled values. They are not in the zone file: %s", r.Name, r.Type, strings.Join(r.Disabled, ", "))
 		}
+		written := 0
 		for _, v := range r.Values {
 			rr, err := parse(r, v)
 			if err != nil {
@@ -274,6 +344,7 @@ func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, note fun
 			switch {
 			case slices.Contains(signing, rr.Header().Rrtype):
 				signed[zone] = true
+				continue
 			case rr.Header().Rrtype == dns.TypeSOA:
 				if f.soa != nil || r.Name != zone {
 					return fmt.Errorf("the export has an unexpected SOA record at %q", r.Name)
@@ -282,6 +353,14 @@ func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, note fun
 			default:
 				f.body = append(f.body, rr)
 			}
+			written++
+		}
+		if finding, excluded := s.DeviceExclusion(r); excluded && i < len(s.Records) {
+			c := copies[finding]
+			c.path = zonePath(zone)
+			c.total += len(r.Values) + len(r.Disabled)
+			c.written += written
+			copies[finding] = c
 		}
 	}
 	for _, zone := range []string{s.Scope.Zone, s.Scope.Reverse} {
@@ -331,8 +410,7 @@ func zones(s ddi.Snapshot, further []ddi.Record, out map[string][]byte, note fun
 		if signed[zone] {
 			note("%s was signed. Its keys and signatures are left out. Sign the zone again and replace the DS record at the parent.", zone)
 		}
-		// Some reverse zones have a slash in their name.
-		path := "zones/" + strings.ReplaceAll(strings.TrimSuffix(zone, "."), "/", "-") + ".zone"
+		path := zonePath(zone)
 		if out[path] != nil {
 			return fmt.Errorf("two zones of the export would share the file %s", path)
 		}
