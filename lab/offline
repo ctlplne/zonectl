@@ -37,7 +37,7 @@ cp zonectl.deb /tmp/keep; printf x >>zonectl.deb; refused /tmp/release.pub 'a ch
 cp SHA256SUMS /tmp/keep; echo "$(sha256sum /etc/hostname | cut -d' ' -f1)  hosts" >>SHA256SUMS; refused /tmp/release.pub 'a changed list'; cp /tmp/keep SHA256SUMS
 mv SHA256SUMS.sig /tmp/sig; refused /tmp/release.pub 'a missing signature'; mv /tmp/sig SHA256SUMS.sig
 sh ./verify /tmp/release.pub >/dev/null
-jq -e '.predicateType=="https://slsa.dev/provenance/v1" and (.subject|length)>=8' provenance.json >/dev/null
+jq -es 'length==1 and (.[0] | .predicateType=="https://slsa.dev/provenance/v1" and (.subject|length)>=8)' provenance.json >/dev/null
 echo 'PASS both bundles verified without a network. Another key, the bundled key, an extra file, a changed package, a changed list and a missing signature were refused'
 INNER
 docker rm -f "$guest" >/dev/null; guest=
@@ -47,8 +47,10 @@ for d in old new; do (cd "$work/$d" && shasum -a 256 build.json sbom.cdx.json zo
 ZONECTL_PACKAGE="$work/new/package" ZONECTL_BASELINE="$work/old/package" ./lab/package upgrade
 load(){ # The image ID comes from the bundle, never from this machine's builds.
  docker load -q -i "$1/zonectl-image.tar" >/dev/null
- ref=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["predicate"]["runDetails"]["byproducts"][1]["annotations"]["reference"])' "$1/provenance.json")
- docker image inspect --format '{{.Id}}' "$ref" >"$1/iid"
+ image=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["predicate"]["runDetails"]["byproducts"][1]["annotations"]["id"])' "$1/provenance.json")
+ printf '%s\n' "$image" | grep -Eq '^sha256:[a-f0-9]{64}$'
+ docker image inspect --format '{{.Id}}' "$image" >"$1/iid"
+ test "$(cat "$1/iid")" = "$image"
 }
 load "$work/old"; load "$work/new"
 ZONECTL_IMAGE="$work/new/iid" ZONECTL_BASELINE_IMAGE="$work/old/iid" ./lab/container upgrade
