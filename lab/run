@@ -79,6 +79,15 @@ if [ "${1:-}" = replay ];then
  docker exec "$server" sh /lab/check
  exit
 fi
+case "${ZONECTL_LAB:-}" in
+ '') ;;
+ current)
+  case "${1:-}" in
+   ''|managed|exercise|restore|dual|managed6|routed|relay|relay-managed|views|replicas|signed|ddns|transfers) image=zonectl-lab:current ;;
+   *) echo 'This fixture needs its own lab image.' >&2; exit 1 ;;
+  esac ;;
+ *) echo 'ZONECTL_LAB must be current or empty.' >&2; exit 1 ;;
+esac
 test -x build/zonectl-linux
 if [ "${1:-}" != boot ];then
 station=$image
@@ -163,7 +172,7 @@ fi
 managed=no
 case "${1:-}" in managed|managed6|exercise|relay-managed|transfers|packaged|signed|ha-managed) managed=yes ;; esac
 dual=no
-if [ "$image" = zonectl-lab:dual ];then dual=yes;fi
+case "${1:-}" in dual|managed6|routed) dual=yes ;; esac
 replicas=no
 if [ "${1:-}" = replicas ];then replicas=yes;fi
 views=no

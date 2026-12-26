@@ -1,0 +1,21 @@
+#!/bin/sh
+# The lab fixtures give owners relative to the zone, as in PowerDNS 4.
+# PowerDNS 5 rrset commands take the full owner, including at the apex.
+set -eu
+config=
+case "${1:-}" in --config-dir=*) config=$1; shift ;; esac
+case "${1:-}" in
+ add-record|replace-rrset|delete-rrset)
+  verb=${1%%-*}
+  zone=${2%.}
+  case "$3" in
+   @) name=$zone. ;;
+   *.) name=$3 ;;
+   *) name=$3.$zone. ;;
+  esac
+  shift 3
+  set -- rrset "$verb" "$zone" "$name" "$@"
+  ;;
+esac
+if [ -n "$config" ]; then set -- "$config" "$@"; fi
+exec /usr/bin/pdnsutil "$@"

@@ -98,7 +98,13 @@ for zone in lab.test 2.0.192.in-addr.arpa $six; do
  if [ "${SIGNED:-no}" = yes ];then pdnsutil --config-dir=/run/pdns set-meta "$zone" ALSO-NOTIFY 192.0.2.12:5300;fi
  # Zones made through the PowerDNS API raise their serial on every write. Do the
  # same here, except when a restore must reproduce the exported serial.
- if [ "${SERIALS:-yes}" = yes ] && [ ! -f /run/exit.json ];then pdnsutil --config-dir=/run/pdns set-meta "$zone" SOA-EDIT-API DEFAULT;fi
+ if [ "${SERIALS:-yes}" = yes ] && [ ! -f /run/exit.json ];then
+  pdnsutil --config-dir=/run/pdns set-meta "$zone" SOA-EDIT-API DEFAULT
+ else
+  # PowerDNS 5 creates the metadata even for zones made by pdnsutil.
+  # Clear it before importing the original SOA into a fresh fixture.
+  pdnsutil --config-dir=/run/pdns set-meta "$zone" SOA-EDIT-API
+ fi
  if [ "${TRANSFERS:-no}" = yes ];then
   pdnsutil --config-dir=/run/pdns set-kind "$zone" primary
   pdnsutil --config-dir=/run/pdns activate-tsig-key "$zone" transfer primary

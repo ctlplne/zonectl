@@ -17,7 +17,10 @@ new=json.load(open('/run/current'))['Snapshot']
 assert old['Plan']==new['Plan']
 def records(s):
  return sorted(s['Records'],key=lambda r:(r['Name'],r['Type']))
-assert records(old)==records(new)
+if records(old)!=records(new):
+ changed={(r['Zone'],r['Name'],r['Type']) for a,b in [(old,new),(new,old)]
+          for r in a['Records'] if r not in b['Records']}
+ raise SystemExit(f'Restored RRsets differ from export: {sorted(changed)}')
 for k in ['Prefix','Pools','Options','Reservations','Lifetime','Renew','Rebind']:
  assert old['Network'][k]==new['Network'][k],k
 assert not new['Network']['Leases']

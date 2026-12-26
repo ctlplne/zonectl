@@ -1,0 +1,8 @@
+#!/bin/sh
+# Recursor 5 reads YAML. The labs write the older form, which its own tool
+# converts, so every lab also runs with the format that new installations have.
+set -eu
+dir=
+for a in "$@"; do case "$a" in --config-dir=*) dir=${a#*=} ;; esac; done
+if [ -n "$dir" ] && [ -f "$dir/recursor.conf" ]; then rec_control show-yaml "$dir/recursor.conf" >"$dir/recursor.yml"; fi
+exec /usr/sbin/pdns_recursor "$@"

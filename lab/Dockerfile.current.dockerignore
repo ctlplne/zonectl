@@ -1,0 +1,5 @@
+*
+!current
+current/*
+!current/pdns_recursor
+!current/pdnsutil

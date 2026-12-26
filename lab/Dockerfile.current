@@ -1,0 +1,28 @@
+# Pinned versions for interoperability tests. Kea 3.2.1 from ISC, and
+# PowerDNS Authoritative 5.1.8 and Recursor 5.4.9 from PowerDNS. The other lab
+# images hold the versions of Debian 12. Build zonectl-lab:relay4-4.4.3-p1-2
+# first. Prepared for arm64 only. Start a lab with ZONECTL_LAB=current.
+FROM zonectl-lab:relay4-4.4.3-p1-2
+RUN DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates && apt-get clean
+RUN set -eu; test -x /usr/sbin/policy-rc.d; mkdir /tmp/new; cd /tmp/new; \
+    v=3.2.1-isc20260928103142; isc=https://dl.cloudsmith.io/public/isc/kea-3-2/deb/debian/pool/bookworm/main/i/is; \
+    for p in common dhcp4 dhcp6 dhcp-ddns hooks; do curl -fsSLO --retry 3 "$isc/isc-kea-${p}_$v/isc-kea-${p}_${v}_arm64.deb"; done; \
+    pdns=https://repo.powerdns.com/debian/pool/main/p; \
+    curl -fsSLO --retry 3 "$pdns/pdns/pdns-server_5.1.8-1pdns.debian12_arm64.deb"; \
+    curl -fsSLO --retry 3 "$pdns/pdns/pdns-backend-sqlite3_5.1.8-1pdns.debian12_arm64.deb"; \
+    curl -fsSLO --retry 3 "$pdns/pdns-recursor/pdns-recursor_5.4.9-1pdns.debian12_arm64.deb"; \
+    { echo "b15d79681b8f684ec0b17f0c28ed892974c3e4960c3da37a7d24bd1d40952117  isc-kea-common_${v}_arm64.deb"; \
+      echo "d4e045891d0af0c832bdd0c2d59ce83d50e26e958c6beb7ee61356ce5a93f3e1  isc-kea-dhcp4_${v}_arm64.deb"; \
+      echo "1f957842802eb0bb1c2e455edbe4291fb68e867ac4037b81bcc83e537c4946cb  isc-kea-dhcp6_${v}_arm64.deb"; \
+      echo "99954667205e132e1f25927cc4e63b15df80ad33bd7b9e72c059e1cd2da52c90  isc-kea-dhcp-ddns_${v}_arm64.deb"; \
+      echo "43579ac9881cec7ac646277c64af2947742b7b5aefcff55b7d4fc38734e41c15  isc-kea-hooks_${v}_arm64.deb"; \
+      echo "56fe34ee09d07a893019ab4d9c37bb8d5cca628e087cefdbeecc660ac402c220  pdns-server_5.1.8-1pdns.debian12_arm64.deb"; \
+      echo "5c67f167ddfe40aac1d434617c60abbe67490a8bd46cdb950826c25138c533b2  pdns-backend-sqlite3_5.1.8-1pdns.debian12_arm64.deb"; \
+      echo "4649a1cfed51176ac853c31c8d049f993614e14efeb34b97e05df8ee5309b7d2  pdns-recursor_5.4.9-1pdns.debian12_arm64.deb"; } | sha256sum -c; \
+    export DEBIAN_FRONTEND=noninteractive; apt-get update -o Acquire::Retries=3; \
+    apt-get purge -y 'kea-*' pdns-server pdns-recursor pdns-backend-sqlite3; \
+    apt-get install -y --no-install-recommends ./*.deb; apt-get clean; rm -rf /var/lib/apt/lists/* /tmp/new
+# Kea 3 accepts these files only in folders of its own.
+ENV KEA_CONTROL_SOCKET_DIR=/run/kea KEA_DHCP_DATA_DIR=/run/kea KEA_LOG_FILE_DIR=/run/kea
+COPY current/pdns_recursor /usr/local/sbin/pdns_recursor
+COPY current/pdnsutil /usr/local/bin/pdnsutil

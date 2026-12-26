@@ -25,6 +25,7 @@ zonectl looks after names and addresses on the DNS and DHCP servers that you alr
 | --- | --- | --- | --- |
 | PowerDNS Authoritative 4.7, Recursor 4.8 | Yes | Yes | Real servers |
 | Kea DHCP 2.2, for IPv4 and IPv6, alone or as a pair | Yes | Reservations, pools, lease times and options | Real servers and clients |
+| PowerDNS Authoritative 5.1.8, Recursor 5.4.9 and Kea 3.2.1 | IPv4 | A, PTR and reservations | [Isolated arm64 device lifecycle](#try-the-newer-powerdns-and-kea-servers) |
 | BIND 9.18 | Yes | Yes | Real servers |
 | Amazon Route 53, Azure DNS, Google Cloud DNS | Yes | Yes | Imitations, and LocalStack for Route 53 |
 | Cloudflare | Yes | No | Imitation |
@@ -1419,6 +1420,37 @@ In **DHCP peer coverage**, check both roles, states, the devices that each serve
 The observer test hides the read socket of the second server, verifies renewal and restores observation. The maintenance test verifies both roles before stopping the primary DHCP process. It checks an existing lease and a new client on the standby before restarting the primary and comparing the lease stores.
 
 The outage test stops the primary DHCP process without warning the standby. Two new clients retry on the private bridge. They must acquire distinct addresses and renew on the standby. Export stays blocked while the primary is unavailable. The test restarts the primary and compares the lease stores again. Host loss and network partitions require separate tests.
+
+## Try the newer PowerDNS and Kea servers
+
+For Linux arm64, build the IPv4, dual-stack and relay images in that order. This test installs eight checksum-pinned provider packages. It translates the lab's relative record names for PowerDNS 5 and uses the Recursor's own converter for the lab configuration. Provider reads and changes still use the live service interfaces. Start with empty lab names and a clean build directory.
+
+```sh
+docker build --pull=false -t zonectl-lab:bookworm lab
+docker build --pull=false -t zonectl-lab:dual - < lab/Dockerfile.dual
+docker build --pull=false -t zonectl-lab:relay4-4.4.3-p1-2 - < lab/Dockerfile.relay
+docker build --pull=false -f lab/Dockerfile.current -t zonectl-lab:current lab
+make lab-bin
+(
+  set -e
+  export ZONECTL_LAB=current
+  ./lab/run managed
+  ./lab/run verify
+  ./lab/execute interrupt
+  ./lab/cold
+  ./lab/client printer
+  ./lab/attest
+  ./lab/retire
+  ./lab/reuse
+  ./lab/export
+  ./lab/run clean
+  ./lab/restore
+  ./lab/run verify
+  ./lab/run clean
+)
+```
+
+The restore imports the IPv4 lab plan, reservation settings and records into empty servers. PowerDNS 5 sets a serial update policy on new zones. The restore fixture clears it before import so both SOA serials must match the export exactly. Keep the original history and review the exclusions printed by the restore. This exercise covers one host, one site and a stock ISC client. It does not qualify a production migration.
 
 ## Relay and class-specific DHCPv4 options
 

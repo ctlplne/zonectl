@@ -1,10 +1,26 @@
 #!/bin/sh
 set -eu
 export ZONECTL_TOKEN_FILE=/run/zc/netops
+umask 077
+sample=$(mktemp)
+trap 'unlink "$sample"' EXIT
 observed(){
- sqlite3 /run/pdns/zone.db .dump | sha256sum
+ # A successful hash of empty input cannot prove unchanged provider state.
+ sqlite3 -bail -readonly /run/pdns/zone.db .dump >"$sample"
+ grep -q '^INSERT INTO records ' "$sample"
+ sha256sum <"$sample"
  for cmd in config-get lease4-get-all; do
-  printf '{"command":"%s"}' "$cmd" | socat - UNIX-CONNECT:/run/kea/dhcp4.sock | jq -eSc '.arguments' | sha256sum
+  printf '{"command":"%s"}' "$cmd" | socat -T 5 - UNIX-CONNECT:/run/kea/dhcp4.sock >"$sample"
+  data=$(jq -esSc --arg cmd "$cmd" '
+   select(length == 1) | .[0] |
+   if $cmd == "config-get" then
+    select(.result == 0 and (.arguments.Dhcp4 | type) == "object")
+   else
+    select((.arguments.leases | type) == "array" and
+           (.result == 0 or (.result == 3 and .arguments.leases == [])))
+   end | .arguments' "$sample")
+  test -n "$data"
+  printf '%s\n' "$data" | sha256sum
  done
 }
 observed >/run/before
